@@ -133,14 +133,13 @@ final class HelperDisplaySession {
         keepAwake.set(settings.keepAwake)
     }
 
-    func interruption(streamError: String?, isSleeping: Bool) -> (IDisplayStreamStopReason, String)? {
-        if HelperQuit.shared.isRequested { return (.quit, "helper is quitting") }
-        if isSleeping { return (.asleep, "Mac is going to sleep") }
-        if let streamError { return (.captureFailed, "ScreenCaptureKit stopped: \(streamError)") }
-        if CGDisplayIsOnline(displayID) != 1 {
-            return (.captureFailed, "virtual display terminated by WindowServer")
-        }
-        return nil
+    func interruption(streamError: String?, isSleeping: Bool) -> HelperInterruption? {
+        HelperInterruption.current(
+            quitRequested: HelperQuit.shared.isRequested,
+            isSleeping: isSleeping,
+            streamError: streamError,
+            displayOnline: CGDisplayIsOnline(displayID) == 1
+        )
     }
 
     func finish() {
@@ -277,7 +276,7 @@ func runMacReceiverSession(
     }
     var sentTeardown = false
     defer {
-        connection.close(sendTeardown: !sentTeardown, reason: "capture_failed")
+        connection.close(sendTeardown: !sentTeardown, reason: MacReceiverSessionEnd.abortedTeardownReason)
     }
     print(
         "iDisplay Helper: connected to Mac receiver \(receiver.name) at " +
@@ -469,51 +468,47 @@ func runMacReceiverSession(
         cursorRelay.stop()
     }
 
-    // 6. Run until something ends the session. `teardownReason` picks the
-    //    message the receiver shows afterwards.
+    // 6. Run until something ends the session. MacReceiverSessionEnd decides
+    //    what; this loop gathers the inputs every 250 ms and keeps the effects.
     var sampler = HelperRateSampler()
     var lastReport = Date.distantPast
     var lastSettingsCheck = Date()
-    var endReason: String?
-    var teardownReason: String?
     var lastDropped: UInt64 = 0
     var lastFrames: UInt64 = 0
-    while endReason == nil {
+    let end: MacReceiverSessionEnd
+    while true {
         try await Task.sleep(for: .milliseconds(250))
 
-        if let error = connection.error {
-            endReason = error
-        } else if let (reason, message) = displaySession.interruption(
+        let connectionError = connection.error
+        let interruption = displaySession.interruption(
             streamError: streamDelegate.error, isSleeping: sleepWatch.isSleeping
-        ) {
-            endReason = message
-            switch reason {
-            case .quit: teardownReason = "quit"
-            case .asleep: teardownReason = "asleep"
-            case .captureFailed: teardownReason = "capture_failed"
-            case .stopped, .restarting: break
-            }
-        }
-
-        if endReason == nil, Date().timeIntervalSince(lastSettingsCheck) >= 1 {
+        )
+        // Settings are re-read once a second, and not on a tick that already
+        // ends the session.
+        var latest: IDisplaySettings?
+        if connectionError == nil, interruption == nil,
+           Date().timeIntervalSince(lastSettingsCheck) >= 1 {
             lastSettingsCheck = Date()
-            let latest = store.loadSettings()
-            if !latest.streamingEnabled {
-                endReason = "stopped from the menu bar"
-                teardownReason = "stopped"
-            } else if latest.codec != settings.codec
-                        || latest.allowWiFi != settings.allowWiFi {
-                endReason = "settings changed; restarting session"
-            } else {
-                updateMicrophone()
-                camera?.poll()
-                keyboardSettings.async(execute: refreshKeyboard)
-                displaySession.apply(latest)
-                settings = latest
-            }
+            latest = store.loadSettings()
+        }
+        if let decided = MacReceiverSessionEnd.decide(
+            connectionError: connectionError,
+            interruption: interruption,
+            previous: settings,
+            latest: latest
+        ) {
+            end = decided
+            break
+        }
+        if let latest {
+            updateMicrophone()
+            camera?.poll()
+            keyboardSettings.async(execute: refreshKeyboard)
+            displaySession.apply(latest)
+            settings = latest
         }
 
-        if endReason == nil, Date().timeIntervalSince(lastReport) >= 1 {
+        if Date().timeIntervalSince(lastReport) >= 1 {
             lastReport = Date()
             let counters = connection.counters()
             let rates = sampler.sample(frames: counters.frames, bytes: counters.bytes)
@@ -523,6 +518,7 @@ func runMacReceiverSession(
             let offered = (counters.frames &- lastFrames) &+ dropped
             lastDropped = counters.dropped
             lastFrames = counters.frames
+            var qualityFailure: MacReceiverSessionEnd?
             if ladder.update(dropped: dropped, offered: offered, now: Date().timeIntervalSinceReferenceDate) {
                 size = plan.encoding(at: ladder.current)
                 print(
@@ -541,8 +537,7 @@ func runMacReceiverSession(
                     )
                     try await stream.updateConfiguration(configuration)
                 } catch {
-                    endReason = "could not change stream quality: \(error)"
-                    teardownReason = "capture_failed"
+                    qualityFailure = .qualityChangeFailed("\(error)")
                 }
             }
 
@@ -559,17 +554,24 @@ func runMacReceiverSession(
                 megabitsPerSecond: rates.megabits,
                 roundTripMilliseconds: connection.roundTripMilliseconds()
             ))
+            // The status above still goes out on the tick that fails.
+            if let qualityFailure {
+                end = qualityFailure
+                break
+            }
         }
     }
 
     cursorRelay.stop()
     try? await stream.stopCapture()
-    connection.close(sendTeardown: connection.error == nil, reason: teardownReason)
+    connection.close(sendTeardown: connection.error == nil, reason: end.teardownReason)
     sentTeardown = true
     let counters = connection.counters()
     print(
         "iDisplay Helper: Mac receiver session ended after \(counters.frames) frames " +
-        "(\(counters.bytes / 1_000_000) MB): \(endReason ?? "unknown")"
+        "(\(counters.bytes / 1_000_000) MB): \(end.message)"
     )
-    throw IDisplayCaptureError(endReason ?? "session ended")
+    // The main loop treats every session end as a thrown error and shows
+    // its text in the menu bar.
+    throw IDisplayCaptureError(end.message)
 }

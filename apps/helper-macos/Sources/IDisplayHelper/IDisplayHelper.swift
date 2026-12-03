@@ -590,11 +590,11 @@ private func runSession(
     var lastSettingsCheck = Date()
     var sessionEndReason: String?
     while transport.error == nil {
-        if let (reason, message) = displaySession.interruption(
+        if let interruption = displaySession.interruption(
             streamError: streamDelegate.error, isSleeping: sleepWatch.isSleeping
         ) {
-            stopReason = reason
-            sessionEndReason = message
+            stopReason = interruption.stopReason
+            sessionEndReason = interruption.message
             break
         }
         if Date().timeIntervalSince(lastSettingsCheck) >= 1 {
