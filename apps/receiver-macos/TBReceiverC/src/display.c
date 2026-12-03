@@ -8,7 +8,6 @@
 
 #include "proto.h"
 #include "display.h"
-#include "tb_i18n.h"
 #include "tb_gesture_bridge.h"
 #include "tb_receiver_window.h"
 #include "tb_status_menu.h"
@@ -22,14 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef TB_RECEIVER_VERSION
-#define TB_RECEIVER_VERSION "3.6.1"
-#endif
-
-#ifndef TB_RECEIVER_BUILD
-#define TB_RECEIVER_BUILD "dev"
-#endif
-
 struct tb_display {
     SDL_Window   *win;
     SDL_Renderer *ren;
@@ -38,14 +29,8 @@ struct tb_display {
     int           quit;
     int           preferred_fullscreen;
     int           is_connected;
-    int           input_capture_active;
     int           keyboard_capture_active;
-    int           input_intercept_active;
     struct tb_input_queue input_queue;
-    uint32_t      last_target_switch_tick;
-    uint32_t      last_space_switch_tick;
-    uint32_t      last_space_gesture_tick;
-    int           space_gesture_accum_x;
     int           cursor_x, cursor_y;
     int           cursor_source_w, cursor_source_h;
     int           cursor_visible;
@@ -186,7 +171,7 @@ static void tb_disp_queue_input_event(struct tb_display *d, const struct tb_inpu
 
 static void tb_disp_update_system_cursor(struct tb_display *d) {
     Uint32 flags = SDL_GetWindowFlags(d->win);
-    const int should_hide = (d->is_connected || d->input_capture_active || d->input_intercept_active) &&
+    const int should_hide = d->is_connected &&
         (flags & SDL_WINDOW_SHOWN) && !(flags & SDL_WINDOW_MINIMIZED) &&
         tb_receiver_app_is_active() && tb_receiver_pointer_over_content();
 
@@ -358,7 +343,7 @@ void tb_disp_destroy(struct tb_display *d) {
     free(d);
 }
 
-int tb_disp_ensure_texture(struct tb_display *d, int w, int h) {
+static int tb_disp_ensure_texture(struct tb_display *d, int w, int h) {
     if (d->tex && d->tex_w == w && d->tex_h == h) return 0;
     if (d->tex) { SDL_DestroyTexture(d->tex); d->tex = NULL; }
 
@@ -964,145 +949,8 @@ unsigned int tb_disp_poll_actions(struct tb_display *d) {
             };
             tb_disp_queue_input_event(d, &input);
         }
-        else if (!d->input_capture_active &&
-                 !d->input_intercept_active &&
-                 ev.type == SDL_KEYDOWN &&
-                 ev.key.keysym.sym == SDLK_ESCAPE) d->quit = 1;
-        else if (!d->input_capture_active &&
-                 !d->input_intercept_active &&
-                 ev.type == SDL_KEYDOWN &&
-                 ev.key.keysym.sym == SDLK_l) actions |= TB_DISP_ACTION_CYCLE_LANGUAGE;
-        else if (d->input_capture_active) {
-            struct tb_input_event input_event;
-            memset(&input_event, 0, sizeof(input_event));
-            switch (ev.type) {
-            case SDL_MOUSEMOTION:
-                if (ev.motion.x <= 2 && ev.motion.xrel < 0 && SDL_GetTicks() - d->last_target_switch_tick > 450) {
-                    input_event.kind = TB_INPUT_EVENT_SWITCH_PREV_TARGET;
-                    tb_disp_queue_input_event(d, &input_event);
-                    d->last_target_switch_tick = SDL_GetTicks();
-                    break;
-                }
-                int window_width = 0;
-                SDL_GetWindowSize(d->win, &window_width, NULL);
-                if (ev.motion.x >= window_width - 2 && ev.motion.xrel > 0 && SDL_GetTicks() - d->last_target_switch_tick > 450) {
-                    input_event.kind = TB_INPUT_EVENT_SWITCH_NEXT_TARGET;
-                    tb_disp_queue_input_event(d, &input_event);
-                    d->last_target_switch_tick = SDL_GetTicks();
-                    break;
-                }
-                if (ev.motion.state & SDL_BUTTON_LMASK) input_event.kind = TB_INPUT_EVENT_LEFT_DRAG;
-                else if (ev.motion.state & SDL_BUTTON_RMASK) input_event.kind = TB_INPUT_EVENT_RIGHT_DRAG;
-                else if (ev.motion.state & SDL_BUTTON_MMASK) input_event.kind = TB_INPUT_EVENT_OTHER_DRAG;
-                else input_event.kind = TB_INPUT_EVENT_MOVE;
-                input_event.dx = ev.motion.xrel;
-                input_event.dy = ev.motion.yrel;
-                tb_disp_queue_input_event(d, &input_event);
-                break;
-            case SDL_MOUSEWHEEL:
-            {
-                uint32_t now = SDL_GetTicks();
-                SDL_Keymod mods = SDL_GetModState();
-                if ((mods & KMOD_ALT) &&
-                    abs(ev.wheel.x) > abs(ev.wheel.y) &&
-                    ev.wheel.x != 0 &&
-                    now - d->last_space_switch_tick > 300) {
-                    input_event.kind = ev.wheel.x > 0 ? TB_INPUT_EVENT_SWITCH_NEXT_SPACE : TB_INPUT_EVENT_SWITCH_PREV_SPACE;
-                    tb_disp_queue_input_event(d, &input_event);
-                    d->last_space_switch_tick = now;
-                    d->space_gesture_accum_x = 0;
-                    break;
-                }
-                if (abs(ev.wheel.x) > abs(ev.wheel.y) * 2 && ev.wheel.x != 0) {
-                    if (now - d->last_space_gesture_tick > 250) {
-                        d->space_gesture_accum_x = 0;
-                    }
-                    d->last_space_gesture_tick = now;
-                    d->space_gesture_accum_x += ev.wheel.x;
-                    if (abs(d->space_gesture_accum_x) >= 6 &&
-                        now - d->last_space_switch_tick > 450) {
-                        input_event.kind = d->space_gesture_accum_x > 0 ? TB_INPUT_EVENT_SWITCH_NEXT_SPACE : TB_INPUT_EVENT_SWITCH_PREV_SPACE;
-                        tb_disp_queue_input_event(d, &input_event);
-                        d->last_space_switch_tick = now;
-                        d->space_gesture_accum_x = 0;
-                    }
-                    break;
-                }
-                if (now - d->last_space_gesture_tick > 250) {
-                    d->space_gesture_accum_x = 0;
-                }
-                input_event.kind = TB_INPUT_EVENT_SCROLL;
-                input_event.scroll_x = ev.wheel.x;
-                input_event.scroll_y = ev.wheel.y;
-                tb_disp_queue_input_event(d, &input_event);
-                break;
-            }
-            case SDL_MOUSEBUTTONDOWN:
-                if (ev.button.button == SDL_BUTTON_LEFT) input_event.kind = TB_INPUT_EVENT_LEFT_DOWN;
-                else if (ev.button.button == SDL_BUTTON_RIGHT) input_event.kind = TB_INPUT_EVENT_RIGHT_DOWN;
-                else input_event.kind = TB_INPUT_EVENT_OTHER_DOWN;
-                input_event.click_count = ev.button.clicks;
-                tb_disp_queue_input_event(d, &input_event);
-                break;
-            case SDL_MOUSEBUTTONUP:
-                if (ev.button.button == SDL_BUTTON_LEFT) input_event.kind = TB_INPUT_EVENT_LEFT_UP;
-                else if (ev.button.button == SDL_BUTTON_RIGHT) input_event.kind = TB_INPUT_EVENT_RIGHT_UP;
-                else input_event.kind = TB_INPUT_EVENT_OTHER_UP;
-                input_event.click_count = ev.button.clicks;
-                tb_disp_queue_input_event(d, &input_event);
-                break;
-            case SDL_KEYDOWN:
-                if (!ev.key.repeat) {
-                    if ((ev.key.keysym.mod & KMOD_CTRL) &&
-                        (ev.key.keysym.mod & KMOD_ALT) &&
-                        (ev.key.keysym.mod & KMOD_GUI) &&
-                        ev.key.keysym.sym == SDLK_k) {
-                        input_event.kind = TB_INPUT_EVENT_DEACTIVATE_CONTROL;
-                        tb_disp_queue_input_event(d, &input_event);
-                        break;
-                    }
-                    if ((ev.key.keysym.mod & KMOD_CTRL) && (ev.key.keysym.mod & KMOD_GUI)) {
-                        if (ev.key.keysym.sym == SDLK_LEFT) {
-                            input_event.kind = TB_INPUT_EVENT_SWITCH_PREV_TARGET;
-                            tb_disp_queue_input_event(d, &input_event);
-                            break;
-                        }
-                        if (ev.key.keysym.sym == SDLK_RIGHT) {
-                            input_event.kind = TB_INPUT_EVENT_SWITCH_NEXT_TARGET;
-                            tb_disp_queue_input_event(d, &input_event);
-                            break;
-                        }
-                    }
-                    uint16_t mac_key_code = tb_disp_mac_keycode_for_sdl_scancode(ev.key.keysym.scancode);
-                    if (mac_key_code == 0xFFFF) break;
-                    input_event.kind = TB_INPUT_EVENT_KEY_DOWN;
-                    input_event.key_code = mac_key_code;
-                    tb_disp_queue_input_event(d, &input_event);
-                }
-                break;
-            case SDL_KEYUP:
-                {
-                if ((ev.key.keysym.mod & KMOD_CTRL) &&
-                    (ev.key.keysym.mod & KMOD_ALT) &&
-                    (ev.key.keysym.mod & KMOD_GUI) &&
-                    ev.key.keysym.sym == SDLK_k) {
-                    break;
-                }
-                if ((ev.key.keysym.mod & KMOD_CTRL) && (ev.key.keysym.mod & KMOD_GUI) &&
-                    (ev.key.keysym.sym == SDLK_LEFT || ev.key.keysym.sym == SDLK_RIGHT)) {
-                    break;
-                }
-                uint16_t mac_key_code = tb_disp_mac_keycode_for_sdl_scancode(ev.key.keysym.scancode);
-                if (mac_key_code == 0xFFFF) break;
-                input_event.kind = TB_INPUT_EVENT_KEY_UP;
-                input_event.key_code = mac_key_code;
-                tb_disp_queue_input_event(d, &input_event);
-                }
-                break;
-            default:
-                break;
-            }
-        }
+        else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) d->quit = 1;
+        else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_l) actions |= TB_DISP_ACTION_CYCLE_LANGUAGE;
     }
     switch (tb_status_menu_action()) {
         case TB_STATUS_SHOW:
@@ -1191,22 +1039,10 @@ void tb_disp_set_connection_state(struct tb_display *d, int connected) {
     tb_disp_update_windows(d, connected);
 }
 
-void tb_disp_set_input_capture_active(struct tb_display *d, int active) {
-    if (!d) return;
-    d->input_capture_active = active ? 1 : 0;
-    tb_disp_update_system_cursor(d);
-}
-
 void tb_disp_set_keyboard_capture_active(struct tb_display *d, int active) {
     if (!d || d->keyboard_capture_active == active) return;
     d->keyboard_capture_active = active;
     memset(&d->input_queue, 0, sizeof(d->input_queue));
-}
-
-void tb_disp_set_input_intercept_active(struct tb_display *d, int active) {
-    if (!d) return;
-    d->input_intercept_active = active ? 1 : 0;
-    tb_disp_update_system_cursor(d);
 }
 
 int tb_disp_window_on_active_space(struct tb_display *d) {
@@ -1222,7 +1058,7 @@ int tb_disp_window_on_active_space(struct tb_display *d) {
      * (empty) Space. -[NSWindow isOnActiveSpace] is a direct, purely spatial
      * query to the window server, so it stays correct in that case. */
     if (!d || !d->win || d->window_hidden) return 0;
-    return tb_window_on_active_space(d->win);
+    return tb_window_on_active_space();
 }
 
 void tb_disp_render_status(struct tb_display *d,
