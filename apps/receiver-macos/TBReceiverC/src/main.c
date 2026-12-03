@@ -71,21 +71,58 @@
  * (5 missed heartbeats) means it died without a FIN. */
 #define TB_SENDER_IDLE_TIMEOUT_MS 10000
 
+/* One sender connection, as the main thread sees it. Accepting a sender and
+ * close_client() both start from NO_SESSION, so a field added here cannot
+ * leak from one sender to the next. */
+struct session {
+    struct tb_receiver_caps caps;
+    /* The sender sent a session packet, not only a transient push such as the
+     * UI language. Gates the fullscreen "connecting" splash so a short-lived
+     * connection does not flash it. */
+    int started;
+    int have_video_frame;
+    int close_requested;
+    uint64_t last_recv_ms; /* idle watchdog: last time the sender sent anything */
+    char input_control_mode[32];
+    int camera_requested;
+    int mic_requested;
+    int probes_enabled;
+    uint32_t next_cursor_stamp, cursor_stamp;
+    struct ids_latency keyboard_latency;
+    /* Last display-tweak state reported to the sender, so changes made on this
+     * Mac (Control Center, System Settings) propagate back and the sender's
+     * toggles stay truthful. -1 = nothing sent yet. */
+    int reported_night_shift;
+    int reported_true_tone;
+};
+
+static const struct session NO_SESSION = {
+    .input_control_mode = "off",
+    .reported_night_shift = -1,
+    .reported_true_tone = -1,
+};
+
+/* The same connection as the reader thread sees it. Only on_stream_packet and
+ * what it calls touch these, between tb_reader_start and tb_reader_stop. */
+struct stream {
+    int invalid_slice;
+    int probes;
+    int can_request_keyframe;
+    uint64_t last_keyframe_request_ms;
+    int64_t video_stamp;
+    uint32_t next_audio_stamp;
+};
+
 struct app {
     struct tb_display *disp;
     struct tb_video *video;
     struct tb_reader *reader;
-    int invalid_slice, reader_probes;
-    int reader_can_request_keyframe;
-    uint64_t last_keyframe_request_ms;
+    struct stream stream;
     pthread_mutex_t speaker_lock;
     atomic_bool speaker_requested;
     struct tb_parser video_slices;
 
-    int64_t video_stamp;
-    uint32_t next_cursor_stamp, cursor_stamp, next_audio_stamp;
-    int probes_enabled;
-    struct ids_latency keyboard_latency;
+    struct session session;
     uint64_t decoded_frames;
     uint64_t skipped_frames;
     uint64_t last_fps_decoded;
@@ -99,20 +136,7 @@ struct app {
     uint64_t last_fps_tick_ms;
     uint64_t last_fps_count;
     uint64_t last_ip_check_ms;
-    /* Last display-tweak state reported to the sender, so changes made on this
-     * Mac (Control Center, System Settings) propagate back and the sender's
-     * toggles stay truthful. -1 = nothing sent yet. */
-    int      reported_night_shift;
-    int      reported_true_tone;
     uint64_t last_tweak_poll_ms;
-
-    uint64_t last_recv_ms;      /* idle watchdog: last time the sender sent anything */
-    int      close_requested;
-    int      have_video_frame;
-    /* A real streaming session has begun (the sender sent a session packet, not
-     * just a transient probe like a UI-language push). Gates the fullscreen
-     * "connecting" splash so a bare/short-lived connection doesn't flash it. */
-    int      session_active;
 
     char     ip_text[64];
     char     tb_ip_text[64];
@@ -132,10 +156,7 @@ struct app {
     char     language_text[96];
     char     permissions_text[160];
     char     sender_ui_language[8];
-    char     input_control_mode[32];
     int      monitor_only;
-    struct tb_receiver_caps caps; /* this session; all off without one */
-    int      camera_requested;
     int      keyboard_capture_active;
     int      last_input_monitoring_trusted;
     int      last_accessibility_trusted;
@@ -157,7 +178,6 @@ struct app {
     struct tb_speaker speaker;
 
     /* The capture callback enqueues PCM on the session writer. */
-    int     mic_requested;
     SDL_AudioDeviceID mic_device;
     uint64_t mic_retry_after_ms;
 };
@@ -667,9 +687,9 @@ static int on_frame(const uint8_t *y, int y_stride,
                      const uint8_t *uv, int uv_stride,
                      int w, int h, void *ud) {
     struct app *a = (struct app *)ud;
-    a->session_active = 1;
+    a->session.started = 1;
     if (!tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h)) return 0;
-    a->have_video_frame = 1;
+    a->session.have_video_frame = 1;
     tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
     {
         char width_text[16];
@@ -833,7 +853,7 @@ static void tb_mic_open(struct app *a) {
 }
 
 static void tb_mic_update(struct app *a) {
-    const int active = a->mic_requested && a->client_fd >= 0 && a->caps.microphone;
+    const int active = a->session.mic_requested && a->client_fd >= 0 && a->session.caps.microphone;
     if (active) tb_mic_open(a);
     else tb_mic_close(a);
 }
@@ -912,7 +932,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
                 if (strcmp(a->language_pref, "auto") == 0) {
                     tb_i18n_set_runtime_language(ui_language);
                 }
-                if (a->client_fd < 0 || !a->have_video_frame) {
+                if (a->client_fd < 0 || !a->session.have_video_frame) {
                     tb_refresh_idle_localized_strings(a);
                 }
             }
@@ -922,7 +942,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         {
             struct tb_hello hello;
             tb_hello_parse(payload, len, &hello);
-            if (hello.has_supports_probes) a->probes_enabled = hello.supports_probes;
+            if (hello.has_supports_probes) a->session.probes_enabled = hello.supports_probes;
             snprintf(a->sender_text, sizeof(a->sender_text), "%s", hello.sender_name);
             if (hello.ui_language[0] != '\0') {
                 snprintf(a->sender_ui_language, sizeof(a->sender_ui_language), "%s", hello.ui_language);
@@ -937,12 +957,12 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
                                            hello.capture_width, hello.capture_height,
                                            hello.capture_source, hello.capture_preset, hello.codec);
         }
-        a->session_active = 1;
+        a->session.started = 1;
         fprintf(stderr, "[main] hello from sender\n");
         tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.sender_connected_profile_sent");
         break;
     case TB_PKT_CREATE_SESSION_ACK:
-        a->session_active = 1;
+        a->session.started = 1;
         fprintf(stderr, "[main] sender session ack: %.*s\n", (int)len, (const char *)payload);
         tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.session_accepted_waiting_frames");
         break;
@@ -950,29 +970,29 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
     case TB_PKT_PROBE_ACK:
         {
             struct tb_probe probe;
-            if (!a->probes_enabled || !tb_probe_parse(payload, len, &probe)) break;
+            if (!a->session.probes_enabled || !tb_probe_parse(payload, len, &probe)) break;
             if (type == TB_PKT_PROBE_ACK && probe.target == TB_PKT_KEYBOARD_EVENT) {
-                struct ids_latency *p = &a->keyboard_latency;
+                struct ids_latency *p = &a->session.keyboard_latency;
                 if (ids_probe_echo(p, probe.stamp, (uint32_t)now_ms()) &&
                     (p->acknowledged == 1 || p->acknowledged % 20 == 0))
                     fprintf(stderr, "[input] effect+ack keyboard p50=%u p95=%u ms samples=%llu/%llu\n",
                             ids_probe_percentile(p, 50), ids_probe_percentile(p, 95),
                             (unsigned long long)p->acknowledged, (unsigned long long)p->offered);
             } else if (type == TB_PKT_PROBE && probe.target == TB_PKT_CURSOR) {
-                a->next_cursor_stamp = probe.stamp;
+                a->session.next_cursor_stamp = probe.stamp;
             }
         }
         break;
     case TB_PKT_RAW_FRAME:
-        a->session_active = 1;
+        a->session.started = 1;
         handle_raw_frame(a, payload, len);
         break;
     case TB_PKT_CURSOR:
         {
             struct tb_cursor cursor;
             tb_cursor_parse(payload, len, &cursor);
-            a->cursor_stamp = a->next_cursor_stamp;
-            a->next_cursor_stamp = 0;
+            a->session.cursor_stamp = a->session.next_cursor_stamp;
+            a->session.next_cursor_stamp = 0;
             tb_disp_set_cursor(a->disp, cursor.x, cursor.y, cursor.width, cursor.height,
                                cursor.visible, cursor.type, cursor.large);
         }
@@ -1001,18 +1021,18 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         tb_set_system_volume(tb_level_parse(payload, len));
         break;
     case TB_PKT_INPUT_CONTROL:
-        snprintf(a->input_control_mode, sizeof(a->input_control_mode), "%s",
+        snprintf(a->session.input_control_mode, sizeof(a->session.input_control_mode), "%s",
                  tb_input_control_keyboard_only(payload, len) ? "keyboardOnly" : "off");
         break;
     case TB_PKT_CAMERA_CONTROL:
-        a->camera_requested = a->caps.camera && tb_camera_control_enabled(payload, len);
+        a->session.camera_requested = a->session.caps.camera && tb_camera_control_enabled(payload, len);
         break;
     case TB_PKT_MIC_CONTROL:
         {
             int enabled;
             if (!tb_mic_control_parse(payload, len, &enabled)) break;
-            if (enabled != a->mic_requested) {
-                a->mic_requested = enabled;
+            if (enabled != a->session.mic_requested) {
+                a->session.mic_requested = enabled;
                 fprintf(stderr, "[mic] sender %s the microphone\n", enabled ? "requested" : "released");
             }
         }
@@ -1029,7 +1049,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             snprintf(a->stop_reason_key, sizeof(a->stop_reason_key), "%s", tb_stop_reason_key(reason));
             fprintf(stderr, "[main] teardown requested by sender (reason=%s)\n", reason[0] ? reason : "none");
             tb_copy_i18n(a->status_text, sizeof(a->status_text), a->stop_reason_key);
-            a->close_requested = 1;
+            a->session.close_requested = 1;
         }
         break;
     default:
@@ -1043,17 +1063,17 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
  * device callback, through the speaker ring. */
 static void on_sliced_video(uint8_t type, const uint8_t *payload, size_t len, void *ctx) {
     struct app *a = ctx;
-    if (type != TB_PKT_FRAME && type != TB_PKT_PARAM_SETS) { a->invalid_slice = 1; return; }
-    int result = tb_video_submit(a->video, type, payload, len, a->video_stamp);
-    if (result < 0) a->invalid_slice = 1;
-    if (result > 0 && a->reader_can_request_keyframe) {
+    if (type != TB_PKT_FRAME && type != TB_PKT_PARAM_SETS) { a->stream.invalid_slice = 1; return; }
+    int result = tb_video_submit(a->video, type, payload, len, a->stream.video_stamp);
+    if (result < 0) a->stream.invalid_slice = 1;
+    if (result > 0 && a->stream.can_request_keyframe) {
         uint64_t now = now_ms();
-        if (!a->last_keyframe_request_ms || now - a->last_keyframe_request_ms >= 200) {
+        if (!a->stream.last_keyframe_request_ms || now - a->stream.last_keyframe_request_ms >= 200) {
             tb_return_send(a->outgoing, TB_PKT_REQUEST_KEYFRAME, NULL, 0);
-            a->last_keyframe_request_ms = now;
+            a->stream.last_keyframe_request_ms = now;
         }
     }
-    if (type == TB_PKT_FRAME) a->video_stamp = 0;
+    if (type == TB_PKT_FRAME) a->stream.video_stamp = 0;
 }
 
 static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, void *ctx) {
@@ -1064,40 +1084,40 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
             /* The main thread decodes its own copy for the fields it owns. */
             struct tb_hello hello;
             tb_hello_parse(payload, len, &hello);
-            a->reader_can_request_keyframe = hello.supports_keyframe_request;
-            a->reader_probes = hello.supports_probes;
+            a->stream.can_request_keyframe = hello.supports_keyframe_request;
+            a->stream.probes = hello.supports_probes;
         }
         return 0;
     case TB_PKT_PROBE:
         {
             struct tb_probe probe;
-            if (!a->reader_probes) return 1;
+            if (!a->stream.probes) return 1;
             if (!tb_probe_parse(payload, len, &probe)) return 0;
-            if (probe.target == TB_PKT_FRAME) a->video_stamp = probe.stamp;
-            else if (probe.target == TB_PKT_AUDIO_FRAME) a->next_audio_stamp = probe.stamp;
+            if (probe.target == TB_PKT_FRAME) a->stream.video_stamp = probe.stamp;
+            else if (probe.target == TB_PKT_AUDIO_FRAME) a->stream.next_audio_stamp = probe.stamp;
             else return 0;
         }
         return 1;
     case TB_PKT_VIDEO_SLICE:
         if (!len || len > IDS_VIDEO_SLICE_SIZE ||
             tb_parser_feed(&a->video_slices, payload, len) < 0) return -1;
-        return a->invalid_slice ? -1 : 1;
+        return a->stream.invalid_slice ? -1 : 1;
     case TB_PKT_FRAME:
     case TB_PKT_PARAM_SETS:
         on_sliced_video(type, payload, len, a);
-        return a->invalid_slice ? -1 : 1;
+        return a->stream.invalid_slice ? -1 : 1;
     case TB_PKT_SEQUENCED_AUDIO:
     case TB_PKT_AUDIO_FRAME:
-        if (a->caps.audio) {
+        if (a->session.caps.audio) {
             struct tb_pcm pcm;
             int valid = tb_pcm_parse(type, payload, len, &pcm);
             if (valid < 0) return -1;
             if (!valid) return 1;
             pthread_mutex_lock(&a->speaker_lock);
             if (pcm.sequenced) tb_speaker_sequence(&a->speaker, pcm.sequence);
-            tb_speaker_write(&a->speaker, pcm.frames, pcm.frame_count, a->next_audio_stamp);
+            tb_speaker_write(&a->speaker, pcm.frames, pcm.frame_count, a->stream.next_audio_stamp);
             pthread_mutex_unlock(&a->speaker_lock);
-            a->next_audio_stamp = 0;
+            a->stream.next_audio_stamp = 0;
             atomic_store(&a->speaker_requested, true);
         }
         return 1;
@@ -1123,14 +1143,14 @@ static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip)
 
 static void tb_receiver_send_keyboard_packet(struct app *a, uint8_t action,
                                              uint16_t key, uint8_t modifiers) {
-    if (a->client_fd < 0 || a->close_requested) return;
+    if (a->client_fd < 0 || a->session.close_requested) return;
     uint8_t packet[12];
-    uint32_t stamp = a->probes_enabled ? ids_probe_start(&a->keyboard_latency, (uint32_t)now_ms()) : 0;
+    uint32_t stamp = a->session.probes_enabled ? ids_probe_start(&a->session.keyboard_latency, (uint32_t)now_ms()) : 0;
     /* The keyboard layout is shared with the sender's decoder, which builds
      * the whole packet; the link adds its own header, so pass the payload. */
     size_t size = ids_keyboard_packet(packet, action, (uint8_t)key, modifiers, stamp);
     if (tb_return_send(a->outgoing, packet[4], packet + TB_HDR_BYTES, size - TB_HDR_BYTES) < 0) {
-        a->close_requested = 1;
+        a->session.close_requested = 1;
     }
 }
 
@@ -1253,8 +1273,8 @@ static void tb_receiver_start_keyboard_tap(struct app *a) {
 }
 
 static void tb_receiver_update_keyboard_capture(struct app *a) {
-    const int active = a->caps.keyboard && a->have_video_frame &&
-                       a->client_fd >= 0 && strcmp(a->input_control_mode, "keyboardOnly") == 0 &&
+    const int active = a->session.caps.keyboard && a->session.have_video_frame &&
+                       a->client_fd >= 0 && strcmp(a->session.input_control_mode, "keyboardOnly") == 0 &&
                        tb_status_menu_shares_keyboard();
     if (active == a->keyboard_capture_active) {
         if (!active) return;
@@ -1288,7 +1308,7 @@ static void tb_receiver_update_keyboard_capture(struct app *a) {
 }
 
 static void tb_receiver_flush_keyboard(struct app *a) {
-    if (!a->keyboard_capture_active || a->close_requested) return;
+    if (!a->keyboard_capture_active || a->session.close_requested) return;
     struct tb_input_event input;
     while (tb_disp_pop_input_event(a->disp, &input)) {
         uint8_t action;
@@ -1309,10 +1329,10 @@ static void tb_receiver_send_display_tweaks_if_changed(struct app *a) {
 
     const int night = tb_night_shift_supported() ? tb_night_shift_enabled() : 0;
     const int tone  = tb_true_tone_supported() ? tb_true_tone_enabled() : 0;
-    if (night == a->reported_night_shift && tone == a->reported_true_tone) return;
+    if (night == a->session.reported_night_shift && tone == a->session.reported_true_tone) return;
 
-    a->reported_night_shift = night;
-    a->reported_true_tone = tone;
+    a->session.reported_night_shift = night;
+    a->session.reported_true_tone = tone;
 
     char json[192];
     int len = snprintf(json, sizeof(json),
@@ -1345,7 +1365,7 @@ static void send_receiver_info(struct app *a) {
         .true_tone = tb_true_tone_supported(),
     };
     char json[1024];
-    const int json_len = tb_receiver_profile_json(&profile, &host, a->caps, json, sizeof(json));
+    const int json_len = tb_receiver_profile_json(&profile, &host, a->session.caps, json, sizeof(json));
     if (json_len < 0) return;
 
     if (tb_return_send(a->outgoing, TB_PKT_DISPLAY_PROFILE, json, (size_t)json_len) == 0) {
@@ -1356,31 +1376,30 @@ static void send_receiver_info(struct app *a) {
     }
 }
 
+/* Ends the session. The order is the contract:
+ *   1. the reader thread stops, so nothing writes the stream state, the
+ *      speaker or the video queue any more;
+ *   2. the devices that feed the return link close (microphone, camera);
+ *   3. the return link stops, then the socket closes;
+ *   4. the session state resets, and what follows reads it as "no sender". */
 static void close_client(struct app *a) {
     tb_reader_stop(a->reader);
     a->reader = NULL;
-    a->invalid_slice = a->reader_probes = 0;
-    a->last_keyframe_request_ms = 0;
-    a->reader_can_request_keyframe = 0;
+    a->stream = (struct stream){0};
     atomic_store(&a->speaker_requested, false);
+
     tb_mic_close(a);
     tb_audio_close_for_idle(a);
-    a->video_stamp = a->next_cursor_stamp = a->cursor_stamp = a->next_audio_stamp = 0;
-    a->keyboard_latency = (struct ids_latency){0};
-    a->probes_enabled = 0;
     tb_status_menu_set_camera_available(0);
     tb_camera_set_link(NULL);
-    a->camera_requested = 0;
+
     tb_return_stop(a->outgoing);
     a->outgoing = NULL;
     if (a->client_fd >= 0) close(a->client_fd);
     a->client_fd = -1;
-    a->caps = (struct tb_receiver_caps){0};
+
+    a->session = NO_SESSION;
     tb_receiver_update_keyboard_capture(a);
-    a->session_active = 0;
-    a->close_requested = 0;
-    a->have_video_frame = 0;
-    snprintf(a->input_control_mode, sizeof(a->input_control_mode), "off");
     SDL_EnableScreenSaver();
     tb_disp_set_connection_state(a->disp, 0);
     tb_disp_set_cursor(a->disp, 0, 0, 1, 1, 0, 0, 0);
@@ -1392,7 +1411,6 @@ static void close_client(struct app *a) {
     }
     tb_parser_free(&a->video_slices);
     tb_video_reset(a->video);   /* fresh decoder for next session */
-    a->mic_requested = 0;
     tb_disp_set_cursor_image(a->disp, NULL, 0, 0, 0, 0, 0);
     fprintf(stderr, "[main] client disconnected\n");
 }
@@ -1510,7 +1528,7 @@ int main(int argc, char **argv) {
                       : (usb_ip[0] ? usb_ip
                                    : (net_ip[0] ? net_ip : tb_i18n_get("receiver.network.not_detected"))));
     snprintf(a.language_pref, sizeof(a.language_pref), "%s", startup_language_pref);
-    snprintf(a.input_control_mode, sizeof(a.input_control_mode), "%s", "off");
+    a.session = NO_SESSION;
     a.last_input_monitoring_trusted = -1;
     a.last_accessibility_trusted = -1;
     tb_refresh_idle_localized_strings(&a);
@@ -1556,7 +1574,7 @@ int main(int argc, char **argv) {
         tb_receiver_update_keyboard_capture(&a);
         tb_receiver_flush_keyboard(&a);
         tb_mic_update(&a);
-        tb_camera_set_link(a.camera_requested && a.have_video_frame && tb_status_menu_shares_camera()
+        tb_camera_set_link(a.session.camera_requested && a.session.have_video_frame && tb_status_menu_shares_camera()
                            ? a.outgoing : NULL);
         int socket_activity = 0;
         for (int i = 0; i < 32; ++i) {
@@ -1627,13 +1645,10 @@ int main(int argc, char **argv) {
                 a.outgoing = tb_return_start(c);
                 if (!a.outgoing) { close(c); continue; }
                 a.client_fd = c;
-                a.caps = tb_receiver_caps(a.monitor_only, tb_receiver_client_on_thunderbolt(c, a.tb_ip_text));
-                tb_status_menu_set_camera_available(a.caps.camera);
-                a.have_video_frame = 0;
-                a.session_active = 0;
-                a.reported_night_shift = -1;   /* force one report per session */
-                a.reported_true_tone = -1;
-                a.last_recv_ms = t;
+                a.session = NO_SESSION;
+                a.session.caps = tb_receiver_caps(a.monitor_only, tb_receiver_client_on_thunderbolt(c, a.tb_ip_text));
+                a.session.last_recv_ms = t;
+                tb_status_menu_set_camera_available(a.session.caps.camera);
                 SDL_DisableScreenSaver();
                 fprintf(stderr, "[main] client connected\n");
                 a.reader = tb_reader_start(c, on_stream_packet, &a);
@@ -1646,22 +1661,22 @@ int main(int argc, char **argv) {
             do {
                 drain_result = tb_reader_service(a.reader, on_packet);
                 if (drain_result > 0) socket_activity = 1;
-            } while (drain_result > 0 && !a.close_requested && now_ms() < deadline);
+            } while (drain_result > 0 && !a.session.close_requested && now_ms() < deadline);
             if (drain_result < 0) {
-                if (!a.close_requested) {
+                if (!a.session.close_requested) {
                     snprintf(a.stop_reason_key, sizeof(a.stop_reason_key), "%s", TB_STOP_KEY_CONNECTION_LOST);
                 }
                 close_client(&a);
             } else {
-                if (socket_activity) a.last_recv_ms = now_ms();
-                if (a.close_requested) {
+                if (socket_activity) a.session.last_recv_ms = now_ms();
+                if (a.session.close_requested) {
                     close_client(&a);
                 } else {
                     const uint64_t watchdog_now_ms = now_ms();
                     uint64_t idle_ms = 0;
                     enum tb_idle_watchdog_result watchdog_result =
                         tb_idle_watchdog_check(watchdog_now_ms,
-                                               &a.last_recv_ms,
+                                               &a.session.last_recv_ms,
                                                TB_SENDER_IDLE_TIMEOUT_MS,
                                                &idle_ms);
                     if (watchdog_result == TB_IDLE_WATCHDOG_CLOCK_REWOUND) {
@@ -1691,8 +1706,8 @@ int main(int argc, char **argv) {
             uint64_t before_present = a.frames;
             present_pending_frame(&a);
             if (tb_disp_present_cursor(a.disp) || before_present != a.frames) {
-                acknowledge(&a, TB_PKT_CURSOR, a.cursor_stamp);
-                a.cursor_stamp = 0;
+                acknowledge(&a, TB_PKT_CURSOR, a.session.cursor_stamp);
+                a.session.cursor_stamp = 0;
             }
         }
 
@@ -1707,9 +1722,9 @@ int main(int argc, char **argv) {
             tb_receiver_send_display_tweaks_if_changed(&a);
         }
 
-        if (!a.have_video_frame) {
+        if (!a.session.have_video_frame) {
             tb_disp_render_status(a.disp, a.display_host, a.status_text, a.sender_text, a.panel_text,
-                                  a.mode_text, a.language_text, a.permissions_text, a.session_active);
+                                  a.mode_text, a.language_text, a.permissions_text, a.session.started);
         }
 
         tb_receiver_update_keyboard_capture(&a);
