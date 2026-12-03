@@ -63,6 +63,10 @@ let package = Package(
         .testTarget(
             name: "IDisplayCaptureTests",
             dependencies: ["IDisplayCapture"]
+        ),
+        .testTarget(
+            name: "IDisplayHelperTests",
+            dependencies: ["IDisplayHelper", "IDisplayWire"]
         )
     ]
 )

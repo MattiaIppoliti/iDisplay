@@ -1,19 +1,24 @@
 import CoreVideo
 import Darwin
 import Metal
-import XCTest
+import Testing
 @testable import IDisplayCapture
 
-final class IDisplayCaptureTests: XCTestCase {
-    func testTransportEndpointAcceptsScopedIPv6() throws {
+// Swift Testing instead of XCTest: it ships with the Command Line Tools, so
+// `swift test` works on a Mac without Xcode. Serialized because XCTest ran
+// these one at a time and each Metal test allocates full 5K frames.
+@Suite(.serialized) struct IDisplayCaptureTests {
+    private static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
+
+    @Test func transportEndpointAcceptsScopedIPv6() throws {
         let endpoint = try IDisplayTransportEndpoint(
             target: "[fe80::1234%bridge0]:59202"
         )
-        XCTAssertEqual(endpoint.host, "fe80::1234%bridge0")
-        XCTAssertEqual(endpoint.port, "59202")
+        #expect(endpoint.host == "fe80::1234%bridge0")
+        #expect(endpoint.port == "59202")
     }
 
-    func testTransportEndpointRejectsNonProductionTargets() {
+    @Test func transportEndpointRejectsNonProductionTargets() {
         for target in [
             "192.0.2.1:59202",
             "idisplay.local:59202",
@@ -23,92 +28,84 @@ final class IDisplayCaptureTests: XCTestCase {
             "[fe80::1234%bridge0]:not-a-port",
             "[fe80::1234%bridge0]:70000",
         ] {
-            XCTAssertThrowsError(
-                try IDisplayTransportEndpoint(target: target),
-                target
-            )
+            #expect(throws: (any Error).self, "\(target)") {
+                try IDisplayTransportEndpoint(target: target)
+            }
         }
     }
 
-    func testLinkSocketProfilesApplyInteractiveTCPOptions() throws {
+    @Test func linkSocketProfilesApplyInteractiveTCPOptions() throws {
         for profile in [LinkSocket.Profile.video, .audio, .control, .macReceiver] {
             let fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
-            XCTAssertTrue(fd >= 0)
+            #expect(fd >= 0)
             defer { Darwin.close(fd) }
             try LinkSocket.configure(fd, profile: profile)
 
             for (level, option) in [(IPPROTO_TCP, TCP_NODELAY), (SOL_SOCKET, SO_NOSIGPIPE)] {
                 var value: Int32 = 0
                 var size = socklen_t(MemoryLayout<Int32>.size)
-                XCTAssertEqual(getsockopt(fd, level, option, &value, &size), 0)
-                XCTAssertTrue(value != 0)
+                #expect(getsockopt(fd, level, option, &value, &size) == 0)
+                #expect(value != 0)
             }
             var timeout = timeval()
             var size = socklen_t(MemoryLayout<timeval>.size)
-            XCTAssertEqual(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &size), 0)
+            #expect(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &size) == 0)
             let microseconds = Int(timeout.tv_sec) * 1_000_000 + Int(timeout.tv_usec)
-            XCTAssertEqual(microseconds, profile == .audio ? 100_000 : 5_000_000)
+            #expect(microseconds == (profile == .audio ? 100_000 : 5_000_000))
         }
     }
 
-    func testVirtualDisplayConfigurationUsesRetinaBacking() {
+    @Test func virtualDisplayConfigurationUsesRetinaBacking() {
         let configuration = IDisplayVirtualDisplayConfiguration(
             name: "test",
             serialNumber: 7
         )
 
-        XCTAssertEqual(configuration.logicalWidth, 2560)
-        XCTAssertEqual(configuration.logicalHeight, 1440)
-        XCTAssertEqual(configuration.physicalWidth, 5120)
-        XCTAssertEqual(configuration.physicalHeight, 2880)
-        XCTAssertEqual(configuration.maximumBackingWidth, 7680)
-        XCTAssertEqual(configuration.maximumBackingHeight, 4320)
-        XCTAssertEqual(configuration.flexibleScalingBackingSizes.count, 100)
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.first?.width,
-            1280
+        #expect(configuration.logicalWidth == 2560)
+        #expect(configuration.logicalHeight == 1440)
+        #expect(configuration.physicalWidth == 5120)
+        #expect(configuration.physicalHeight == 2880)
+        #expect(configuration.maximumBackingWidth == 7680)
+        #expect(configuration.maximumBackingHeight == 4320)
+        #expect(configuration.flexibleScalingBackingSizes.count == 100)
+        #expect(
+            configuration.flexibleScalingBackingSizes.first?.width == 1280
         )
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.first?.height,
-            720
+        #expect(
+            configuration.flexibleScalingBackingSizes.first?.height == 720
         )
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.dropLast().last?.width,
-            7552
+        #expect(
+            configuration.flexibleScalingBackingSizes.dropLast().last?.width == 7552
         )
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.dropLast().last?.height,
-            4248
+        #expect(
+            configuration.flexibleScalingBackingSizes.dropLast().last?.height == 4248
         )
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.last?.width,
-            7680
+        #expect(
+            configuration.flexibleScalingBackingSizes.last?.width == 7680
         )
-        XCTAssertEqual(
-            configuration.flexibleScalingBackingSizes.last?.height,
-            4320
+        #expect(
+            configuration.flexibleScalingBackingSizes.last?.height == 4320
         )
-        XCTAssertTrue(
+        #expect(
             configuration.flexibleScalingBackingSizes.contains {
                 $0.width == 5120 && $0.height == 2880
             }
         )
-        XCTAssertTrue(
+        #expect(
             configuration.flexibleScalingBackingSizes.contains {
                 $0.width == 5888 && $0.height == 3312
             }
         )
-        XCTAssertEqual(configuration.serialNumber, 7)
+        #expect(configuration.serialNumber == 7)
     }
 
-    func testDamageRectsExpandHorizontallyTo422Pairs() {
+    @Test func damageRectsExpandHorizontallyTo422Pairs() {
         let regions = iDisplayNormalizeDamageRects([
             CGRect(x: 1.2, y: 2.4, width: 3.2, height: 3.1),
         ])
 
-        XCTAssertEqual(
-            regions,
-            [
+        #expect(
+            regions == [
                 IDisplayDamageRegion(
                     x: 0,
                     y: 2,
@@ -119,16 +116,15 @@ final class IDisplayCaptureTests: XCTestCase {
         )
     }
 
-    func testDamageRectsCoalesceOverlapsAndClampToFrame() {
+    @Test func damageRectsCoalesceOverlapsAndClampToFrame() {
         let regions = iDisplayNormalizeDamageRects([
             CGRect(x: -4, y: -3, width: 14, height: 13),
             CGRect(x: 8, y: 8, width: 12, height: 12),
             CGRect(x: 6000, y: 3000, width: 10, height: 10),
         ])
 
-        XCTAssertEqual(
-            regions,
-            [
+        #expect(
+            regions == [
                 IDisplayDamageRegion(
                     x: 0,
                     y: 0,
@@ -140,29 +136,29 @@ final class IDisplayCaptureTests: XCTestCase {
     }
 
 
-    func testDamageAtEightyPercentFallsBackToFullFrame() {
+    @Test func damageAtEightyPercentFallsBackToFullFrame() {
         let decision = iDisplayDamageDecision(
             from: [
                 CGRect(x: 0, y: 0, width: 4096, height: 2880),
             ]
         )
 
-        XCTAssertEqual(decision.damage, .full)
-        XCTAssertEqual(decision.fullReason, .coverageThreshold)
-        XCTAssertEqual(decision.rectCount, 1)
-        XCTAssertEqual(decision.pixelCount, 4096 * 2880)
+        #expect(decision.damage == .full)
+        #expect(decision.fullReason == .coverageThreshold)
+        #expect(decision.rectCount == 1)
+        #expect(decision.pixelCount == 4096 * 2880)
     }
 
-    func testMissingDirtyRectsReportsUnknownFullDamage() {
+    @Test func missingDirtyRectsReportsUnknownFullDamage() {
         let decision = iDisplayDamageDecision(from: nil)
 
-        XCTAssertEqual(decision.damage, .full)
-        XCTAssertEqual(decision.fullReason, .missingMetadata)
-        XCTAssertNil(decision.pixelCount)
-        XCTAssertEqual(decision.rectCount, 0)
+        #expect(decision.damage == .full)
+        #expect(decision.fullReason == .missingMetadata)
+        #expect(decision.pixelCount == nil)
+        #expect(decision.rectCount == 0)
     }
 
-    func testMergedPendingDamagePreservesDisjointChanges() {
+    @Test func mergedPendingDamagePreservesDisjointChanges() {
         let first = iDisplayDamageState(
             from: [
                 CGRect(x: 10, y: 20, width: 100, height: 50),
@@ -174,9 +170,8 @@ final class IDisplayCaptureTests: XCTestCase {
             ]
         )
 
-        XCTAssertEqual(
-            iDisplayMergeDamage(first, second),
-            .regions([
+        #expect(
+            iDisplayMergeDamage(first, second) == .regions([
                 IDisplayDamageRegion(
                     x: 10,
                     y: 20,
@@ -193,20 +188,19 @@ final class IDisplayCaptureTests: XCTestCase {
         )
     }
 
-    func testFullDamageDominatesPendingDelta() {
+    @Test func fullDamageDominatesPendingDelta() {
         let delta = iDisplayDamageState(
             from: [
                 CGRect(x: 10, y: 10, width: 20, height: 20),
             ]
         )
 
-        XCTAssertEqual(
-            iDisplayMergeDamage(.full, delta),
-            .full
+        #expect(
+            iDisplayMergeDamage(.full, delta) == .full
         )
     }
 
-    func testMergedCoverageFallbackPreservesCandidateUnion() {
+    @Test func mergedCoverageFallbackPreservesCandidateUnion() {
         let large = iDisplayDamageDecision(
             from: [
                 CGRect(x: 0, y: 0, width: 4300, height: 2880),
@@ -220,14 +214,12 @@ final class IDisplayCaptureTests: XCTestCase {
 
         let merged = iDisplayMergeDamageDecision(large, later)
 
-        XCTAssertEqual(merged.damage, .full)
-        XCTAssertEqual(
-            merged.fullReason,
-            .mergedCoverageThreshold
+        #expect(merged.damage == .full)
+        #expect(
+            merged.fullReason == .mergedCoverageThreshold
         )
-        XCTAssertEqual(
-            merged.candidateRegions,
-            [
+        #expect(
+            merged.candidateRegions == [
                 IDisplayDamageRegion(
                     x: 0,
                     y: 0,
@@ -244,7 +236,7 @@ final class IDisplayCaptureTests: XCTestCase {
         )
     }
 
-    func testMergedDamageReportsCoverageFallbackReason() {
+    @Test func mergedDamageReportsCoverageFallbackReason() {
         let first = iDisplayDamageDecision(
             from: [
                 CGRect(x: 0, y: 0, width: 2200, height: 2880),
@@ -258,13 +250,13 @@ final class IDisplayCaptureTests: XCTestCase {
 
         let merged = iDisplayMergeDamageDecision(first, second)
 
-        XCTAssertEqual(merged.damage, .full)
-        XCTAssertEqual(merged.fullReason, .mergedCoverageThreshold)
-        XCTAssertEqual(merged.rectCount, 2)
-        XCTAssertEqual(merged.pixelCount, 4400 * 2880)
+        #expect(merged.damage == .full)
+        #expect(merged.fullReason == .mergedCoverageThreshold)
+        #expect(merged.rectCount == 2)
+        #expect(merged.pixelCount == 4400 * 2880)
     }
 
-    func testTileFlagsMergeIntoExactRectangles() {
+    @Test func tileFlagsMergeIntoExactRectangles() {
         let regions = iDisplayDamageRegionsFromTileFlags(
             [
                 1, 1, 0, 0,
@@ -275,9 +267,8 @@ final class IDisplayCaptureTests: XCTestCase {
             frameHeight: 128
         )
 
-        XCTAssertEqual(
-            regions,
-            [
+        #expect(
+            regions == [
                 IDisplayDamageRegion(
                     x: 0,
                     y: 0,
@@ -294,7 +285,7 @@ final class IDisplayCaptureTests: XCTestCase {
         )
     }
 
-    func testTileFlagsCoarsenInsteadOfExceedingWireRectLimit() {
+    @Test func tileFlagsCoarsenInsteadOfExceedingWireRectLimit() {
         let tileSize = 64
         let frameWidth = 1024
         let frameHeight = 1024
@@ -317,14 +308,14 @@ final class IDisplayCaptureTests: XCTestCase {
             maximumRegions: 64
         )
 
-        XCTAssertLessThanOrEqual(regions.count, 64)
+        #expect(regions.count <= 64)
 
         for row in 0..<rows {
             for column in 0..<columns
             where flags[row * columns + column] != 0 {
                 let tileX = column * tileSize
                 let tileY = row * tileSize
-                XCTAssertTrue(
+                #expect(
                     regions.contains { region in
                         region.x <= tileX
                             && region.y <= tileY
@@ -339,11 +330,8 @@ final class IDisplayCaptureTests: XCTestCase {
         }
     }
 
-    func testMetalContentDiffRefinesLargeFalseDamage() throws {
-        guard MTLCreateSystemDefaultDevice() != nil else {
-            throw XCTSkip("Metal device unavailable")
-        }
-
+    @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
+    func metalContentDiffRefinesLargeFalseDamage() throws {
         let baseline = try makeMetalBGRAFrame()
         let unchanged = try makeMetalBGRAFrame()
         let alphaOnly = try makeMetalBGRAFrame()
@@ -366,18 +354,16 @@ final class IDisplayCaptureTests: XCTestCase {
                 ),
             ]
         )
-        XCTAssertEqual(largeDecision.damage, .full)
-        XCTAssertEqual(
-            largeDecision.fullReason,
-            .coverageThreshold
+        #expect(largeDecision.damage == .full)
+        #expect(
+            largeDecision.fullReason == .coverageThreshold
         )
 
         let conversionDamage = converter.conversionDamage(
             for: largeDecision
         )
-        XCTAssertEqual(
-            conversionDamage,
-            .regions([
+        #expect(
+            conversionDamage == .regions([
                 IDisplayDamageRegion(
                     x: 0,
                     y: 0,
@@ -395,30 +381,24 @@ final class IDisplayCaptureTests: XCTestCase {
             try converter.refineConvertedDamage(
                 decision: largeDecision
             )
-        XCTAssertTrue(unchangedRefinement.applied)
-        XCTAssertEqual(
-            unchangedRefinement.decision.damage,
-            .regions([])
+        #expect(unchangedRefinement.applied)
+        #expect(
+            unchangedRefinement.decision.damage == .regions([])
         )
-        XCTAssertEqual(
-            unchangedRefinement.decision.pixelCount,
-            0
+        #expect(
+            unchangedRefinement.decision.pixelCount == 0
         )
-        XCTAssertEqual(
-            unchangedRefinement.changedPairCount,
-            0
+        #expect(
+            unchangedRefinement.changedPairCount == 0
         )
-        XCTAssertEqual(
-            unchangedRefinement.changedWireByteCount,
-            0
+        #expect(
+            unchangedRefinement.changedWireByteCount == 0
         )
-        XCTAssertEqual(
-            unchangedRefinement.meanWireByteDelta,
-            0
+        #expect(
+            unchangedRefinement.meanWireByteDelta == 0
         )
-        XCTAssertEqual(
-            unchangedRefinement.maxWireByteDelta,
-            0
+        #expect(
+            unchangedRefinement.maxWireByteDelta == 0
         )
 
         try fillBGRA(
@@ -442,18 +422,15 @@ final class IDisplayCaptureTests: XCTestCase {
             try converter.refineConvertedDamage(
                 decision: largeDecision
             )
-        XCTAssertTrue(alphaRefinement.applied)
-        XCTAssertEqual(
-            alphaRefinement.decision.damage,
-            .regions([])
+        #expect(alphaRefinement.applied)
+        #expect(
+            alphaRefinement.decision.damage == .regions([])
         )
-        XCTAssertEqual(
-            alphaRefinement.changedPairCount,
-            0
+        #expect(
+            alphaRefinement.changedPairCount == 0
         )
-        XCTAssertEqual(
-            alphaRefinement.changedWireByteCount,
-            0
+        #expect(
+            alphaRefinement.changedWireByteCount == 0
         )
 
         try fillBGRA(
@@ -477,10 +454,9 @@ final class IDisplayCaptureTests: XCTestCase {
             try converter.refineConvertedDamage(
                 decision: largeDecision
             )
-        XCTAssertTrue(changedRefinement.applied)
-        XCTAssertEqual(
-            changedRefinement.decision.damage,
-            .regions([
+        #expect(changedRefinement.applied)
+        #expect(
+            changedRefinement.decision.damage == .regions([
                 IDisplayDamageRegion(
                     x: 64,
                     y: 64,
@@ -489,33 +465,25 @@ final class IDisplayCaptureTests: XCTestCase {
                 ),
             ])
         )
-        XCTAssertEqual(
-            changedRefinement.decision.pixelCount,
-            64 * 64
+        #expect(
+            changedRefinement.decision.pixelCount == 64 * 64
         )
-        XCTAssertEqual(
-            changedRefinement.changedPairCount,
-            16 * 16 / 2
+        #expect(
+            changedRefinement.changedPairCount == 16 * 16 / 2
         )
-        XCTAssertEqual(
-            changedRefinement.changedWireByteCount,
-            16 * 16
+        #expect(
+            changedRefinement.changedWireByteCount == 16 * 16
         )
-        XCTAssertEqual(
-            changedRefinement.meanWireByteDelta,
-            255
+        #expect(
+            changedRefinement.meanWireByteDelta == 255
         )
-        XCTAssertEqual(
-            changedRefinement.maxWireByteDelta,
-            255
+        #expect(
+            changedRefinement.maxWireByteDelta == 255
         )
     }
 
-    func testWireDomainRefinementDropsRGBChangesThatQuantizeIdentically() throws {
-        guard MTLCreateSystemDefaultDevice() != nil else {
-            throw XCTSkip("Metal device unavailable")
-        }
-
+    @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
+    func wireDomainRefinementDropsRGBChangesThatQuantizeIdentically() throws {
         let baseline = try makeMetalBGRAFrame()
         let quantizedSame = try makeMetalBGRAFrame()
         let patch = CGRect(x: 100, y: 100, width: 16, height: 16)
@@ -565,20 +533,16 @@ final class IDisplayCaptureTests: XCTestCase {
             decision: largeDecision
         )
 
-        XCTAssertTrue(refinement.applied)
-        XCTAssertEqual(
-            refinement.decision.damage,
-            .regions([])
+        #expect(refinement.applied)
+        #expect(
+            refinement.decision.damage == .regions([])
         )
-        XCTAssertEqual(refinement.changedPairCount, 0)
-        XCTAssertEqual(refinement.changedWireByteCount, 0)
+        #expect(refinement.changedPairCount == 0)
+        #expect(refinement.changedWireByteCount == 0)
     }
 
-    func testMetalYUV422ConverterPacksRedBluePairAsBT709FullRange() throws {
-        guard MTLCreateSystemDefaultDevice() != nil else {
-            throw XCTSkip("Metal device unavailable")
-        }
-
+    @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
+    func metalYUV422ConverterPacksRedBluePairAsBT709FullRange() throws {
         let attributes: [CFString: Any] = [
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: NSDictionary(),
@@ -592,17 +556,17 @@ final class IDisplayCaptureTests: XCTestCase {
             attributes as CFDictionary,
             &pixelBuffer
         )
-        XCTAssertEqual(createStatus, kCVReturnSuccess)
+        #expect(createStatus == kCVReturnSuccess)
 
-        let buffer = try XCTUnwrap(pixelBuffer)
+        let buffer = try #require(pixelBuffer)
         let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
-        XCTAssertEqual(lockStatus, kCVReturnSuccess)
+        #expect(lockStatus == kCVReturnSuccess)
         guard lockStatus == kCVReturnSuccess else {
             return
         }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else {
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            XCTFail("failed to access test BGRA pixel buffer")
+            Issue.record("failed to access test BGRA pixel buffer")
             return
         }
 
@@ -644,9 +608,8 @@ final class IDisplayCaptureTests: XCTestCase {
         let output = converted.base
             .advanced(by: pairIndex * 4)
             .assumingMemoryBound(to: UInt8.self)
-        XCTAssertEqual(
-            Array(UnsafeBufferPointer(start: output, count: 4)),
-            [54, 177, 18, 185]
+        #expect(
+            Array(UnsafeBufferPointer(start: output, count: 4)) == [54, 177, 18, 185]
         )
     }
 
@@ -664,11 +627,11 @@ final class IDisplayCaptureTests: XCTestCase {
             attributes as CFDictionary,
             &pixelBuffer
         )
-        XCTAssertEqual(status, kCVReturnSuccess)
+        #expect(status == kCVReturnSuccess)
 
-        let buffer = try XCTUnwrap(pixelBuffer)
+        let buffer = try #require(pixelBuffer)
         let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
-        XCTAssertEqual(lockStatus, kCVReturnSuccess)
+        #expect(lockStatus == kCVReturnSuccess)
         guard lockStatus == kCVReturnSuccess,
               let base = CVPixelBufferGetBaseAddress(buffer) else {
             throw IDisplayCaptureError(
@@ -699,7 +662,7 @@ final class IDisplayCaptureTests: XCTestCase {
         let y1 = Int(rect.maxY)
 
         let lockStatus = CVPixelBufferLockBaseAddress(buffer, [])
-        XCTAssertEqual(lockStatus, kCVReturnSuccess)
+        #expect(lockStatus == kCVReturnSuccess)
         guard lockStatus == kCVReturnSuccess,
               let base = CVPixelBufferGetBaseAddress(buffer) else {
             throw IDisplayCaptureError(
