@@ -1,14 +1,38 @@
 //! RTMGRP_LINK subscription with an initial RTM_GETLINK query on the same socket.
 //! Parsing uses checked byte slices rather than casting possibly unaligned data.
 
+#[cfg(target_os = "linux")]
 use crate::lifecycle::Link;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+// The rtnetlink numbers are kernel ABI. Linux takes them from libc. Any other
+// host only runs the parser tests below, against the same numbers written out.
+#[cfg(target_os = "linux")]
+use libc::{
+    IFF_LOWER_UP, IFLA_IFNAME, NLMSG_ERROR, NLMSG_OVERRUN, NLM_F_REQUEST, RTM_DELLINK, RTM_GETLINK,
+    RTM_NEWLINK,
+};
+#[cfg(not(target_os = "linux"))]
+use rtnetlink_abi::*;
+#[cfg(any(test, not(target_os = "linux")))]
+mod rtnetlink_abi {
+    pub const NLMSG_ERROR: i32 = 2;
+    pub const NLMSG_OVERRUN: i32 = 4;
+    pub const NLM_F_REQUEST: i32 = 1;
+    pub const RTM_NEWLINK: u16 = 16;
+    pub const RTM_DELLINK: u16 = 17;
+    pub const RTM_GETLINK: u16 = 18;
+    pub const IFLA_IFNAME: u16 = 3;
+    pub const IFF_LOWER_UP: i32 = 0x10000;
+}
 
 const HEADER: usize = 16; // struct nlmsghdr
 const LINK_INFO: usize = 16; // struct ifinfomsg
 const INITIAL_QUERY: u32 = 1;
 
+#[cfg(target_os = "linux")]
 pub struct LinkMonitor {
     fd: OwnedFd,
     interface: String,
@@ -16,6 +40,7 @@ pub struct LinkMonitor {
     pub initialized: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl LinkMonitor {
     pub fn new(interface: &str) -> io::Result<Self> {
         // SAFETY: socket returns a new descriptor, uniquely owned below.
@@ -173,11 +198,11 @@ fn initial_query(interface: &str) -> Vec<u8> {
     let length = HEADER + LINK_INFO + align(attr_len);
     let mut bytes = vec![0; length];
     bytes[0..4].copy_from_slice(&(length as u32).to_ne_bytes());
-    bytes[4..6].copy_from_slice(&libc::RTM_GETLINK.to_ne_bytes());
-    bytes[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
+    bytes[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+    bytes[6..8].copy_from_slice(&(NLM_F_REQUEST as u16).to_ne_bytes());
     bytes[8..12].copy_from_slice(&INITIAL_QUERY.to_ne_bytes());
     bytes[32..34].copy_from_slice(&(attr_len as u16).to_ne_bytes());
-    bytes[34..36].copy_from_slice(&libc::IFLA_IFNAME.to_ne_bytes());
+    bytes[34..36].copy_from_slice(&IFLA_IFNAME.to_ne_bytes());
     bytes[36..36 + interface.len()].copy_from_slice(interface.as_bytes());
     bytes
 }
@@ -196,7 +221,7 @@ fn parse(mut bytes: &[u8]) -> io::Result<Vec<(u32, Message)>> {
         let sequence = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
         let body = &bytes[HEADER..length];
         match kind as i32 {
-            libc::NLMSG_ERROR => {
+            NLMSG_ERROR => {
                 if body.len() < 4 {
                     return Err(invalid("short netlink error"));
                 }
@@ -210,8 +235,8 @@ fn parse(mut bytes: &[u8]) -> io::Result<Vec<(u32, Message)>> {
                     ));
                 }
             }
-            libc::NLMSG_OVERRUN => return Err(invalid("rtnetlink notification overrun")),
-            _ if kind == libc::RTM_NEWLINK || kind == libc::RTM_DELLINK => {
+            NLMSG_OVERRUN => return Err(invalid("rtnetlink notification overrun")),
+            _ if kind == RTM_NEWLINK || kind == RTM_DELLINK => {
                 if body.len() < LINK_INFO {
                     return Err(invalid("short ifinfomsg"));
                 }
@@ -228,7 +253,7 @@ fn parse(mut bytes: &[u8]) -> io::Result<Vec<(u32, Message)>> {
                     if length < 4 || length > attrs.len() {
                         return Err(invalid("invalid link attribute length"));
                     }
-                    if kind == libc::IFLA_IFNAME {
+                    if kind == IFLA_IFNAME {
                         let value = &attrs[4..length];
                         let end = value
                             .iter()
@@ -238,7 +263,7 @@ fn parse(mut bytes: &[u8]) -> io::Result<Vec<(u32, Message)>> {
                     }
                     attrs = &attrs[align(length).min(attrs.len())..];
                 }
-                let required = (libc::IFF_UP | libc::IFF_LOWER_UP) as u32;
+                let required = (libc::IFF_UP | IFF_LOWER_UP) as u32;
                 messages.push((
                     sequence,
                     Message::Link {
@@ -246,7 +271,7 @@ fn parse(mut bytes: &[u8]) -> io::Result<Vec<(u32, Message)>> {
                             .ok_or_else(|| invalid("link notification lacks interface name"))?,
                         index,
                         up: flags & required == required,
-                        deleted: kind == libc::RTM_DELLINK,
+                        deleted: kind == RTM_DELLINK,
                     },
                 ));
             }
@@ -272,13 +297,13 @@ mod tests {
 
     #[test]
     fn parses_carrier_admin_down_and_delete_without_losing_event_order() {
-        let up = libc::IFF_UP | libc::IFF_LOWER_UP;
+        let up = libc::IFF_UP | IFF_LOWER_UP;
         let mut bytes = Vec::new();
         for (kind, flags) in [
-            (libc::RTM_NEWLINK, up),
-            (libc::RTM_NEWLINK, libc::IFF_UP),
-            (libc::RTM_NEWLINK, libc::IFF_LOWER_UP),
-            (libc::RTM_DELLINK, up),
+            (RTM_NEWLINK, up),
+            (RTM_NEWLINK, libc::IFF_UP),
+            (RTM_NEWLINK, IFF_LOWER_UP),
+            (RTM_DELLINK, up),
         ] {
             bytes.extend(notification(kind, flags));
         }
@@ -304,11 +329,25 @@ mod tests {
         assert_eq!(events.len(), 4);
     }
 
+    /// The numbers other hosts test against are the ones Linux runs with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn written_out_rtnetlink_numbers_match_libc() {
+        assert_eq!(rtnetlink_abi::NLMSG_ERROR, libc::NLMSG_ERROR);
+        assert_eq!(rtnetlink_abi::NLMSG_OVERRUN, libc::NLMSG_OVERRUN);
+        assert_eq!(rtnetlink_abi::NLM_F_REQUEST, libc::NLM_F_REQUEST);
+        assert_eq!(rtnetlink_abi::RTM_NEWLINK, libc::RTM_NEWLINK);
+        assert_eq!(rtnetlink_abi::RTM_DELLINK, libc::RTM_DELLINK);
+        assert_eq!(rtnetlink_abi::RTM_GETLINK, libc::RTM_GETLINK);
+        assert_eq!(rtnetlink_abi::IFLA_IFNAME, libc::IFLA_IFNAME);
+        assert_eq!(rtnetlink_abi::IFF_LOWER_UP, libc::IFF_LOWER_UP);
+    }
+
     #[test]
     fn missing_initial_interface_is_a_normal_result() {
         let mut bytes = vec![0; HEADER + 4];
         bytes[..4].copy_from_slice(&20_u32.to_ne_bytes());
-        bytes[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        bytes[4..6].copy_from_slice(&(NLMSG_ERROR as u16).to_ne_bytes());
         bytes[8..12].copy_from_slice(&INITIAL_QUERY.to_ne_bytes());
         bytes[16..20].copy_from_slice(&(-libc::ENODEV).to_ne_bytes());
         assert_eq!(
@@ -324,7 +363,7 @@ mod tests {
 
     #[test]
     fn malformed_notifications_fail_instead_of_silently_losing_disconnects() {
-        let bytes = notification(libc::RTM_NEWLINK, libc::IFF_UP);
+        let bytes = notification(RTM_NEWLINK, libc::IFF_UP);
         for length in 1..bytes.len() {
             assert!(parse(&bytes[..length]).is_err());
         }

@@ -1,3 +1,8 @@
+// idisplayd runs on Linux: rtnetlink, signalfd and the DRM worker exist nowhere
+// else. On another host the crate builds only so that `cargo test` can run the
+// platform-neutral rules there, which leaves the supervisor's helpers unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 mod control;
 mod discovery;
 mod drm;
@@ -209,6 +214,15 @@ fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) ->
     command.spawn()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn run_daemon(_options: Options) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "idisplayd supervises a Linux appliance; only --self-test runs on this host",
+    ))
+}
+
+#[cfg(target_os = "linux")]
 fn run_daemon(options: Options) -> io::Result<()> {
     println!(
         "idisplayd: interface={} bind={} control_bind={} backlight={} device={} worker={}",
@@ -275,6 +289,7 @@ fn stop_worker(worker: &mut Option<Child>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn supervise(
     options: &Options,
     signals: &process::Signals,

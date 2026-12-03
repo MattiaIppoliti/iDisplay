@@ -80,15 +80,8 @@ impl ControlServer {
         let initial_unit = raw_to_logical_unit(raw_brightness, max_brightness) as u8;
         let current_unit = Arc::new(Mutex::new(initial_unit));
 
-        let mut pipe_fds = [-1_i32; 2];
-        let pipe_result =
-            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-        if pipe_result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let brightness_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let brightness_write = Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
+        let (brightness_read, brightness_write) = nonblocking_pipe()?;
+        let brightness_write = Arc::new(brightness_write);
 
         publish_output(brightness_write.as_raw_fd(), initial_unit)?;
 
@@ -427,6 +420,32 @@ fn publish_output(fd: RawFd, fine_unit: u8) -> io::Result<()> {
         io::ErrorKind::WriteZero,
         "brightness output pipe short write",
     ))
+}
+
+/// A close-on-exec, non-blocking pipe: (read end, write end).
+fn nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1_i32; 2];
+    #[cfg(target_os = "linux")]
+    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    #[cfg(not(target_os = "linux"))]
+    let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ends = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+    // pipe2 is Linux-only. Hosts that only run the tests set the flags after.
+    #[cfg(not(target_os = "linux"))]
+    for fd in fds {
+        let set = unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+                && libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) == 0
+        };
+        if !set {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(ends)
 }
 
 fn write_response(stream: &mut impl Write, magic: &[u8; 8], value: u8) -> io::Result<()> {

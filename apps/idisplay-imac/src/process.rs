@@ -1,17 +1,21 @@
 //! Linux process notifications and bounded, graceful child cleanup.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 pub struct Signals {
     fd: OwnedFd,
     previous_mask: libc::sigset_t,
 }
 
+#[cfg(target_os = "linux")]
 impl Signals {
     /// The daemon is single-threaded. Block these signals before spawning any
     /// children, then consume them in poll/signalfd instead of async handlers.
@@ -75,6 +79,7 @@ impl Signals {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Signals {
     fn drop(&mut self) {
         // SAFETY: restore this thread's saved mask after child cleanup.
@@ -208,6 +213,7 @@ mod tests {
         TestChild(child)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn child_unblocks_signals_and_is_reaped_after_graceful_cleanup() {
         let _signals = Signals::new().unwrap();

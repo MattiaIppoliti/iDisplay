@@ -1,6 +1,8 @@
 //! Real daemon/child processes, but no DRM access or module writes.
 //! Host-network tests use a deliberately nonexistent interface; the one real
 //! link-configuration test runs inside an isolated network namespace.
+//! Linux only: the daemon it spawns needs rtnetlink and signalfd.
+#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
