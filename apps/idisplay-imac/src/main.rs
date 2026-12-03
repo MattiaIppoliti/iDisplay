@@ -16,6 +16,7 @@ use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_INTERFACE: &str = "thunderbolt0";
@@ -252,7 +253,8 @@ fn run_daemon(options: Options) -> io::Result<()> {
             backlight_root.display()
         );
     }
-    let control_server = control::ControlServer::start(&options.control_bind, &backlight_root)?;
+    let brightness = Arc::new(control::Brightness::open(&backlight_root)?);
+    control::start_server(&options.control_bind, Arc::clone(&brightness))?;
 
     let service_port = bind_port(&options.bind).map_err(io::Error::other)?;
     let _advertiser = match discovery::Advertiser::start(&options.interface, service_port) {
@@ -267,7 +269,7 @@ fn run_daemon(options: Options) -> io::Result<()> {
         options.interface
     );
     let mut worker: Option<Child> = None;
-    let result = supervise(&options, &signals, &mut links, &mut worker, &control_server);
+    let result = supervise(&options, &signals, &mut links, &mut worker, &brightness);
     // Notification failures (including lost netlink events) must also close
     // any old accepted connection. This applies outside systemd as well.
     if let Err(error) = &result {
@@ -295,7 +297,7 @@ fn supervise(
     signals: &process::Signals,
     links: &mut link::LinkMonitor,
     worker: &mut Option<Child>,
-    control_server: &control::ControlServer,
+    brightness: &control::Brightness,
 ) -> io::Result<()> {
     let mut state = Lifecycle::default();
     let mut next_link_attempt = Instant::now();
@@ -416,13 +418,13 @@ fn supervise(
                 device_diagnostic = diagnostic;
             }
             if let Ok(Some(device)) = selection {
-                if let Err(error) = control_server.prepare_worker() {
+                if let Err(error) = brightness.reseed_worker() {
                     eprintln!("idisplayd: failed to seed video-worker brightness: {error}");
                     next_worker_attempt = now + RETRY_DELAY;
                     continue;
                 }
 
-                match spawn_video_worker(options, &device.path, control_server.output_fd()) {
+                match spawn_video_worker(options, &device.path, brightness.worker_fd()) {
                     Ok(child) => {
                         worker_starts = worker_starts.saturating_add(1);
                         println!(

@@ -1,11 +1,11 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 pub const DEFAULT_CONTROL_BIND: &str = concat!("[::]:", env!("IDS_CONTROL_PORT"));
 pub const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight/acpi_video0";
@@ -50,16 +50,23 @@ enum ControlRequest {
     SetMute(bool),
 }
 
-pub struct ControlServer {
-    _thread: JoinHandle<()>,
-    brightness_read: OwnedFd,
-    brightness_write: Arc<OwnedFd>,
-    current_unit: Arc<Mutex<u8>>,
+/// The panel's brightness, as one unit in 0...64.
+///
+/// Three things have to agree on it: the sysfs backlight, the unit this process
+/// remembers, and the byte the video worker reads to dim the picture below the
+/// backlight's floor. A change holds one lock across all three, so two clients
+/// stepping at once cannot leave the backlight and the worker on different units.
+pub struct Brightness {
+    backlight_root: PathBuf,
+    max_brightness: u32,
+    unit: Mutex<u8>,
+    worker_read: OwnedFd,
+    worker_write: OwnedFd,
 }
 
-impl ControlServer {
-    pub fn start(bind: &str, backlight_root: &Path) -> io::Result<Self> {
-        let listener = TcpListener::bind(bind)?;
+impl Brightness {
+    /// Reads the backlight and queues its unit for the first video worker.
+    pub fn open(backlight_root: &Path) -> io::Result<Self> {
         let max_brightness = read_value(&backlight_root.join("max_brightness"))?;
         if max_brightness == 0 {
             return Err(io::Error::new(
@@ -77,22 +84,14 @@ impl ControlServer {
             ));
         }
 
-        let initial_unit = raw_to_logical_unit(raw_brightness, max_brightness) as u8;
-        let current_unit = Arc::new(Mutex::new(initial_unit));
-
-        let (brightness_read, brightness_write) = nonblocking_pipe()?;
-        let brightness_write = Arc::new(brightness_write);
-
-        publish_output(brightness_write.as_raw_fd(), initial_unit)?;
-
-        let backlight_root = backlight_root.to_path_buf();
-        let thread_current = Arc::clone(&current_unit);
-        let thread_write = Arc::clone(&brightness_write);
+        let unit = raw_to_logical_unit(raw_brightness, max_brightness) as u8;
+        let (worker_read, worker_write) = nonblocking_pipe()?;
+        publish_output(worker_write.as_raw_fd(), unit)?;
 
         println!(
-            "idisplayd: control listening on {bind}; brightness_backend={} logical={}/{} physical={}/{} software_floor={}/{}",
+            "idisplayd: brightness_backend={} logical={}/{} physical={}/{} software_floor={}/{}",
             backlight_root.display(),
-            initial_unit,
+            unit,
             BRIGHTNESS_FINE_STEPS,
             raw_brightness,
             max_brightness,
@@ -100,41 +99,30 @@ impl ControlServer {
             BRIGHTNESS_FINE_STEPS
         );
 
-        let thread = thread::Builder::new()
-            .name("idisplay-control".to_string())
-            .spawn(move || {
-                serve(
-                    listener,
-                    backlight_root,
-                    max_brightness,
-                    thread_current,
-                    thread_write,
-                )
-            })?;
-
         Ok(Self {
-            _thread: thread,
-            brightness_read,
-            brightness_write,
-            current_unit,
+            backlight_root: backlight_root.to_path_buf(),
+            max_brightness,
+            unit: Mutex::new(unit),
+            worker_read,
+            worker_write,
         })
     }
 
-    pub fn output_fd(&self) -> RawFd {
-        self.brightness_read.as_raw_fd()
+    /// The read end the video worker inherits: one byte per brightness change.
+    pub fn worker_fd(&self) -> RawFd {
+        self.worker_read.as_raw_fd()
     }
 
-    pub fn prepare_worker(&self) -> io::Result<()> {
-        let current_unit = self
-            .current_unit
-            .lock()
-            .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
+    /// Call before starting a video worker. Units queued for a worker that has
+    /// exited are discarded, and the new one finds exactly the current unit.
+    pub fn reseed_worker(&self) -> io::Result<()> {
+        let unit = self.lock()?;
 
         let mut buffer = [0_u8; 256];
         loop {
             let read = unsafe {
                 libc::read(
-                    self.brightness_read.as_raw_fd(),
+                    self.worker_read.as_raw_fd(),
                     buffer.as_mut_ptr().cast(),
                     buffer.len(),
                 )
@@ -155,33 +143,69 @@ impl ControlServer {
             return Err(error);
         }
 
-        publish_output(self.brightness_write.as_raw_fd(), *current_unit)
+        publish_output(self.worker_write.as_raw_fd(), *unit)
+    }
+
+    fn current(&self) -> io::Result<u8> {
+        Ok(*self.lock()?)
+    }
+
+    fn set(&self, unit: u32) -> io::Result<u8> {
+        self.change(|_| unit)
+    }
+
+    fn step(&self, step: BrightnessStep) -> io::Result<u8> {
+        self.change(|unit| stepped_logical_brightness(unit, step))
+    }
+
+    /// Backlight first: a unit the backlight refused is neither remembered nor
+    /// sent to the worker.
+    fn change(&self, target: impl FnOnce(u32) -> u32) -> io::Result<u8> {
+        let mut unit = self.lock()?;
+        let old_unit = u32::from(*unit);
+        let target_unit = target(old_unit);
+        apply_unit(
+            &self.backlight_root,
+            self.max_brightness,
+            old_unit,
+            target_unit,
+        )?;
+        *unit = target_unit as u8;
+        publish_output(self.worker_write.as_raw_fd(), target_unit as u8)?;
+        Ok(target_unit as u8)
+    }
+
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, u8>> {
+        self.unit
+            .lock()
+            .map_err(|_| io::Error::other("brightness state lock poisoned"))
     }
 }
 
-fn serve(
-    listener: TcpListener,
-    backlight_root: PathBuf,
-    max_brightness: u32,
-    current_unit: Arc<Mutex<u8>>,
-    brightness_write: Arc<OwnedFd>,
-) {
+/// Serves brightness, volume and mute requests on `bind` from a background
+/// thread, one more thread per client, for the life of the process.
+pub fn start_server(bind: &str, brightness: Arc<Brightness>) -> io::Result<()> {
+    let listener = TcpListener::bind(bind)?;
+    println!("idisplayd: control listening on {bind}");
+    thread::Builder::new()
+        .name("idisplay-control".to_string())
+        .spawn(move || serve(listener, brightness))?;
+    Ok(())
+}
+
+fn serve(listener: TcpListener, brightness: Arc<Brightness>) {
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
-                let client_backlight_root = backlight_root.clone();
-                let client_current = Arc::clone(&current_unit);
-                let client_write = Arc::clone(&brightness_write);
+            Ok(mut stream) => {
+                let brightness = Arc::clone(&brightness);
                 if let Err(error) = thread::Builder::new()
                     .name("idisplay-control-client".to_string())
                     .spawn(move || {
-                        if let Err(error) = handle_client(
-                            stream,
-                            &client_backlight_root,
-                            max_brightness,
-                            &client_current,
-                            client_write.as_raw_fd(),
-                        ) {
+                        let result = stream.peer_addr().and_then(|peer| {
+                            println!("idisplayd: control client connected from {peer}");
+                            handle_client(&mut stream, &brightness)
+                        });
+                        if let Err(error) = result {
                             eprintln!("idisplayd: control client ended with error: {error}");
                         }
                     })
@@ -196,18 +220,9 @@ fn serve(
     }
 }
 
-fn handle_client(
-    mut stream: TcpStream,
-    backlight_root: &Path,
-    max_brightness: u32,
-    current_unit: &Mutex<u8>,
-    brightness_output_fd: RawFd,
-) -> io::Result<()> {
-    println!(
-        "idisplayd: control client connected from {}",
-        stream.peer_addr()?
-    );
-
+/// Answers requests until the client hangs up. A malformed request, or one the
+/// backlight or the mixer refuses, ends the client with that error.
+fn handle_client(stream: &mut (impl Read + Write), brightness: &Brightness) -> io::Result<()> {
     loop {
         let mut message = [0_u8; MESSAGE_SIZE];
         match stream.read_exact(&mut message) {
@@ -220,43 +235,23 @@ fn handle_client(
 
         match parse_message(&message)? {
             ControlRequest::BrightnessStep(step) => {
-                let mut current = current_unit
-                    .lock()
-                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
-                let old_unit = u32::from(*current);
-                let target_unit = stepped_logical_brightness(old_unit, step);
-                apply_unit(backlight_root, max_brightness, old_unit, target_unit)?;
-                *current = target_unit as u8;
-                publish_output(brightness_output_fd, target_unit as u8)?;
-                drop(current);
-                write_response(&mut stream, RESPONSE_MAGIC, target_unit as u8)?;
+                let unit = brightness.step(step)?;
+                write_response(stream, RESPONSE_MAGIC, unit)?;
             }
-            ControlRequest::SetBrightnessFineUnit(target_unit) => {
-                let mut current = current_unit
-                    .lock()
-                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
-                let old_unit = u32::from(*current);
-                apply_unit(backlight_root, max_brightness, old_unit, target_unit)?;
-                *current = target_unit as u8;
-                publish_output(brightness_output_fd, target_unit as u8)?;
-                drop(current);
-                write_response(&mut stream, RESPONSE_MAGIC, target_unit as u8)?;
+            ControlRequest::SetBrightnessFineUnit(unit) => {
+                let unit = brightness.set(unit)?;
+                write_response(stream, RESPONSE_MAGIC, unit)?;
             }
             ControlRequest::QueryBrightness => {
-                let current = current_unit
-                    .lock()
-                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
-                let unit = *current;
-                drop(current);
-                write_response(&mut stream, RESPONSE_MAGIC, unit)?;
+                write_response(stream, RESPONSE_MAGIC, brightness.current()?)?;
             }
             ControlRequest::SetVolumeUnit(unit) => {
                 apply_volume_unit(unit)?;
-                write_response(&mut stream, VOLUME_RESPONSE_MAGIC, unit)?;
+                write_response(stream, VOLUME_RESPONSE_MAGIC, unit)?;
             }
             ControlRequest::SetMute(muted) => {
                 apply_mute(muted)?;
-                write_response(&mut stream, MUTE_RESPONSE_MAGIC, u8::from(muted))?;
+                write_response(stream, MUTE_RESPONSE_MAGIC, u8::from(muted))?;
             }
         }
     }
@@ -625,6 +620,145 @@ mod tests {
         let explicit = Path::new("/nonexistent/idisplay-backlight");
         class.device("acpi_video0", "firmware");
         assert_eq!(resolve_backlight_root(explicit, &class.0), explicit);
+    }
+
+    /// A backlight directory with two-digit values, so that the non-truncating
+    /// sysfs write leaves a clean number in a plain file.
+    fn panel(tag: &str, max: u32, raw: u32) -> (BacklightClass, Brightness) {
+        let class = BacklightClass::new(tag);
+        fs::write(class.0.join("max_brightness"), format!("{max}\n")).unwrap();
+        fs::write(class.0.join("brightness"), format!("{raw}\n")).unwrap();
+        let brightness = Brightness::open(&class.0).unwrap();
+        (class, brightness)
+    }
+
+    fn backlight(class: &BacklightClass) -> String {
+        fs::read_to_string(class.0.join("brightness")).unwrap()
+    }
+
+    /// Everything the video worker would read from its end of the pipe.
+    fn worker_bytes(brightness: &Brightness) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut byte = 0_u8;
+        while unsafe { libc::read(brightness.worker_fd(), (&mut byte as *mut u8).cast(), 1) } == 1 {
+            bytes.push(byte);
+        }
+        bytes
+    }
+
+    #[test]
+    fn open_reads_the_backlight_and_seeds_the_worker() {
+        let (_class, brightness) = panel("open", 79, 79);
+        assert_eq!(brightness.current().unwrap(), 64);
+        assert_eq!(worker_bytes(&brightness), [64]);
+
+        let class = BacklightClass::new("open-invalid");
+        fs::write(class.0.join("max_brightness"), "0\n").unwrap();
+        fs::write(class.0.join("brightness"), "0\n").unwrap();
+        assert!(Brightness::open(&class.0).is_err());
+        fs::write(class.0.join("max_brightness"), "50\n").unwrap();
+        fs::write(class.0.join("brightness"), "51\n").unwrap();
+        assert!(Brightness::open(&class.0).is_err());
+    }
+
+    #[test]
+    fn a_change_moves_backlight_unit_and_worker_together() {
+        let (class, brightness) = panel("set", 79, 79);
+        assert_eq!(brightness.set(37).unwrap(), 37);
+        assert_eq!(backlight(&class), "37\n");
+        assert_eq!(brightness.current().unwrap(), 37);
+
+        assert_eq!(brightness.step(BrightnessStep::Up).unwrap(), 41);
+        assert_eq!(backlight(&class), "43\n");
+        assert_eq!(brightness.step(BrightnessStep::FineDown).unwrap(), 40);
+        assert_eq!(backlight(&class), "42\n");
+        assert_eq!(brightness.current().unwrap(), 40);
+
+        assert_eq!(worker_bytes(&brightness), [64, 37, 41, 40]);
+    }
+
+    #[test]
+    fn below_the_floor_the_worker_dims_and_the_backlight_stays_at_zero() {
+        let (_class, brightness) = panel("floor", 79, 79);
+        assert_eq!(brightness.set(5).unwrap(), 5);
+        assert_eq!(brightness.step(BrightnessStep::FineDown).unwrap(), 4);
+        assert_eq!(brightness.current().unwrap(), 4);
+        assert_eq!(worker_bytes(&brightness), [64, 5, 4]);
+    }
+
+    #[test]
+    fn a_refused_change_leaves_all_three_untouched() {
+        let (class, brightness) = panel("refused", 79, 79);
+        assert!(brightness.set(65).is_err());
+        assert_eq!(brightness.current().unwrap(), 64);
+        assert_eq!(backlight(&class), "79\n");
+        assert_eq!(worker_bytes(&brightness), [64]);
+    }
+
+    #[test]
+    fn reseeding_leaves_the_worker_exactly_the_current_unit() {
+        let (_class, brightness) = panel("reseed", 79, 79);
+        brightness.set(20).unwrap();
+        brightness.set(30).unwrap();
+        brightness.reseed_worker().unwrap();
+        assert_eq!(worker_bytes(&brightness), [30]);
+        brightness.reseed_worker().unwrap();
+        brightness.reseed_worker().unwrap();
+        assert_eq!(worker_bytes(&brightness), [30]);
+    }
+
+    /// One client conversation, without a socket.
+    struct Conversation {
+        requests: io::Cursor<Vec<u8>>,
+        responses: Vec<u8>,
+    }
+
+    impl Read for Conversation {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.requests.read(buffer)
+        }
+    }
+
+    impl Write for Conversation {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.responses.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn converse(brightness: &Brightness, requests: &[u8]) -> (io::Result<()>, Vec<u8>) {
+        let mut conversation = Conversation {
+            requests: io::Cursor::new(requests.to_vec()),
+            responses: Vec::new(),
+        };
+        let result = handle_client(&mut conversation, brightness);
+        (result, conversation.responses)
+    }
+
+    #[test]
+    fn a_client_sets_steps_and_queries_until_it_hangs_up() {
+        let (class, brightness) = panel("client", 79, 79);
+        let (result, responses) = converse(&brightness, b"IDSBRS01\x25IDSBRT01\x01IDSBRQ01\x00");
+        assert!(result.is_ok());
+        assert_eq!(responses, b"IDSBRV01\x25IDSBRV01\x21IDSBRV01\x21");
+        assert_eq!(backlight(&class), "31\n");
+        assert_eq!(worker_bytes(&brightness), [64, 37, 33]);
+    }
+
+    #[test]
+    fn a_malformed_request_ends_the_client_after_the_answers_so_far() {
+        let (_class, brightness) = panel("malformed", 79, 79);
+        let (result, responses) = converse(&brightness, b"IDSBRQ01\x00IDSXXX01\x00IDSBRS01\x25");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(responses, b"IDSBRV01\x40");
+        assert_eq!(brightness.current().unwrap(), 64);
+
+        let (result, responses) = converse(&brightness, b"IDSBRS01\x41");
+        assert!(result.is_err());
+        assert!(responses.is_empty());
     }
 
     #[test]
