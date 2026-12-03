@@ -14,6 +14,7 @@
 
 #include "net.h"
 #include "return_link.h"
+#include "sender_messages.h"
 #include "tb_camera.h"
 #include "link_reader.h"
 #include <pthread.h>
@@ -240,7 +241,6 @@ static void tb_receiver_poll_permissions(struct app *a);
 static int tb_receiver_input_monitoring_trusted(void);
 static int tb_receiver_accessibility_trusted(void);
 static void send_receiver_info(struct app *a);
-static void tb_receiver_apply_input_control_mode(struct app *a, const uint8_t *payload, size_t len);
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a);
 
 static int tb_receiver_is_valid_language_pref(const char *language_pref) {
@@ -663,113 +663,6 @@ static void bonjour_update(struct app *a, uint16_t port) {
     }
 }
 
-static void extract_json_string_field(const uint8_t *payload,
-                                      size_t len,
-                                      const char *key,
-                                      char *out,
-                                      size_t out_size) {
-    if (!payload || !key || !out || out_size == 0) return;
-    out[0] = '\0';
-
-    const char *text = (const char *)payload;
-    const char *pos = strstr(text, key);
-    if (!pos) return;
-
-    pos = strchr(pos, ':');
-    if (!pos) return;
-    pos = strchr(pos, '"');
-    if (!pos) return;
-    pos++;
-
-    size_t i = 0;
-    while ((size_t)(pos - text) < len && *pos && *pos != '"' && i + 1 < out_size) {
-        if (*pos == '\\' && (size_t)(pos - text + 1) < len && pos[1] != '\0') pos++;
-        out[i++] = *pos++;
-    }
-    out[i] = '\0';
-}
-
-static int extract_json_int_field(const uint8_t *payload,
-                                  size_t len,
-                                  const char *key,
-                                  int *out_value) {
-    if (!payload || !key || !out_value) return 0;
-
-    const char *text = (const char *)payload;
-    const char *pos = strstr(text, key);
-    if (!pos) return 0;
-
-    pos = strchr(pos, ':');
-    if (!pos) return 0;
-    pos++;
-    while ((size_t)(pos - text) < len && (*pos == ' ' || *pos == '\t')) pos++;
-    if ((size_t)(pos - text) >= len) return 0;
-
-    char *end = NULL;
-    long value = strtol(pos, &end, 10);
-    if (end == pos) return 0;
-    *out_value = (int)value;
-    return 1;
-}
-
-static int extract_json_bool_field(const uint8_t *payload,
-                                   size_t len,
-                                   const char *key,
-                                   int *out_value) {
-    if (!payload || !key || !out_value) return 0;
-
-    const char *text = (const char *)payload;
-    const char *pos = strstr(text, key);
-    if (!pos) return 0;
-
-    pos = strchr(pos, ':');
-    if (!pos) return 0;
-    pos++;
-    while ((size_t)(pos - text) < len && (*pos == ' ' || *pos == '\t')) pos++;
-    if ((size_t)(pos - text) >= len) return 0;
-
-    if (strncmp(pos, "true", 4) == 0) {
-        *out_value = 1;
-        return 1;
-    }
-    if (strncmp(pos, "false", 5) == 0) {
-        *out_value = 0;
-        return 1;
-    }
-    return extract_json_int_field(payload, len, key, out_value);
-}
-
-static int extract_json_double_field(const uint8_t *payload,
-                                     size_t len,
-                                     const char *key,
-                                     double *out_value) {
-    if (!payload || !key || !out_value) return 0;
-
-    const char *text = (const char *)payload;
-    const char *pos = strstr(text, key);
-    if (!pos) return 0;
-
-    pos = strchr(pos, ':');
-    if (!pos) return 0;
-    pos++;
-    while ((size_t)(pos - text) < len && (*pos == ' ' || *pos == '\t')) pos++;
-    if ((size_t)(pos - text) >= len) return 0;
-
-    char *end = NULL;
-    double value = strtod(pos, &end);
-    if (end == pos) return 0;
-    *out_value = value;
-    return 1;
-}
-
-static void tb_receiver_apply_input_control_mode(struct app *a, const uint8_t *payload, size_t len) {
-    char mode[32];
-    mode[0] = '\0';
-    extract_json_string_field(payload, len, "\"mode\"", mode, sizeof(mode));
-    snprintf(a->input_control_mode, sizeof(a->input_control_mode), "%s",
-             strcmp(mode, "keyboardOnly") == 0 ? "keyboardOnly" : "off");
-}
-
 /* ---- Callbacks: decoder → display ------------------------------------ */
 
 static int on_frame(const uint8_t *y, int y_stride,
@@ -817,45 +710,12 @@ static void present_pending_frame(struct app *a) {
     CVPixelBufferRelease(pb);
 }
 
-/* Raw passthrough: render received NV12 planes directly, bypassing the decoder.
- * Payload: [1: format=1(NV12)][BE32 w][BE32 h][BE32 yStride][BE32 uvStride]
- *          [Y plane: yStride*h][CbCr plane: uvStride*(h/2)] */
+/* Raw passthrough: render received NV12 planes directly, bypassing the decoder. */
 static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
-    if (len < 17) return;
-    if (p[0] != 1) return; /* only NV12 is supported */
-    uint32_t w  = ((uint32_t)p[1]  << 24) | ((uint32_t)p[2]  << 16) | ((uint32_t)p[3]  << 8) | (uint32_t)p[4];
-    uint32_t h  = ((uint32_t)p[5]  << 24) | ((uint32_t)p[6]  << 16) | ((uint32_t)p[7]  << 8) | (uint32_t)p[8];
-    uint32_t ys = ((uint32_t)p[9]  << 24) | ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 8) | (uint32_t)p[12];
-    uint32_t us = ((uint32_t)p[13] << 24) | ((uint32_t)p[14] << 16) | ((uint32_t)p[15] << 8) | (uint32_t)p[16];
-    /* Keep malformed peer data from turning into oversized stride arithmetic or
-     * an out-of-bounds render. TargetBridge RAW is intentionally limited to
-     * practical 4:2:0 display sizes and the protocol packet cap. */
-    if (w == 0 || h == 0 || (w & 1) || (h & 1) ||
-        w > 8192 || h > 8192 || ys < w || us < w ||
-        ys > 16384 || us > 16384) return;
-    size_t y_size  = (size_t)ys * h;
-    size_t uv_size = (size_t)us * (h / 2);
-    size_t payload_size = len - 17;
-    if (y_size > payload_size || uv_size > payload_size - y_size) return;
-    const uint8_t *y  = p + 17;
-    const uint8_t *uv = y + y_size;
-
-    a->session_active = 1;
-    if (!tb_disp_render_nv12(a->disp, y, (int)ys, uv, (int)us, (int)w, (int)h)) return;
-    a->have_video_frame = 1;
-    tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
-    {
-        char width_text[16];
-        char height_text[16];
-        struct tb_i18n_pair pairs[] = {
-            { "width", width_text },
-            { "height", height_text }
-        };
-        snprintf(width_text, sizeof(width_text), "%u", w);
-        snprintf(height_text, sizeof(height_text), "%u", h);
-        tb_format_i18n(a->mode_text, sizeof(a->mode_text), "receiver.mode.receiving", pairs, 2);
-    }
-    a->frames++;
+    struct tb_raw_frame frame;
+    if (!tb_raw_frame_parse(p, len, &frame)) return;
+    (void)on_frame(frame.y, (int)frame.y_stride, frame.uv, (int)frame.uv_stride,
+                   (int)frame.width, (int)frame.height, a);
 }
 
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
@@ -1051,8 +911,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
     case TB_PKT_UI_LANGUAGE:
         {
             char ui_language[16];
-            ui_language[0] = '\0';
-            extract_json_string_field(payload, len, "\"uiLanguage\"", ui_language, sizeof(ui_language));
+            tb_ui_language_parse(payload, len, ui_language, sizeof(ui_language));
             if (ui_language[0] != '\0') {
                 snprintf(a->sender_ui_language, sizeof(a->sender_ui_language), "%s", ui_language);
                 if (strcmp(a->language_pref, "auto") == 0) {
@@ -1065,38 +924,23 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         }
         break;
     case TB_PKT_HELLO_RECEIVER:
-        (void)extract_json_bool_field(payload, len, "\"supportsProbes\"", &a->probes_enabled);
-        extract_json_string_field(payload, len, "\"senderName\"", a->sender_text, sizeof(a->sender_text));
         {
-            char ui_language[16];
-            ui_language[0] = '\0';
-            extract_json_string_field(payload, len, "\"uiLanguage\"", ui_language, sizeof(ui_language));
-            if (ui_language[0] != '\0') {
-                snprintf(a->sender_ui_language, sizeof(a->sender_ui_language), "%s", ui_language);
+            struct tb_hello hello;
+            tb_hello_parse(payload, len, &hello);
+            if (hello.has_supports_probes) a->probes_enabled = hello.supports_probes;
+            snprintf(a->sender_text, sizeof(a->sender_text), "%s", hello.sender_name);
+            if (hello.ui_language[0] != '\0') {
+                snprintf(a->sender_ui_language, sizeof(a->sender_ui_language), "%s", hello.ui_language);
                 if (strcmp(a->language_pref, "auto") == 0) {
-                    tb_i18n_set_runtime_language(ui_language);
+                    tb_i18n_set_runtime_language(hello.ui_language);
                 }
             }
-        }
-        if (a->sender_text[0] == '\0') {
-            tb_copy_i18n(a->sender_text, sizeof(a->sender_text), "receiver.status.sender_connected");
-        }
-        {
-            char preset[64];
-            char source[64];
-            char codec[64];
-            int capture_w = 0;
-            int capture_h = 0;
-            preset[0] = '\0';
-            source[0] = '\0';
-            codec[0] = '\0';
-            extract_json_string_field(payload, len, "\"capturePreset\"", preset, sizeof(preset));
-            extract_json_string_field(payload, len, "\"captureSource\"", source, sizeof(source));
-            extract_json_string_field(payload, len, "\"codec\"", codec, sizeof(codec));
-            (void)extract_json_int_field(payload, len, "\"captureWidth\"", &capture_w);
-            (void)extract_json_int_field(payload, len, "\"captureHeight\"", &capture_h);
-
-            tb_set_receiver_mode_requested(a->mode_text, sizeof(a->mode_text), capture_w, capture_h, source, preset, codec);
+            if (a->sender_text[0] == '\0') {
+                tb_copy_i18n(a->sender_text, sizeof(a->sender_text), "receiver.status.sender_connected");
+            }
+            tb_set_receiver_mode_requested(a->mode_text, sizeof(a->mode_text),
+                                           hello.capture_width, hello.capture_height,
+                                           hello.capture_source, hello.capture_preset, hello.codec);
         }
         a->session_active = 1;
         fprintf(stderr, "[main] hello from sender\n");
@@ -1109,21 +953,18 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         break;
     case TB_PKT_PROBE:
     case TB_PKT_PROBE_ACK:
-        if (a->probes_enabled && len == 5) {
-            uint32_t be;
-            memcpy(&be, payload + 1, sizeof(be));
-            uint32_t stamp = ntohl(be);
-            if (type == TB_PKT_PROBE_ACK && payload[0] == TB_PKT_KEYBOARD_EVENT) {
+        {
+            struct tb_probe probe;
+            if (!a->probes_enabled || !tb_probe_parse(payload, len, &probe)) break;
+            if (type == TB_PKT_PROBE_ACK && probe.target == TB_PKT_KEYBOARD_EVENT) {
                 struct ids_latency *p = &a->keyboard_latency;
-                if (ids_probe_echo(p, stamp, (uint32_t)now_ms()) &&
+                if (ids_probe_echo(p, probe.stamp, (uint32_t)now_ms()) &&
                     (p->acknowledged == 1 || p->acknowledged % 20 == 0))
                     fprintf(stderr, "[input] effect+ack keyboard p50=%u p95=%u ms samples=%llu/%llu\n",
                             ids_probe_percentile(p, 50), ids_probe_percentile(p, 95),
                             (unsigned long long)p->acknowledged, (unsigned long long)p->offered);
-            } else if (type == TB_PKT_PROBE) {
-                switch (payload[0]) {
-                case TB_PKT_CURSOR: a->next_cursor_stamp = stamp; break;
-                }
+            } else if (type == TB_PKT_PROBE && probe.target == TB_PKT_CURSOR) {
+                a->next_cursor_stamp = probe.stamp;
             }
         }
         break;
@@ -1133,75 +974,48 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         break;
     case TB_PKT_CURSOR:
         {
-            int x = 0;
-            int y = 0;
-            int w = 0;
-            int h = 0;
-            int visible = 0;
-            int type = 0;
-            int large = 0;
-            (void)extract_json_int_field(payload, len, "\"x\"", &x);
-            (void)extract_json_int_field(payload, len, "\"y\"", &y);
-            (void)extract_json_int_field(payload, len, "\"width\"", &w);
-            (void)extract_json_int_field(payload, len, "\"height\"", &h);
-            (void)extract_json_bool_field(payload, len, "\"visible\"", &visible);
-            (void)extract_json_int_field(payload, len, "\"type\"", &type);
-            (void)extract_json_bool_field(payload, len, "\"large\"", &large);
+            struct tb_cursor cursor;
+            tb_cursor_parse(payload, len, &cursor);
             a->cursor_stamp = a->next_cursor_stamp;
             a->next_cursor_stamp = 0;
-            tb_disp_set_cursor(a->disp, x, y, w, h, visible, type, large);
+            tb_disp_set_cursor(a->disp, cursor.x, cursor.y, cursor.width, cursor.height,
+                               cursor.visible, cursor.type, cursor.large);
         }
         break;
     case TB_PKT_CURSOR_IMAGE:
-        if (len >= 10) {
-            const int w = (payload[0] << 8) | payload[1];
-            const int h = (payload[2] << 8) | payload[3];
-            const int hot_x = (payload[4] << 8) | payload[5];
-            const int hot_y = (payload[6] << 8) | payload[7];
-            const int scale = (payload[8] << 8) | payload[9];
-            if (w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
-                len == 10 + (size_t)w * (size_t)h * 4) {
-                tb_disp_set_cursor_image(a->disp, payload + 10, w, h, hot_x, hot_y, scale);
+        {
+            struct tb_cursor_image image;
+            if (tb_cursor_image_parse(payload, len, &image)) {
+                tb_disp_set_cursor_image(a->disp, image.rgba, image.width, image.height,
+                                         image.hot_x, image.hot_y, image.pixels_per_point_x100);
             }
         }
         break;
     case TB_PKT_BRIGHTNESS:
-        {
-            double level = 1.0;
-            (void)extract_json_double_field(payload, len, "\"level\"", &level);
-            tb_disp_set_brightness(a->disp, level);
-        }
+        tb_disp_set_brightness(a->disp, tb_level_parse(payload, len));
         break;
     case TB_PKT_DISPLAY_TWEAKS:
         {
-            /* Absent fields are left alone rather than defaulted, so the sender
-             * can change one without disturbing the other. */
-            int night = 0, tone = 0;
-            if (extract_json_bool_field(payload, len, "\"nightShift\"", &night)) {
-                tb_night_shift_set(night);
-            }
-            if (extract_json_bool_field(payload, len, "\"trueTone\"", &tone)) {
-                tb_true_tone_set(tone);
-            }
+            struct tb_display_tweaks tweaks;
+            tb_display_tweaks_parse(payload, len, &tweaks);
+            if (tweaks.has_night_shift) tb_night_shift_set(tweaks.night_shift);
+            if (tweaks.has_true_tone) tb_true_tone_set(tweaks.true_tone);
         }
         break;
     case TB_PKT_VOLUME:
-        {
-            double level = 1.0;
-            (void)extract_json_double_field(payload, len, "\"level\"", &level);
-            tb_set_system_volume(level);
-        }
+        tb_set_system_volume(tb_level_parse(payload, len));
         break;
     case TB_PKT_INPUT_CONTROL:
-        tb_receiver_apply_input_control_mode(a, payload, len);
+        snprintf(a->input_control_mode, sizeof(a->input_control_mode), "%s",
+                 tb_input_control_keyboard_only(payload, len) ? "keyboardOnly" : "off");
         break;
     case TB_PKT_CAMERA_CONTROL:
-        a->camera_requested = a->client_on_thunderbolt && len == 1 && payload[0] == 1;
+        a->camera_requested = a->client_on_thunderbolt && tb_camera_control_enabled(payload, len);
         break;
     case TB_PKT_MIC_CONTROL:
         {
             int enabled;
-            if (!extract_json_bool_field(payload, len, "\"enabled\"", &enabled)) break;
+            if (!tb_mic_control_parse(payload, len, &enabled)) break;
             if (enabled != a->mic_requested) {
                 a->mic_requested = enabled;
                 fprintf(stderr, "[mic] sender %s the microphone\n", enabled ? "requested" : "released");
@@ -1216,8 +1030,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
     case TB_PKT_TEARDOWN:
         {
             char reason[32];
-            reason[0] = '\0';
-            extract_json_string_field(payload, len, "\"reason\"", reason, sizeof(reason));
+            tb_teardown_parse(payload, len, reason, sizeof(reason));
             snprintf(a->stop_reason_key, sizeof(a->stop_reason_key), "%s", tb_stop_reason_key(reason));
             fprintf(stderr, "[main] teardown requested by sender (reason=%s)\n", reason[0] ? reason : "none");
             tb_copy_i18n(a->status_text, sizeof(a->status_text), a->stop_reason_key);
@@ -1252,21 +1065,24 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
     struct app *a = ctx;
     switch (type) {
     case TB_PKT_HELLO_RECEIVER:
-        a->reader_can_request_keyframe = 0;
-        (void)extract_json_bool_field(payload, len, "\"supportsKeyframeRequest\"", &a->reader_can_request_keyframe);
-        a->reader_probes = 0;
-        (void)extract_json_bool_field(payload, len, "\"supportsProbes\"", &a->reader_probes);
-        return 0;
-    case TB_PKT_PROBE:
-        if (!a->reader_probes) return 1;
-        if (len == 5 && (payload[0] == TB_PKT_FRAME || payload[0] == TB_PKT_AUDIO_FRAME)) {
-            uint32_t be;
-            memcpy(&be, payload + 1, 4);
-            if (payload[0] == TB_PKT_FRAME) a->video_stamp = ntohl(be);
-            else a->next_audio_stamp = ntohl(be);
-            return 1;
+        {
+            /* The main thread decodes its own copy for the fields it owns. */
+            struct tb_hello hello;
+            tb_hello_parse(payload, len, &hello);
+            a->reader_can_request_keyframe = hello.supports_keyframe_request;
+            a->reader_probes = hello.supports_probes;
         }
         return 0;
+    case TB_PKT_PROBE:
+        {
+            struct tb_probe probe;
+            if (!a->reader_probes) return 1;
+            if (!tb_probe_parse(payload, len, &probe)) return 0;
+            if (probe.target == TB_PKT_FRAME) a->video_stamp = probe.stamp;
+            else if (probe.target == TB_PKT_AUDIO_FRAME) a->next_audio_stamp = probe.stamp;
+            else return 0;
+        }
+        return 1;
     case TB_PKT_VIDEO_SLICE:
         if (!len || len > IDS_VIDEO_SLICE_SIZE ||
             tb_parser_feed(&a->video_slices, payload, len) < 0) return -1;
@@ -1277,31 +1093,29 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
         return a->invalid_slice ? -1 : 1;
     case TB_PKT_SEQUENCED_AUDIO:
     case TB_PKT_AUDIO_FRAME:
-        if (!a->monitor_only && len && len % 4 == 0) {
-            if (type == TB_PKT_SEQUENCED_AUDIO && len <= 4) return -1;
+        if (!a->monitor_only) {
+            struct tb_pcm pcm;
+            int valid = tb_pcm_parse(type, payload, len, &pcm);
+            if (valid < 0) return -1;
+            if (!valid) return 1;
             pthread_mutex_lock(&a->speaker_lock);
-            if (type == TB_PKT_SEQUENCED_AUDIO) {
-                uint32_t be;
-                memcpy(&be, payload, 4);
-                uint32_t seq = ntohl(be);
-                if (a->have_audio_sequence && seq != a->audio_sequence + 1u) {
+            if (pcm.sequenced) {
+                if (a->have_audio_sequence && pcm.sequence != a->audio_sequence + 1u) {
                     a->speaker.discarded += a->speaker.count;
                     ids_playout_drop(&a->speaker, a->speaker.count);
                     a->speaker.primed = false;
                     a->audio_stamp = 0;
                 }
-                a->audio_sequence = seq;
+                a->audio_sequence = pcm.sequence;
                 a->have_audio_sequence = 1;
-                payload += 4;
-                len -= 4;
             }
             if (a->next_audio_stamp) {
                 a->audio_sample = a->audio_written;
                 a->audio_stamp = a->next_audio_stamp;
                 a->next_audio_stamp = 0;
             }
-            a->audio_written += len / 4;
-            ids_playout_write(&a->speaker, payload, len / 4);
+            a->audio_written += pcm.frame_count;
+            ids_playout_write(&a->speaker, pcm.frames, pcm.frame_count);
             pthread_mutex_unlock(&a->speaker_lock);
             atomic_store(&a->speaker_requested, true);
         }
