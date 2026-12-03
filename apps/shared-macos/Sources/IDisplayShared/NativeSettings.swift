@@ -238,6 +238,16 @@ public enum IDisplayAudioDevices {
         ) == noErr
     }
 
+    public static var iDisplayOutputVolume: Float? {
+        guard let device = devices(.output).first(where: { $0.uid == iDisplayUID }) else { return nil }
+        var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput)
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(device.id, &property, 0, nil, &size, &value) == noErr,
+              value.isFinite else { return nil }
+        return max(0, min(1, value))
+    }
+
     /// True when the Mac's default input is the receiver's microphone.
     public static var iDisplayIsDefaultInput: Bool {
         guard let device = defaultDevice(.input) else { return false }

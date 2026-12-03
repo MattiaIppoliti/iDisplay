@@ -73,6 +73,7 @@ jobs:
         run: |
           brew install ffmpeg sdl2 pkgconf dylibbundler
           make -C apps/receiver-macos app
+          python3 apps/receiver-macos/TBReceiverC/tests/test_stream_session.py
 
       - name: Test helper package
         run: swift test --package-path apps/helper-macos

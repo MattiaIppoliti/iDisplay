@@ -170,8 +170,7 @@ typedef struct
 //	little-endian float32 stereo 48 kHz frames, 8 bytes per frame, no header.
 #define                                     kIDisplayAudioMicSocketPath       "/tmp/idisplay-audio-mic.sock"
 #define                                     kIDisplayAudioMicRingFrames       9600
-//	Past 100 ms of backlog, drop to 20 ms so the receiver's clock drift never
-//	builds up latency.
+//	Start once the local driver has 10 ms of microphone audio.
 #define                                     kIDisplayAudioMicPrimeFrames      480
 
 static pthread_mutex_t                      gMic_Mutex                        = PTHREAD_MUTEX_INITIALIZER;

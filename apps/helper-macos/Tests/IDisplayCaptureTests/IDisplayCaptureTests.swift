@@ -30,6 +30,27 @@ final class IDisplayCaptureTests: XCTestCase {
         }
     }
 
+    func testLinkSocketProfilesApplyInteractiveTCPOptions() throws {
+        for profile in [LinkSocket.Profile.video, .audio, .control, .macReceiver] {
+            let fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+            XCTAssertTrue(fd >= 0)
+            defer { Darwin.close(fd) }
+            try LinkSocket.configure(fd, profile: profile)
+
+            for (level, option) in [(IPPROTO_TCP, TCP_NODELAY), (SOL_SOCKET, SO_NOSIGPIPE)] {
+                var value: Int32 = 0
+                var size = socklen_t(MemoryLayout<Int32>.size)
+                XCTAssertEqual(getsockopt(fd, level, option, &value, &size), 0)
+                XCTAssertTrue(value != 0)
+            }
+            var timeout = timeval()
+            var size = socklen_t(MemoryLayout<timeval>.size)
+            XCTAssertEqual(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, &size), 0)
+            let microseconds = Int(timeout.tv_sec) * 1_000_000 + Int(timeout.tv_usec)
+            XCTAssertEqual(microseconds, profile == .audio ? 100_000 : 5_000_000)
+        }
+    }
+
     func testVirtualDisplayConfigurationUsesRetinaBacking() {
         let configuration = IDisplayVirtualDisplayConfiguration(
             name: "test",

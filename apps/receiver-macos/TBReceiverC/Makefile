@@ -38,7 +38,7 @@ ifeq ($(UNAME_S),Darwin)
 LDFLAGS  += -framework ApplicationServices -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework CoreServices -framework CoreAudio -framework SystemConfiguration
 endif
 
-C_SRC = src/main.c src/return_link.c src/video_pipeline.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/tb_i18n.c
+C_SRC = src/main.c src/link_reader.c src/return_link.c src/video_pipeline.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/tb_i18n.c
 OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m src/tb_status_menu.m
 OBJ = $(C_SRC:.c=.o) $(OBJC_SRC:.m=.o)
 BIN = tbreceiver
@@ -65,7 +65,7 @@ $(BIN): $(OBJ) $(CONFIG)
 	$(CC) $(CFLAGS) -MMD -MP -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_status_layout test_monitor_shield test_parser_yield test_stop_reason
+	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_status_layout test_monitor_shield test_parser_yield test_stop_reason test_realtime test_video_backpressure
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -104,7 +104,20 @@ test_stop_reason: tests/test_stop_reason.c src/stop_reason.h
 
 src/main.o: src/stop_reason.h
 
-test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_status_layout test_parser_yield test_stop_reason
+test_realtime: tests/test_realtime.c src/keyboard_capture.h ../../shared-c/playout.h ../../helper-macos/Sources/IDisplayWire/include/LatencyProbe.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_realtime.c -o $@
+
+ifeq ($(UNAME_S),Darwin)
+test_video_backpressure: tests/test_video_backpressure.c src/video_pipeline.c src/video_pipeline.h src/decoder.h src/proto.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_video_backpressure.c src/video_pipeline.c -framework CoreVideo -framework CoreFoundation -o $@
+
+test: test-video-backpressure
+.PHONY: test-video-backpressure
+test-video-backpressure: test_video_backpressure
+	./test_video_backpressure
+endif
+
+test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_status_layout test_parser_yield test_stop_reason test_realtime
 	./$(TEST_BIN)
 	./$(TEST_INPUT_QUEUE_BIN)
 	./$(TEST_IDLE_WATCHDOG_BIN)
@@ -112,6 +125,7 @@ test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEI
 	./test_status_layout
 	./test_parser_yield
 	./test_stop_reason
+	./test_realtime
 
 # AppKit lifecycle coverage requires a logged-in macOS GUI session.
 test_monitor_shield: tests/test_monitor_shield.m src/tb_gesture_bridge.m src/tb_gesture_bridge.h

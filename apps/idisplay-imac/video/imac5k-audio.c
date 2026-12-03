@@ -30,10 +30,9 @@
 #define AUDIO_MAX_BLOCK_FRAMES 1024u
 #define AUDIO_OUTPUT_CAPACITY_FRAMES 2048u
 #include "../../shared-c/playout.h"
+#include <sys/ioctl.h>
 #define AUDIO_TARGET_DELAY_FRAMES ((long)IDS_AUDIO_TARGET)
 #define AUDIO_LATENCY_US 40000u
-#define AUDIO_MAX_RATE_CORRECTION_PPM 1500.0
-#define AUDIO_RATE_PPM_PER_FRAME 3.0
 #define AUDIO_PTS_TOLERANCE_NS 2000000ULL
 #define AUDIO_CLOCK_STALE_NS 100000000ULL
 
@@ -343,27 +342,9 @@ static double base_rate_ratio(void)
            (double)AUDIO_SOURCE_SAMPLE_RATE;
 }
 
-static double clamp_rate_correction(double correction)
-{
-    const double delta =
-        AUDIO_MAX_RATE_CORRECTION_PPM / 1000000.0;
-    if (correction < 1.0 - delta) {
-        return 1.0 - delta;
-    }
-    if (correction > 1.0 + delta) {
-        return 1.0 + delta;
-    }
-    return correction;
-}
-
 static double rate_ratio_for_delay(snd_pcm_sframes_t delay_frames)
 {
-    const double error =
-        (double)AUDIO_TARGET_DELAY_FRAMES - (double)delay_frames;
-    const double ppm = error * AUDIO_RATE_PPM_PER_FRAME;
-    const double correction =
-        clamp_rate_correction(1.0 + ppm / 1000000.0);
-    return base_rate_ratio() * correction;
+    return base_rate_ratio() * ids_playout_ratio((double)delay_frames, AUDIO_TARGET_DELAY_FRAMES);
 }
 
 static uint64_t frame_duration_nanos(uint64_t frames)
@@ -475,6 +456,7 @@ static int play_client(
     ];
 
     bool have_previous = false;
+    bool catching_up = false;
     uint64_t previous_sequence = 0u;
     uint64_t expected_pts = 0u;
     uint64_t block_count = 0u;
@@ -505,7 +487,16 @@ static int play_client(
             break;
         }
 
-        bool discontinuity = false;
+        /* After a stalled reader the queued TCP bytes can represent seconds
+         * of old audio. Discard whole blocks until close to the playout target. */
+        int waiting = 0;
+        if (ioctl(client_fd, FIONREAD, &waiting) == 0) {
+            int target_bytes = IDS_AUDIO_TARGET * AUDIO_CHANNELS * 2;
+            if (waiting > 2 * target_bytes) catching_up = true;
+            if (catching_up && waiting > target_bytes) continue;
+        }
+        bool discontinuity = catching_up;
+        catching_up = false;
         if (have_previous) {
             if (header.sequence != previous_sequence + 1u) {
                 discontinuity = true;

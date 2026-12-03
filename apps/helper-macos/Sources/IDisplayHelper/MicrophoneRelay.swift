@@ -8,6 +8,7 @@ import IDisplayCapture
 final class IDisplayMicrophoneRelay {
     static let socketPath = "/tmp/idisplay-audio-mic.sock"
 
+    private let driverUID = getpwnam("_coreaudiod")?.pointee.pw_uid
     private let listenFD: Int32
     private let lock = NSLock()
     private var clients: [Int32] = []
@@ -76,6 +77,12 @@ final class IDisplayMicrophoneRelay {
             guard acceptSource != nil else { return }
             let client = accept(listenFD, nil, nil)
             guard client >= 0 else { return }
+            var uid: uid_t = 0
+            var gid: gid_t = 0
+            guard getpeereid(client, &uid, &gid) == 0, uid == 0 || uid == driverUID else {
+                Darwin.close(client)
+                continue
+            }
             var on: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             var buffer: Int32 = 8 * 1024 // about 21 ms of float stereo

@@ -350,6 +350,7 @@ func runMacReceiverSession(
         "uiLanguage": String((Locale.preferredLanguages.first ?? "en").prefix(2)),
         "capturePreset": "iDisplay",
         "supportsProbes": profile.supportsProbes == true,
+        "supportsKeyframeRequest": true,
         "captureSource": IDisplayNativeDisplay.isMirrored(captureDisplayID) ? "mirror" : "extended",
         "codec": codec.rawValue,
         "captureWidth": size.width,
@@ -372,7 +373,7 @@ func runMacReceiverSession(
     }
 
     let keyboardSettings = DispatchQueue(label: "idisplay.keyboard.settings", qos: .userInitiated)
-    let refreshKeyboard = {
+    let refreshKeyboard: @Sendable () -> Void = {
         connection.setKeyboardEnabled(profile.supportsKeyboard == true && store.loadSettings().macReceiverKeyboardEnabled)
     }
     keyboardSettings.async(execute: refreshKeyboard)
@@ -455,7 +456,7 @@ func runMacReceiverSession(
 
     let cursorRelay = HelperCursorRelay(
         displayID: captureDisplayID,
-        sendImage: { connection.send(MacReceiverWire.packet(.cursorImage, $0)) }
+        sendImage: profile.supportsCursorImage == true ? { connection.send(MacReceiverWire.packet(.cursorImage, $0)) } : nil
     ) { state in
         connection.sendCursor(MacReceiverWire.jsonPacket(.cursor, [
             "x": state.x,

@@ -65,6 +65,27 @@
 #define TB_PKT_PROBE_ACK        0x3F
 #include "LatencyProbe.h"
 #define TB_PKT_TEST_DATA        0x40
+/* BE32 sequence followed by the same PCM as AUDIO_FRAME. */
+#define TB_PKT_SEQUENCED_AUDIO  0x41
+/* Receiver requests a fresh random access frame when its decoder falls behind. */
+#define TB_PKT_REQUEST_KEYFRAME 0x42
+
+/* The same packet is consumed by the sender's keyboard decoder self-test. */
+static inline size_t ids_keyboard_packet(uint8_t packet[12], uint8_t action,
+                                         uint8_t key, uint8_t modifiers, uint32_t stamp) {
+    packet[0] = packet[1] = packet[2] = 0;
+    packet[3] = stamp ? 8 : 4;
+    packet[4] = TB_PKT_KEYBOARD_EVENT;
+    packet[5] = action;
+    packet[6] = key;
+    packet[7] = modifiers;
+    if (!stamp) return 8;
+    packet[8] = (uint8_t)(stamp >> 24);
+    packet[9] = (uint8_t)(stamp >> 16);
+    packet[10] = (uint8_t)(stamp >> 8);
+    packet[11] = (uint8_t)stamp;
+    return 12;
+}
 
 #define TB_HDR_BYTES        5   /* 4 length + 1 type */
 

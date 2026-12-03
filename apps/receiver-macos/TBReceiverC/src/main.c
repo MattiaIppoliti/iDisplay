@@ -1,9 +1,8 @@
 /* main.c — TBReceiver pure-C entry point.
  *
- * Single-threaded event loop:
- *   - SDL_PollEvent (non-blocking)  → quit detection
- *   - non-blocking socket read     → packet parser → decoder → renderer
- *   - bounded socket wait when idle → CPU yield
+ * SDL input and presentation run on the main thread. Encoded video is decoded
+ * on an ordered worker, SDL audio callbacks handle play/capture, and the
+ * session writer sends microphone and keyboard packets independently.
  *
  * No ObjC. No Cocoa NSApplication. No autoreleasepool.
  * Crashes from objc_release/__CFAutoreleasePoolPop cannot happen here:
@@ -15,6 +14,8 @@
 
 #include "net.h"
 #include "return_link.h"
+#include "link_reader.h"
+#include <pthread.h>
 #include "video_pipeline.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
@@ -24,6 +25,7 @@
 #include "idle_watchdog.h"
 #include "receiver_profile.h"
 #include "proto.h"
+#include "keyboard_capture.h"
 #include "stop_reason.h"
 #include "tb_gesture_bridge.h"
 #include "tb_display_tweaks.h"
@@ -70,14 +72,15 @@
 struct app {
     struct tb_display *disp;
     struct tb_video *video;
-    struct tb_parser   parser;
+    struct tb_reader *reader;
+    int invalid_slice, reader_probes, have_audio_sequence;
+    uint32_t audio_sequence;
+    int reader_can_request_keyframe;
+    uint64_t last_keyframe_request_ms;
+    pthread_mutex_t speaker_lock;
+    atomic_bool speaker_requested;
     struct tb_parser video_slices;
 
-    /* Newest decoded VideoToolbox frame not yet presented (retained).
-     * Every frame is decoded so the reference chain stays intact, but only
-     * the newest is uploaded and presented. When the receiver falls behind
-     * (a keyframe burst, a slow present) it skips stale frames and catches
-     * up instead of rendering a backlog one 5K upload at a time. */
     int64_t video_stamp;
     uint32_t next_cursor_stamp, cursor_stamp, next_audio_stamp, audio_stamp;
     uint64_t audio_written, audio_sample;
@@ -766,6 +769,7 @@ static int on_frame(const uint8_t *y, int y_stride,
                      const uint8_t *uv, int uv_stride,
                      int w, int h, void *ud) {
     struct app *a = (struct app *)ud;
+    a->session_active = 1;
     if (!tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h)) return 0;
     a->have_video_frame = 1;
     tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
@@ -848,12 +852,14 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
 
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
     struct app *a = userdata;
+    pthread_mutex_lock(&a->speaker_lock);
     size_t n = ids_playout_read(&a->speaker, stream, (size_t)len / 4, 480);
     uint64_t end = a->audio_written - a->speaker.count;
     if (a->audio_stamp && a->audio_sample < end) {
         if (a->audio_sample >= end - n) acknowledge(a, TB_PKT_AUDIO_FRAME, a->audio_stamp);
         a->audio_stamp = 0;
     }
+    pthread_mutex_unlock(&a->speaker_lock);
 }
 
 /* Keep the output device closed while Receiver is waiting for a Sender.  On
@@ -1112,22 +1118,9 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             } else if (type == TB_PKT_PROBE) {
                 switch (payload[0]) {
                 case TB_PKT_CURSOR: a->next_cursor_stamp = stamp; break;
-                case TB_PKT_FRAME: a->video_stamp = stamp; break;
-                case TB_PKT_AUDIO_FRAME: a->next_audio_stamp = stamp; break;
                 }
             }
         }
-        break;
-    case TB_PKT_VIDEO_SLICE:
-        if (!len || len > IDS_VIDEO_SLICE_SIZE || tb_parser_feed(&a->video_slices, payload, len) < 0)
-            a->close_requested = 1;
-        break;
-    case TB_PKT_PARAM_SETS:
-    case TB_PKT_FRAME:
-        a->session_active = 1;
-        if (tb_video_submit(a->video, type, payload, len, a->video_stamp) < 0)
-            a->close_requested = 1;
-        if (type == TB_PKT_FRAME) a->video_stamp = 0;
         break;
     case TB_PKT_RAW_FRAME:
         a->session_active = 1;
@@ -1194,28 +1187,6 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             tb_set_system_volume(level);
         }
         break;
-    case TB_PKT_AUDIO_FRAME:
-        {
-            if (!len || len % 4) break;
-            int opened_for_frame = a->audio_device == 0;
-            if (!tb_audio_open_for_frame(a)) break;
-
-            SDL_LockAudioDevice(a->audio_device);
-
-            if (a->next_audio_stamp) {
-                a->audio_sample = a->audio_written;
-                a->audio_stamp = a->next_audio_stamp;
-                a->next_audio_stamp = 0;
-            }
-            a->audio_written += len / 4;
-            ids_playout_write(&a->speaker, payload, len / 4);
-            SDL_UnlockAudioDevice(a->audio_device);
-
-            /* SDL opens devices paused.  Queue the first packet before
-             * starting playback so the callback does not begin with silence. */
-            if (opened_for_frame) SDL_PauseAudioDevice(a->audio_device, 0);
-        }
-        break;
     case TB_PKT_INPUT_CONTROL:
         tb_receiver_apply_input_control_mode(a, payload, len);
         break;
@@ -1251,54 +1222,88 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
     }
 }
 
-/* Only codec parameters and compressed pictures may be fragmented. */
-static void on_sliced_video(uint8_t type, const uint8_t *payload, size_t len, void *ud) {
-    struct app *a = ud;
-    if (type == TB_PKT_FRAME || type == TB_PKT_PARAM_SETS) on_packet(type, payload, len, a);
-    else a->close_requested = 1;
-}
-
-/* ---- Networking helpers ---------------------------------------------- */
-
-/* Process a bounded batch before SDL presents and handles input. */
-#define TB_DRAIN_BUDGET_MS 2
-
-struct tb_drain_budget {
-    struct app *app;
-    uint64_t deadline_ms;
-};
-
-static int drain_should_yield(void *ud) {
-    struct tb_drain_budget *budget = ud;
-    return budget->app->close_requested || tb_video_full(budget->app->video) || now_ms() >= budget->deadline_ms;
-}
-
-static int drain_socket(struct app *a) {
-    uint8_t buf[1024 * 1024];
-    int saw_data = 0;
-    struct tb_drain_budget budget = { a, now_ms() + TB_DRAIN_BUDGET_MS };
-    if (a->close_requested || tb_video_full(a->video)) return 0;
-    size_t buffered = a->parser.len;
-    int parsed = tb_parser_feed_until(&a->parser, NULL, 0, drain_should_yield, &budget);
-    if (parsed < 0) return -1;
-    if (a->parser.len < buffered) saw_data = 1;
-    if (parsed > 0) return saw_data;
-    for (;;) {
-        if (drain_should_yield(&budget)) return saw_data;
-        ssize_t n = read(a->client_fd, buf, sizeof(buf));
-        if (n > 0) {
-            saw_data = 1;
-            parsed = tb_parser_feed_until(&a->parser, buf, (size_t)n, drain_should_yield, &budget);
-            if (parsed < 0) return -1;
-            if (parsed > 0) return saw_data;
-        } else if (n == 0) {
-            return -1;  /* peer closed */
-        } else {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return saw_data;
-            perror("[main] read");
-            return -1;
+/* The reader owns video assembly and the next speaker probe. The SDL thread
+ * owns windows, permissions and device lifecycle. Only PCM crosses into the
+ * device callback, through the speaker ring. */
+static void on_sliced_video(uint8_t type, const uint8_t *payload, size_t len, void *ctx) {
+    struct app *a = ctx;
+    if (type != TB_PKT_FRAME && type != TB_PKT_PARAM_SETS) { a->invalid_slice = 1; return; }
+    int result = tb_video_submit(a->video, type, payload, len, a->video_stamp);
+    if (result < 0) a->invalid_slice = 1;
+    if (result > 0 && a->reader_can_request_keyframe) {
+        uint64_t now = now_ms();
+        if (!a->last_keyframe_request_ms || now - a->last_keyframe_request_ms >= 200) {
+            uint8_t request[] = {0, 0, 0, 1, TB_PKT_REQUEST_KEYFRAME};
+            tb_return_send(a->outgoing, request, sizeof(request));
+            a->last_keyframe_request_ms = now;
         }
+    }
+    if (type == TB_PKT_FRAME) a->video_stamp = 0;
+}
+
+static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, void *ctx) {
+    struct app *a = ctx;
+    switch (type) {
+    case TB_PKT_HELLO_RECEIVER:
+        a->reader_can_request_keyframe = 0;
+        (void)extract_json_bool_field(payload, len, "\"supportsKeyframeRequest\"", &a->reader_can_request_keyframe);
+        a->reader_probes = 0;
+        (void)extract_json_bool_field(payload, len, "\"supportsProbes\"", &a->reader_probes);
+        return 0;
+    case TB_PKT_PROBE:
+        if (!a->reader_probes) return 1;
+        if (len == 5 && (payload[0] == TB_PKT_FRAME || payload[0] == TB_PKT_AUDIO_FRAME)) {
+            uint32_t be;
+            memcpy(&be, payload + 1, 4);
+            if (payload[0] == TB_PKT_FRAME) a->video_stamp = ntohl(be);
+            else a->next_audio_stamp = ntohl(be);
+            return 1;
+        }
+        return 0;
+    case TB_PKT_VIDEO_SLICE:
+        if (!len || len > IDS_VIDEO_SLICE_SIZE ||
+            tb_parser_feed(&a->video_slices, payload, len) < 0) return -1;
+        return a->invalid_slice ? -1 : 1;
+    case TB_PKT_FRAME:
+    case TB_PKT_PARAM_SETS:
+        on_sliced_video(type, payload, len, a);
+        return a->invalid_slice ? -1 : 1;
+    case TB_PKT_SEQUENCED_AUDIO:
+    case TB_PKT_AUDIO_FRAME:
+        if (!a->monitor_only && len && len % 4 == 0) {
+            if (type == TB_PKT_SEQUENCED_AUDIO && len <= 4) return -1;
+            pthread_mutex_lock(&a->speaker_lock);
+            if (type == TB_PKT_SEQUENCED_AUDIO) {
+                uint32_t be;
+                memcpy(&be, payload, 4);
+                uint32_t seq = ntohl(be);
+                if (a->have_audio_sequence && seq != a->audio_sequence + 1u) {
+                    a->speaker.discarded += a->speaker.count;
+                    ids_playout_drop(&a->speaker, a->speaker.count);
+                    a->speaker.primed = false;
+                    a->audio_stamp = 0;
+                }
+                a->audio_sequence = seq;
+                a->have_audio_sequence = 1;
+                payload += 4;
+                len -= 4;
+            }
+            if (a->next_audio_stamp) {
+                a->audio_sample = a->audio_written;
+                a->audio_stamp = a->next_audio_stamp;
+                a->next_audio_stamp = 0;
+            }
+            a->audio_written += len / 4;
+            ids_playout_write(&a->speaker, payload, len / 4);
+            pthread_mutex_unlock(&a->speaker_lock);
+            atomic_store(&a->speaker_requested, true);
+        }
+        return 1;
+    case TB_PKT_HEARTBEAT:
+    case TB_PKT_TEST_DATA:
+        return 1;
+    default:
+        return 0;
     }
 }
 
@@ -1324,15 +1329,9 @@ static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip)
 static void tb_receiver_send_keyboard_packet(struct app *a, uint8_t action,
                                              uint16_t key, uint8_t modifiers) {
     if (a->client_fd < 0 || a->close_requested) return;
-    uint8_t packet[12] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action, (uint8_t)key, modifiers };
-    size_t size = 8;
+    uint8_t packet[12];
     uint32_t stamp = a->probes_enabled ? ids_probe_start(&a->keyboard_latency, (uint32_t)now_ms()) : 0;
-    if (stamp) {
-        uint32_t be = htonl(stamp);
-        memcpy(packet + 8, &be, 4);
-        packet[3] = 8;
-        size = 12;
-    }
+    size_t size = ids_keyboard_packet(packet, action, (uint8_t)key, modifiers, stamp);
     if (tb_return_send(a->outgoing, packet, size) < 0) a->close_requested = 1;
 }
 
@@ -1342,22 +1341,6 @@ static uint8_t tb_receiver_keyboard_modifiers(CGEventFlags flags) {
            ((flags & kCGEventFlagMaskAlternate) ? 4 : 0) |
            ((flags & kCGEventFlagMaskCommand) ? 8 : 0) |
            ((flags & kCGEventFlagMaskAlphaShift) ? 16 : 0);
-}
-
-/* The device-dependent bit for each side's modifier key, so releasing the
- * right Command key while the left one is still held reads as a release. */
-static CGEventFlags tb_receiver_modifier_device_mask(uint16_t key) {
-    switch (key) {
-    case 0x37: return NX_DEVICELCMDKEYMASK;
-    case 0x36: return NX_DEVICERCMDKEYMASK;
-    case 0x38: return NX_DEVICELSHIFTKEYMASK;
-    case 0x3C: return NX_DEVICERSHIFTKEYMASK;
-    case 0x3A: return NX_DEVICELALTKEYMASK;
-    case 0x3D: return NX_DEVICERALTKEYMASK;
-    case 0x3B: return NX_DEVICELCTLKEYMASK;
-    case 0x3E: return NX_DEVICERCTLKEYMASK;
-    default: return 0;
-    }
 }
 
 /* Keys go to the sender only while the user looks at the shared screen: the
@@ -1371,7 +1354,7 @@ static int tb_receiver_keyboard_tap_should_forward(struct app *a) {
 static void tb_receiver_keyboard_release_all(struct app *a) {
     if (!a->keyboard_tap_forwarding) return;
     a->keyboard_tap_forwarding = 0;
-    tb_receiver_send_keyboard_packet(a, 3, 0, 0);
+    tb_receiver_send_keyboard_packet(a, IDS_KEY_RELEASE_ALL, 0, 0);
 }
 
 static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
@@ -1401,35 +1384,17 @@ static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
             media_key < 0 || media_key > 127) {
             return event;
         }
-        tb_receiver_send_keyboard_packet(a, media_down ? 4 : 5, (uint16_t)media_key, modifiers);
+        tb_receiver_send_keyboard_packet(a, media_down ? IDS_MEDIA_DOWN : IDS_MEDIA_UP, (uint16_t)media_key, modifiers);
         return NULL;
     }
 
     const uint16_t key = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
 
-    switch (type) {
-    case kCGEventKeyDown: {
-        const int repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-        tb_receiver_send_keyboard_packet(a, repeat ? 2 : 1, key, modifiers);
-        break;
-    }
-    case kCGEventKeyUp:
-        tb_receiver_send_keyboard_packet(a, 0, key, modifiers);
-        break;
-    case kCGEventFlagsChanged:
-        if (key == 0x39) {
-            /* Caps Lock reports its lock state, not the key; replay a press. */
-            tb_receiver_send_keyboard_packet(a, 1, key, modifiers);
-            tb_receiver_send_keyboard_packet(a, 0, key, modifiers);
-        } else {
-            const CGEventFlags mask = tb_receiver_modifier_device_mask(key);
-            if (!mask) return event;
-            tb_receiver_send_keyboard_packet(a, (flags & mask) ? 1 : 0, key, modifiers);
-        }
-        break;
-    default:
-        return event;
-    }
+    const int repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+    struct tb_key_actions actions = tb_key_actions(type, key, flags, repeat);
+    if (!actions.count) return event;
+    tb_receiver_send_keyboard_packet(a, actions.first, key, modifiers);
+    if (actions.count == 2) tb_receiver_send_keyboard_packet(a, actions.second, key, modifiers);
     /* Swallow the key so this Mac does not run the shortcut as well. */
     return NULL;
 }
@@ -1519,7 +1484,7 @@ static void tb_receiver_update_keyboard_capture(struct app *a) {
             active ? "enabled" : "disabled",
             a->keyboard_tap ? "event tap" : "window keys");
     if (!active && a->client_fd >= 0) {
-        tb_receiver_send_keyboard_packet(a, 3, 0, 0);
+        tb_receiver_send_keyboard_packet(a, IDS_KEY_RELEASE_ALL, 0, 0);
     }
 }
 
@@ -1529,9 +1494,9 @@ static void tb_receiver_flush_keyboard(struct app *a) {
     while (tb_disp_pop_input_event(a->disp, &input)) {
         uint8_t action;
         switch (input.kind) {
-        case TB_INPUT_EVENT_KEY_UP: action = 0; break;
-        case TB_INPUT_EVENT_KEY_DOWN: action = input.key_repeat ? 2 : 1; break;
-        case TB_INPUT_EVENT_DEACTIVATE_CONTROL: action = 3; break;
+        case TB_INPUT_EVENT_KEY_UP: action = IDS_KEY_UP; break;
+        case TB_INPUT_EVENT_KEY_DOWN: action = input.key_repeat ? IDS_KEY_REPEAT : IDS_KEY_DOWN; break;
+        case TB_INPUT_EVENT_DEACTIVATE_CONTROL: action = IDS_KEY_RELEASE_ALL; break;
         default: continue;
         }
         tb_receiver_send_keyboard_packet(a, action, input.key_code, input.key_modifiers);
@@ -1597,7 +1562,7 @@ static void send_receiver_info(struct app *a) {
         "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
         "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsAudio\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
         "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s,"
-        "\"supportsVideoSlices\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s}",
+        "\"supportsCursorImage\":true,\"supportsVideoSlices\":true,\"supportsSequencedAudio\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s}",
         escaped_name,
         profile.panel_w,
         profile.panel_h,
@@ -1635,6 +1600,12 @@ static void send_receiver_info(struct app *a) {
 }
 
 static void close_client(struct app *a) {
+    tb_reader_stop(a->reader);
+    a->reader = NULL;
+    a->invalid_slice = a->reader_probes = a->have_audio_sequence = 0;
+    a->last_keyframe_request_ms = 0;
+    a->reader_can_request_keyframe = 0;
+    atomic_store(&a->speaker_requested, false);
     tb_mic_close(a);
     tb_audio_close_for_idle(a);
     a->audio_written = a->audio_sample = 0;
@@ -1661,13 +1632,9 @@ static void close_client(struct app *a) {
         a->stop_reason_key[0] = '\0';
     }
     tb_parser_free(&a->video_slices);
-    tb_parser_free(&a->parser);
-    tb_parser_init(&a->parser, on_packet, a);
     tb_video_reset(a->video);   /* fresh decoder for next session */
     a->mic_requested = 0;
-    tb_mic_close(a);
     tb_disp_set_cursor_image(a->disp, NULL, 0, 0, 0, 0, 0);
-    tb_audio_close_for_idle(a);
     fprintf(stderr, "[main] client disconnected\n");
 }
 
@@ -1814,7 +1781,8 @@ int main(int argc, char **argv) {
     a.video = tb_video_create();
     if (!a.video) { tb_disp_destroy(a.disp); return 1; }
 
-    tb_parser_init(&a.parser, on_packet, &a);
+    pthread_mutex_init(&a.speaker_lock, NULL);
+    atomic_init(&a.speaker_requested, false);
     tb_parser_init(&a.video_slices, on_sliced_video, &a);
 
     a.server_fd = tb_net_listen(TB_PORT);
@@ -1830,7 +1798,9 @@ int main(int argc, char **argv) {
         tb_receiver_flush_keyboard(&a);
         tb_mic_update(&a);
         int socket_activity = 0;
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
+        for (int i = 0; i < 32; ++i) {
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true) != kCFRunLoopRunHandledSource) break;
+        }
         if (disp_actions & TB_DISP_ACTION_QUIT) break;
         if ((disp_actions & TB_DISP_ACTION_CYCLE_LANGUAGE) && a.client_fd < 0) {
             tb_receiver_cycle_language_preference(&a);
@@ -1904,20 +1874,24 @@ int main(int argc, char **argv) {
                 a.last_recv_ms = t;
                 SDL_DisableScreenSaver();
                 fprintf(stderr, "[main] client connected\n");
-                tb_parser_free(&a.parser);
-                tb_parser_init(&a.parser, on_packet, &a);
+                a.reader = tb_reader_start(c, on_stream_packet, &a);
+                if (!a.reader) { close_client(&a); continue; }
                 send_receiver_info(&a);
             }
         } else {
-            int drain_result = drain_socket(&a);
+            int drain_result;
+            const uint64_t deadline = now_ms() + 2;
+            do {
+                drain_result = tb_reader_service(a.reader, on_packet);
+                if (drain_result > 0) socket_activity = 1;
+            } while (drain_result > 0 && !a.close_requested && now_ms() < deadline);
             if (drain_result < 0) {
                 if (!a.close_requested) {
                     snprintf(a.stop_reason_key, sizeof(a.stop_reason_key), "%s", TB_STOP_KEY_CONNECTION_LOST);
                 }
                 close_client(&a);
             } else {
-                socket_activity = drain_result;
-                if (drain_result > 0) a.last_recv_ms = now_ms();
+                if (socket_activity) a.last_recv_ms = now_ms();
                 if (a.close_requested) {
                     close_client(&a);
                 } else {
@@ -1950,6 +1924,8 @@ int main(int argc, char **argv) {
         }
 
         if (a.client_fd >= 0) {
+            if (!a.audio_device && atomic_load(&a.speaker_requested) && tb_audio_open_for_frame(&a))
+                SDL_PauseAudioDevice(a.audio_device, 0);
             uint64_t before_present = a.frames;
             present_pending_frame(&a);
             if (tb_disp_present_cursor(a.disp) || before_present != a.frames) {
@@ -2005,8 +1981,9 @@ int main(int argc, char **argv) {
                 .events = POLLIN
             };
             const int input_active = a.keyboard_capture_active;
-            const int timeout_ms = a.client_fd >= 0 ? (input_active ? 1 : 8) : 16;
-            (void)poll(&ready, 1, timeout_ms);
+            const int timeout_ms = a.client_fd >= 0 ? (input_active ? 1 : 4) : 16;
+            if (a.reader) tb_reader_wait(a.reader, (unsigned)timeout_ms);
+            else (void)poll(&ready, 1, timeout_ms);
         }
     }
 
@@ -2014,7 +1991,7 @@ int main(int argc, char **argv) {
     tb_receiver_stop_keyboard_tap(&a);
     if (a.server_fd >= 0) close(a.server_fd);
     bonjour_deinit(&a);
-    tb_parser_free(&a.parser);
+    pthread_mutex_destroy(&a.speaker_lock);
     tb_video_destroy(a.video);
     tb_audio_close_for_idle(&a);
     tb_disp_destroy(a.disp);

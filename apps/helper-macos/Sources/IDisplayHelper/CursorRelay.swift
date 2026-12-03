@@ -22,7 +22,9 @@ final class HelperCursorRelay {
     private let sendImage: ((Data) -> Void)?
     private let movement: CursorMovement
     private var appearanceTimer: Timer?
-    private var typeCache: [String: Int] = [:]
+    private var sampledImage: NSImage?
+    private var sampledHotspot = CGPoint.zero
+    private var sampledSize: CGFloat = 0
     private var large = false
     private var cursorSize: CGFloat = 1
     private var largeCheckedAt = Date.distantPast
@@ -54,6 +56,17 @@ final class HelperCursorRelay {
         movement = CursorMovement(display: displayID, send: send)
     }
 
+    static func transitionSelfTest() -> Bool {
+        let bounds = CGRect(x: -100, y: 0, width: 100, height: 100)
+        func step(_ x: CGFloat, _ previous: State?) -> State? {
+            CursorMovement.transition(point: CGPoint(x: x, y: 10), bounds: bounds, type: 2, large: false, last: previous)
+        }
+        guard let outside = step(0, nil), !outside.visible, step(1, outside) == nil,
+              let inside = step(-0.25, outside), inside.visible, inside.x == 399,
+              step(-0.25, inside) == nil, let hidden = step(0, inside), !hidden.visible else { return false }
+        return step(-100, hidden)?.x == 0
+    }
+
     func start() {
         movement.start()
         guard sendsAppearance else { return }
@@ -82,14 +95,29 @@ final class HelperCursorRelay {
             cursorSize = CGFloat(min(max(size ?? 1, 1), 4))
             large = cursorSize >= 1.5
         }
-        sendImageIfChanged()
-        movement.setAppearance(type: currentType(), large: large)
+        guard let cursor = NSCursor.currentSystem else {
+            sampledImage = nil
+            movement.setAppearance(type: 0, large: large)
+            return
+        }
+        let image = cursor.image
+        if sampledImage === image, sampledHotspot == cursor.hotSpot, sampledSize == cursorSize,
+           !image.representations.contains(where: {
+               (($0 as? NSBitmapImageRep)?.value(forProperty: .frameCount) as? Int ?? 1) > 1
+           }) { return }
+        sampledImage = image
+        sampledHotspot = cursor.hotSpot
+        sampledSize = cursorSize
+        sendImageIfChanged(cursor)
+        let bytes = image.tiffRepresentation
+        let sampledType = standardCursors.first { $0.0 == bytes }?.1 ?? 0
+        movement.setAppearance(type: sampledType, large: large)
     }
 
     /// Sends the system cursor's bitmap when it differs from the last one,
     /// so the receiver shows the Mac's own pointer, not its built-in shapes.
-    private func sendImageIfChanged() {
-        guard let sendImage, let cursor = NSCursor.currentSystem,
+    private func sendImageIfChanged(_ cursor: NSCursor) {
+        guard let sendImage,
               let payload = Self.imagePayload(cursor, size: cursorSize),
               payload != lastImage else { return }
         lastImage = payload
@@ -145,19 +173,7 @@ final class HelperCursorRelay {
         return payload
     }
 
-    private func currentType() -> Int {
-        guard let cursor = NSCursor.currentSystem else {
-            return 0
-        }
-        let key = "\(cursor.hotSpot.x),\(cursor.hotSpot.y),\(cursor.image.size.width),\(cursor.image.size.height)"
-        if let cached = typeCache[key] {
-            return cached
-        }
-        let data = cursor.image.tiffRepresentation
-        let type = standardCursors.first { $0.0 == data }?.1 ?? 0
-        typeCache[key] = type
-        return type
-    }
+
 }
 
 /// Position sampling has its own queue. AppKit cursor images stay on the main thread.
@@ -199,9 +215,16 @@ private final class CursorMovement: @unchecked Sendable {
     private func sample() {
         guard let point = CGEvent(source: nil)?.location else { return }
         let bounds = CGDisplayBounds(display)
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard let state = Self.transition(point: point, bounds: bounds, type: type, large: large, last: last) else { return }
+        last = state
+        send(state)
+    }
+
+    static func transition(point: CGPoint, bounds: CGRect, type: Int, large: Bool,
+                           last: HelperCursorRelay.State?) -> HelperCursorRelay.State? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
         let visible = bounds.contains(point)
-        if !visible, last?.visible == false { return }
+        if !visible, last?.visible == false { return nil }
         // Fixed-point units preserve sub-point motion across Retina screens.
         let units = HelperCursorRelay.unitsPerPoint
         let width = max(1, Int((bounds.width * units).rounded()))
@@ -212,8 +235,7 @@ private final class CursorMovement: @unchecked Sendable {
             width: width, height: height, visible: visible,
             type: visible ? type : 0, large: visible && large
         )
-        guard state != last else { return }
-        last = state
-        send(state)
+        guard state != last else { return nil }
+        return state
     }
 }

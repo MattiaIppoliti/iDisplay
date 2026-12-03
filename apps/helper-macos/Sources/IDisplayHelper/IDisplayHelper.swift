@@ -713,6 +713,8 @@ private func selfTest(_ options: Options) -> Bool {
           MacReceiverDiscovery.selfTest(),
           MacReceiverStreamPlan.selfTest(),
           MacReceiverWire.keyboardSelfTest(),
+          ReceiverPacketWriter.selfTest(),
+          HelperCursorRelay.transitionSelfTest(),
           MacReceiverQualityLadder.selfTest(),
           options.selfTest
     else {

@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import IDisplayWire
 
 final class RemoteKeyboard {
     private let lock = NSLock()
@@ -9,11 +10,23 @@ final class RemoteKeyboard {
     private var media: Set<CGKeyCode> = []
     private var enabled = false
 
-    func setEnabled(_ value: Bool) {
+    private var stopped = false
+
+    func setEnabled(_ value: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard !stopped, enabled != value else { return false }
         enabled = value
         if !value { releaseKeyboardLocked() }
+        return true
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopped = true
+        enabled = false
+        releaseKeyboardLocked()
     }
 
     func receive(_ payload: Data) -> Bool {
@@ -21,18 +34,18 @@ final class RemoteKeyboard {
         lock.lock()
         defer { lock.unlock() }
         guard enabled else { return false }
-        if action == 3 {
+        if action == IDS_KEY_RELEASE_ALL {
             releaseKeyboardLocked()
             return true
         }
-        if action >= 4 {
-            if action == 4 { media.insert(key) } else if media.remove(key) == nil { return false }
-            return Self.postMediaKey(Int(key), down: action == 4)
+        if action >= IDS_MEDIA_DOWN {
+            if action == IDS_MEDIA_DOWN { media.insert(key) } else if media.remove(key) == nil { return false }
+            return Self.postMediaKey(Int(key), down: action == IDS_MEDIA_DOWN)
         }
-        let down = action != 0
+        let down = action != IDS_KEY_UP
         guard let event = CGEvent(keyboardEventSource: keyboardSource, virtualKey: key, keyDown: down)
         else { return false }
-        if action == 2 && !pressedKeys.contains(key) { return false }
+        if action == IDS_KEY_REPEAT && !pressedKeys.contains(key) { return false }
         if down {
             pressedKeys.insert(key)
         } else if pressedKeys.remove(key) == nil {
@@ -49,7 +62,7 @@ final class RemoteKeyboard {
         if (0x36...0x3E).contains(key) {
             event.type = .flagsChanged
         }
-        event.setIntegerValueField(.keyboardEventAutorepeat, value: action == 2 ? 1 : 0)
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: action == IDS_KEY_REPEAT ? 1 : 0)
         event.post(tap: .cghidEventTap)
         return true
     }

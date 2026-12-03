@@ -291,7 +291,7 @@ Receiver, and as the input to let apps on the sender hear its microphone.
 Pick it in iDisplay's Output and Input menus or in Sound settings; both change
 the same macOS defaults. The receiver turns its microphone on only while
 iDisplay Audio is the sender's input, and asks for microphone access the first
-time. The microphone needs the 0.4.2 audio driver.
+time. The microphone needs version 0.4.2 or later of the audio driver.
 
 Volume, mute, brightness and playback keys on the keyboard plugged into the
 iMac work too while keyboard sharing is on.
@@ -360,6 +360,17 @@ Homebrew build can require a newer macOS than the Catalina build.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing
 either build.
 
+### Measure responsiveness on the macOS receiver
+
+With an updated sender and receiver, the helper logs sampled p50 and p95
+times for video, pointer updates, and speaker audio. Search for `effect+ack`
+in the helper log or the receiver output. The receiver reports keyboard
+timings under the same label while keyboard sharing is active. Each sample
+runs from enqueue to acknowledgment of presentation, audio consumption, or
+posting the key event. It includes the return trip. Physical panel scanout
+and speaker output require external measurement. The Performance view shows
+the TCP round-trip time separately.
+
 ### Use the macOS receiver for video only
 
 Quit the receiver, then launch it from its containing folder with:
@@ -369,7 +380,7 @@ open "iDisplay Receiver.app" --args --monitor-only
 ```
 
 Video, the sender's pointer, and discovery remain available. The receiver
-skips audio, clipboard sync, remote input, and remote Night Shift and True
+skips audio, keyboard forwarding, and remote Night Shift and True
 Tone controls. An updated sender also skips its audio relay. To restore
 these features, quit the receiver and open it again from Finder.
 
