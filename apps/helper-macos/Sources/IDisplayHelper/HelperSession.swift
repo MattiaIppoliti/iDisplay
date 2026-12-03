@@ -396,27 +396,42 @@ func runMacReceiverSession(
         audioRelay?.stop()
     }
 
-    // The receiver's microphone runs only while the user picked iDisplay
-    // Audio as the Mac's input, in Sound settings or in the iDisplay app.
+    // Listen during the session, and request remote capture only when a client
+    // reads the iDisplay input. Apps can select it independently of macOS.
     var microphone: IDisplayMicrophoneRelay?
     func updateMicrophone() {
-        let input = profile.supportsMicrophone == true && IDisplayAudioDevices.iDisplayIsDefaultInput
-        if input && microphone == nil {
+        guard profile.supportsMicrophone == true else { return }
+        if microphone == nil {
             do {
                 microphone = try IDisplayMicrophoneRelay()
             } catch {
                 fputs("iDisplay Helper: microphone relay unavailable: \(error)\n", stderr)
             }
-        } else if !input, let open = microphone {
-            open.stop()
-            microphone = nil
         }
-        connection.setMicrophone(microphone)
+        let requested = microphone?.inputIsRequested(
+            allowLegacyDriver: IDisplayAudioDevices.iDisplayIsDefaultInput
+        ) == true
+        connection.setMicrophone(requested ? microphone : nil)
     }
     updateMicrophone()
     defer {
         connection.setMicrophone(nil)
         microphone?.stop()
+    }
+
+    let camera: IDisplayCameraRelay?
+    if profile.supportsCamera == true, connection.link == .thunderbolt {
+        camera = IDisplayCameraRelay { [weak connection] requested in
+            connection?.requestCamera(requested)
+        }
+    } else {
+        camera = nil
+    }
+    connection.setCamera(camera)
+    camera?.poll()
+    defer {
+        connection.setCamera(nil)
+        camera?.stop()
     }
 
     // 5. Capture.
@@ -510,6 +525,7 @@ func runMacReceiverSession(
                 endReason = "settings changed; restarting session"
             } else {
                 updateMicrophone()
+                camera?.poll()
                 keyboardSettings.async(execute: refreshKeyboard)
                 displaySession.apply(latest)
                 settings = latest

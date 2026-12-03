@@ -289,7 +289,9 @@ private struct NowTab: View {
 
             HStack(spacing: 10) {
                 CapsuleButton(title: summary.primary.title, prominent: true, action: summary.primary.perform)
-                CapsuleButton(title: "Repair") { model.repairConnection() }
+                if model.connectionRequested {
+                    CapsuleButton(title: "Repair") { model.repairConnection() }
+                }
             }
             .padding(.top, 18)
 
@@ -320,8 +322,7 @@ private struct NowTab: View {
     }
 
     private var summary: Summary {
-        let stop = OrbAction(title: "Stop") { model.toggleStreaming() }
-        let start = OrbAction(title: "Start") { model.toggleStreaming() }
+        let action = OrbAction(title: model.streamingActionTitle) { model.performStreamingAction() }
 
         guard model.canCaptureScreen else {
             return Summary(
@@ -329,14 +330,17 @@ private struct NowTab: View {
                 kicker: "iDisplay is paused",
                 title: "Screen Recording",
                 detail: "Allow Screen Recording to stream this Mac's display.",
-                primary: OrbAction(title: "Allow") { model.openScreenRecordingSettings() }
+                primary: action
             )
         }
-        guard model.settings.streamingEnabled else {
-            return Summary(symbol: "pause.circle", kicker: "iDisplay is paused", title: "Not streaming", primary: start)
+        if let error = model.connectionError {
+            return Summary(symbol: "exclamationmark.triangle", kicker: "iDisplay", title: "Connection error", detail: error, primary: action)
+        }
+        guard model.connectionRequested else {
+            return Summary(symbol: "pause.circle", kicker: "iDisplay", title: "Ready to connect", primary: action)
         }
         guard model.helperIsRunning, let status = model.status else {
-            return Summary(symbol: "hourglass", kicker: "iDisplay", title: "Starting…", primary: stop)
+            return Summary(symbol: "hourglass", kicker: "iDisplay", title: "Starting…", primary: action)
         }
         switch status.state {
         case .streaming:
@@ -344,16 +348,16 @@ private struct NowTab: View {
                 symbol: "display",
                 kicker: "Streaming to",
                 title: status.receiverName ?? (status.receiverKind == .macReceiver ? "Mac" : "iMac"),
-                primary: stop
+                primary: action
             )
         case .searching:
-            return Summary(symbol: "dot.radiowaves.left.and.right", kicker: "iDisplay is on", title: "Searching", detail: status.message, primary: stop)
+            return Summary(symbol: "dot.radiowaves.left.and.right", kicker: "iDisplay is on", title: "Searching", detail: status.message, primary: action)
         case .connecting:
-            return Summary(symbol: "cable.connector", kicker: "iDisplay is on", title: "Connecting", detail: status.message, primary: stop)
+            return Summary(symbol: "cable.connector", kicker: "iDisplay is on", title: "Connecting", detail: status.message, primary: action)
         case .waiting:
-            return Summary(symbol: "hourglass", kicker: "iDisplay is on", title: "Waiting", detail: status.message, primary: stop)
+            return Summary(symbol: "hourglass", kicker: "iDisplay is on", title: "Waiting", detail: status.message, primary: action)
         case .stopped:
-            return Summary(symbol: "pause.circle", kicker: "iDisplay is paused", title: "Not streaming", primary: start)
+            return Summary(symbol: "hourglass", kicker: "iDisplay", title: "Connecting", primary: action)
         }
     }
 

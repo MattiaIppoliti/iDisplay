@@ -14,6 +14,7 @@
 
 #include "net.h"
 #include "return_link.h"
+#include "tb_camera.h"
 #include "link_reader.h"
 #include <pthread.h>
 #include "video_pipeline.h"
@@ -135,6 +136,7 @@ struct app {
     char     input_control_mode[32];
     int      monitor_only;
     int      client_on_thunderbolt;
+    int      camera_requested;
     int      keyboard_capture_active;
     int      last_input_monitoring_trusted;
     int      last_accessibility_trusted;
@@ -833,6 +835,8 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
     const uint8_t *y  = p + 17;
     const uint8_t *uv = y + y_size;
 
+    a->session_active = 1;
+    if (!tb_disp_render_nv12(a->disp, y, (int)ys, uv, (int)us, (int)w, (int)h)) return;
     a->have_video_frame = 1;
     tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
     {
@@ -846,7 +850,6 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
         snprintf(height_text, sizeof(height_text), "%u", h);
         tb_format_i18n(a->mode_text, sizeof(a->mode_text), "receiver.mode.receiving", pairs, 2);
     }
-    tb_disp_render_nv12(a->disp, y, (int)ys, uv, (int)us, (int)w, (int)h);
     a->frames++;
 }
 
@@ -1039,6 +1042,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         case TB_PKT_INPUT_EVENT:
         case TB_PKT_DISPLAY_TWEAKS:
         case TB_PKT_MIC_CONTROL:
+        case TB_PKT_CAMERA_CONTROL:
             return;
         }
     }
@@ -1189,6 +1193,9 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         break;
     case TB_PKT_INPUT_CONTROL:
         tb_receiver_apply_input_control_mode(a, payload, len);
+        break;
+    case TB_PKT_CAMERA_CONTROL:
+        a->camera_requested = a->client_on_thunderbolt && len == 1 && payload[0] == 1;
         break;
     case TB_PKT_MIC_CONTROL:
         {
@@ -1562,7 +1569,7 @@ static void send_receiver_info(struct app *a) {
         "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
         "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsAudio\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
         "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s,"
-        "\"supportsCursorImage\":true,\"supportsVideoSlices\":true,\"supportsSequencedAudio\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s}",
+        "\"supportsCursorImage\":true,\"supportsVideoSlices\":true,\"supportsSequencedAudio\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s,\"supportsCamera\":%s}",
         escaped_name,
         profile.panel_w,
         profile.panel_h,
@@ -1579,7 +1586,8 @@ static void send_receiver_info(struct app *a) {
         !a->monitor_only && tb_night_shift_supported() ? "true" : "false",
         !a->monitor_only && tb_true_tone_supported() ? "true" : "false",
         !a->monitor_only && a->client_on_thunderbolt ? "true" : "false",
-        a->monitor_only ? "false" : "true");
+        a->monitor_only ? "false" : "true",
+        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false");
     if (json_len <= 0 || (size_t)json_len >= sizeof(json)) return;
 
     const size_t packet_len = 4 + 1 + (size_t)json_len;
@@ -1612,6 +1620,9 @@ static void close_client(struct app *a) {
     a->video_stamp = a->next_cursor_stamp = a->cursor_stamp = a->next_audio_stamp = a->audio_stamp = 0;
     a->keyboard_latency = (struct ids_latency){0};
     a->probes_enabled = 0;
+    tb_status_menu_set_camera_available(0);
+    tb_camera_set_link(NULL);
+    a->camera_requested = 0;
     tb_return_stop(a->outgoing);
     a->outgoing = NULL;
     if (a->client_fd >= 0) close(a->client_fd);
@@ -1797,6 +1808,8 @@ int main(int argc, char **argv) {
         tb_receiver_update_keyboard_capture(&a);
         tb_receiver_flush_keyboard(&a);
         tb_mic_update(&a);
+        tb_camera_set_link(a.camera_requested && a.have_video_frame && tb_status_menu_shares_camera()
+                           ? a.outgoing : NULL);
         int socket_activity = 0;
         for (int i = 0; i < 32; ++i) {
             if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true) != kCFRunLoopRunHandledSource) break;
@@ -1867,6 +1880,7 @@ int main(int argc, char **argv) {
                 if (!a.outgoing) { close(c); continue; }
                 a.client_fd = c;
                 a.client_on_thunderbolt = tb_receiver_client_on_thunderbolt(c, a.tb_ip_text);
+                tb_status_menu_set_camera_available(!a.monitor_only && a.client_on_thunderbolt);
                 a.have_video_frame = 0;
                 a.session_active = 0;
                 a.reported_night_shift = -1;   /* force one report per session */
@@ -1945,13 +1959,9 @@ int main(int argc, char **argv) {
             tb_receiver_send_display_tweaks_if_changed(&a);
         }
 
-        if (a.client_fd < 0 || !a.session_active) {
-            /* No client, or a connection that hasn't started a real streaming
-             * session (e.g. a transient UI-language push during discovery):
-             * stay on the windowed waiting screen, don't flash fullscreen. */
-            tb_disp_render_status(a.disp, a.display_host, a.status_text, a.sender_text, a.panel_text, a.mode_text, a.language_text, a.permissions_text);
-        } else if (!a.have_video_frame) {
-            tb_disp_render_connecting(a.disp);
+        if (!a.have_video_frame) {
+            tb_disp_render_status(a.disp, a.display_host, a.status_text, a.sender_text, a.panel_text,
+                                  a.mode_text, a.language_text, a.permissions_text, a.session_active);
         }
 
         tb_receiver_update_keyboard_capture(&a);

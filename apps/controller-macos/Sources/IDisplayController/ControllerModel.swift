@@ -14,6 +14,8 @@ final class ControllerModel: ObservableObject {
     @Published private(set) var status: IDisplaySessionStatus?
     @Published private(set) var helperIsRunning = false
     @Published private(set) var canCaptureScreen = false
+    @Published private(set) var connectionRequested = false
+    @Published private(set) var connectionError: String?
     /// Accessibility access, which the external keyboard needs to type on this Mac.
     @Published private(set) var canPostEvents = false
     @Published private(set) var exportingDiagnostics = false
@@ -24,20 +26,25 @@ final class ControllerModel: ObservableObject {
     let store: IDisplaySharedStore
     let logDirectory: URL
     private let helperRunning: () -> Bool
+    private let startHelper: () -> Void
     private let restartHelper: () -> Void
     let log: (String) -> Void
     private var refreshTimer: Timer?
+    private var connectionStartedAt: Date?
+    private let connectionTimeout: TimeInterval = 15
 
     init(
         store: IDisplaySharedStore,
         logDirectory: URL,
         helperRunning: @escaping () -> Bool,
+        startHelper: @escaping () -> Void,
         restartHelper: @escaping () -> Void,
         log: @escaping (String) -> Void
     ) {
         self.store = store
         self.logDirectory = logDirectory
         self.helperRunning = helperRunning
+        self.startHelper = startHelper
         self.restartHelper = restartHelper
         self.log = log
         settings = store.loadSettings()
@@ -53,7 +60,11 @@ final class ControllerModel: ObservableObject {
 
     func refresh() {
         let running = helperRunning()
-        var next = running ? store.loadStatus() : nil
+        var next = running && connectionRequested ? store.loadStatus() : nil
+        if let current = next, let startedAt = connectionStartedAt,
+           current.updatedAt.timeIntervalSince1970 < floor(startedAt.timeIntervalSince1970) {
+            next = nil
+        }
         // A streaming status that stopped updating means the helper is
         // stuck or gone; do not show its last numbers as live.
         if let current = next, current.state == .streaming,
@@ -73,6 +84,24 @@ final class ControllerModel: ObservableObject {
         if display != nextDisplay { display = nextDisplay }
         let nextAudio = AudioState.current()
         if audio != nextAudio { audio = nextAudio }
+
+        if let startedAt = connectionStartedAt {
+            if next?.state == .streaming {
+                connectionStartedAt = nil
+            } else if Date().timeIntervalSince(startedAt) >= connectionTimeout {
+                let message: String
+                switch next?.state {
+                case .waiting:
+                    message = next?.message ?? "The receiver did not respond."
+                case .searching:
+                    message = "No receiver found. Check that the other device is on and connected."
+                default:
+                    message = "Connection timed out. Check that the other device is on and connected."
+                }
+                log("connection timed out: \(message)")
+                stopConnection(error: message)
+            }
+        }
     }
 
     var isStreaming: Bool {
@@ -86,7 +115,8 @@ final class ControllerModel: ObservableObject {
 
     // MARK: Settings
 
-    func update(_ change: (inout IDisplaySettings) -> Void) {
+    @discardableResult
+    func update(_ change: (inout IDisplaySettings) -> Void) -> Bool {
         var next = store.loadSettings()
         change(&next)
         do {
@@ -98,13 +128,57 @@ final class ControllerModel: ObservableObject {
                 userInfo: nil,
                 deliverImmediately: true
             )
+            return true
         } catch {
             log("could not save settings: \(error)")
+            return false
         }
     }
 
-    func toggleStreaming() {
-        update { $0.streamingEnabled.toggle() }
+    var streamingActionTitle: String {
+        if !canCaptureScreen { return "Allow" }
+        return connectionRequested ? "Stop" : "Start"
+    }
+
+    func performStreamingAction() {
+        if connectionRequested {
+            stopConnection()
+            return
+        }
+        let wasAllowed = canCaptureScreen
+        let isAllowed = CGPreflightScreenCaptureAccess()
+        if wasAllowed != isAllowed {
+            canCaptureScreen = isAllowed
+            return
+        }
+        guard isAllowed else {
+            if !CGRequestScreenCaptureAccess() {
+                openScreenRecordingSettings()
+            }
+            refresh()
+            return
+        }
+        let startedAt = Date()
+        guard update({ $0.streamingEnabled = true }) else {
+            connectionError = "Could not save streaming settings."
+            return
+        }
+        connectionError = nil
+        status = nil
+        connectionStartedAt = startedAt
+        connectionRequested = true
+        startHelper()
+    }
+
+    private func stopConnection(error: String? = nil) {
+        connectionStartedAt = nil
+        guard update({ $0.streamingEnabled = false }) else {
+            connectionError = "Could not stop streaming because the settings could not be saved."
+            return
+        }
+        connectionRequested = false
+        status = nil
+        connectionError = error
     }
 
     /// Turning the external keyboard on asks for Accessibility access, which
@@ -177,6 +251,10 @@ final class ControllerModel: ObservableObject {
     /// Restarts the helper: it ends the session (the receiver is told why),
     /// drops the virtual display and rediscovers every receiver from scratch.
     func repairConnection() {
+        guard connectionRequested else {
+            performStreamingAction()
+            return
+        }
         log("repair connection requested")
         restartHelper()
     }

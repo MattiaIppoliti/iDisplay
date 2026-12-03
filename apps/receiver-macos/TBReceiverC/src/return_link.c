@@ -20,11 +20,13 @@ struct tb_return_link {
     pthread_cond_t ready;
     struct message commands[32], audio[4];
     struct fifo control, microphone;
+    uint8_t *camera;
+    size_t camera_size;
 };
 
-static int write_message(int fd, const struct message *m) {
-    for (size_t pos = 0; pos < m->size;) {
-        ssize_t n = write(fd, m->bytes + pos, m->size - pos);
+static int write_message(int fd, const uint8_t *bytes, size_t size) {
+    for (size_t pos = 0; pos < size;) {
+        ssize_t n = write(fd, bytes + pos, size - pos);
         if (n > 0) { pos += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -41,12 +43,25 @@ static void *writer(void *arg) {
     pthread_mutex_lock(&l->mutex);
     while (!l->stopped) {
         struct fifo *q = l->control.count ? &l->control : &l->microphone;
-        if (!q->count) { pthread_cond_wait(&l->ready, &l->mutex); continue; }
-        struct message m = q->items[q->head];
-        q->head = (q->head + 1) % q->capacity;
-        q->count--;
+        struct message m;
+        uint8_t *camera = NULL;
+        size_t size;
+        if (q->count) {
+            m = q->items[q->head];
+            q->head = (q->head + 1) % q->capacity;
+            q->count--;
+            size = m.size;
+        } else if (l->camera) {
+            camera = l->camera;
+            size = l->camera_size;
+            l->camera = NULL;
+        } else {
+            pthread_cond_wait(&l->ready, &l->mutex);
+            continue;
+        }
         pthread_mutex_unlock(&l->mutex);
-        int failed = write_message(l->fd, &m);
+        int failed = write_message(l->fd, camera ? camera : m.bytes, size);
+        free(camera);
         pthread_mutex_lock(&l->mutex);
         if (failed) {
             l->stopped = 1;
@@ -84,9 +99,37 @@ void tb_return_stop(struct tb_return_link *l) {
     pthread_cond_signal(&l->ready);
     pthread_mutex_unlock(&l->mutex);
     pthread_join(l->thread, NULL);
+    free(l->camera);
     pthread_cond_destroy(&l->ready);
     pthread_mutex_destroy(&l->mutex);
     free(l);
+}
+
+void tb_return_send_camera(struct tb_return_link *l, const uint8_t *jpeg, size_t size) {
+    if (!l || !size || size > TB_CAMERA_FRAME_MAX) return;
+    uint8_t *packet = malloc(TB_HDR_BYTES + size);
+    if (!packet) return;
+    size_t payload = size + 1;
+    packet[0] = 0;
+    packet[1] = (uint8_t)(payload >> 16);
+    packet[2] = (uint8_t)(payload >> 8);
+    packet[3] = (uint8_t)payload;
+    packet[4] = TB_PKT_CAMERA_FRAME;
+    memcpy(packet + TB_HDR_BYTES, jpeg, size);
+    pthread_mutex_lock(&l->mutex);
+    free(l->camera);
+    l->camera = packet;
+    l->camera_size = TB_HDR_BYTES + size;
+    pthread_cond_signal(&l->ready);
+    pthread_mutex_unlock(&l->mutex);
+}
+
+void tb_return_clear_camera(struct tb_return_link *l) {
+    if (!l) return;
+    pthread_mutex_lock(&l->mutex);
+    free(l->camera);
+    l->camera = NULL;
+    pthread_mutex_unlock(&l->mutex);
 }
 
 int tb_return_send(struct tb_return_link *l, const uint8_t *packet, size_t size) {

@@ -69,6 +69,9 @@
 #define TB_PKT_SEQUENCED_AUDIO  0x41
 /* Receiver requests a fresh random access frame when its decoder falls behind. */
 #define TB_PKT_REQUEST_KEYFRAME 0x42
+#define TB_PKT_CAMERA_CONTROL   0x43 /* Sender -> receiver: one byte, 0 or 1. */
+#define TB_PKT_CAMERA_FRAME     0x44 /* Receiver -> sender: one 640x480 JPEG. */
+#define TB_CAMERA_FRAME_MAX     98304u
 
 /* The same packet is consumed by the sender's keyboard decoder self-test. */
 static inline size_t ids_keyboard_packet(uint8_t packet[12], uint8_t action,

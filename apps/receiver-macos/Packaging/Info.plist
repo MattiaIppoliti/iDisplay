@@ -11,7 +11,7 @@
     <key>CFBundleIdentifier</key>
     <string>com.mattiaippoliti.idisplay.receiver</string>
     <key>CFBundleIconFile</key>
-    <string>iDisplay.icns</string>
+    <string>iDisplay-Receiver-Icon.icns</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -30,6 +30,8 @@
     </array>
     <key>NSMicrophoneUsageDescription</key>
     <string>iDisplay Receiver sends this Mac's microphone to the Mac you extend, when you turn on its speakers and microphone in iDisplay.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>iDisplay Receiver shares this Mac’s camera with the connected Mac after you enable Share Camera.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>iDisplay Receiver advertises itself on the local network and over Thunderbolt so the Mac sending the display can find it.</string>
 </dict>

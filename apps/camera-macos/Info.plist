@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>iDisplayCamera</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.mattiaippoliti.idisplay.controller.camera</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>iDisplay Camera</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>OSBundleUsageDescription</key>
+    <string>iDisplay makes the camera of the connected iMac available to video apps.</string>
+    <key>CMIOExtension</key>
+    <dict>
+        <key>CMIOExtensionMachServiceName</key>
+        <string></string>
+    </dict>
+</dict>
+</plist>

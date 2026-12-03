@@ -245,17 +245,19 @@ application and the **iDisplay Audio** CoreAudio driver.
 
 After installation, open **iDisplay** once from Applications. On first launch,
 iDisplay asks whether to keep local analytics markers (nothing is uploaded
-automatically), registers itself to start at login, and asks for **Screen
-Recording** permission. Allow Screen Recording so iDisplay can capture the
-virtual display.
+automatically) and registers itself to start at login. If iDisplay needs
+**Screen Recording** permission, choose **Allow** and grant access in System
+Settings. If macOS asks you to quit and reopen iDisplay, do so to apply the
+permission.
 
 ### 3. Connect
 
 Power on the iMac and connect it to the Mac with the **40 Gbps Thunderbolt 3
 cable**.
 
-iDisplay automatically discovers the iMac over Bonjour, establishes the
-connection and brings up the virtual display.
+Click **Start** in iDisplay. It discovers the iMac over Bonjour and brings up
+the extended display. If the receiver cannot be reached, iDisplay shows a
+connection error and lets you retry.
 
 From there:
 
@@ -265,7 +267,8 @@ From there:
   iMac;
 - unplug and reconnect the Thunderbolt cable whenever needed.
 
-Connection and reconnection are automatic during normal operation.
+iDisplay reconnects automatically after a successful connection until you
+click **Stop** or quit the app.
 
 ## Use an iMac running macOS as a display
 
@@ -283,8 +286,9 @@ The corresponding dependency sources are available with the release.
    **iDisplay-Receiver-Intel.pkg** and follow the macOS Installer steps. Then
    open **iDisplay Receiver** from Applications. Its menu-bar icon can show
    or hide the receiver window or quit the receiver.
-3. Connect the Macs by Thunderbolt or Ethernet. The iMac joins as an extended
-   display; switch to mirroring in iDisplay or in Displays settings.
+3. Connect the Macs by Thunderbolt or Ethernet and click **Start** on the
+   sending Mac. The iMac joins as an extended display. You can switch to
+   mirroring in iDisplay or in Displays settings.
 
 Each installer places its app in Applications. The ZIP downloads are also
 available for manual installation. The full `iDisplay.pkg` also installs the
@@ -293,9 +297,32 @@ optional **iDisplay Audio** Core Audio driver on the sender.
 Choose **iDisplay Audio** as the output to play sound on the Mac running
 Receiver, and as the input to let apps on the sender hear its microphone.
 Pick it in iDisplay's Output and Input menus or in Sound settings; both change
-the same macOS defaults. The receiver turns its microphone on only while
-iDisplay Audio is the sender's input, and asks for microphone access the first
-time. The microphone needs version 0.4.2 or later of the audio driver.
+the same macOS defaults. You can also select iDisplay Audio as the microphone
+inside a conferencing app. The Receiver asks for microphone access the first
+time audio is requested. Older microphone-enabled drivers require iDisplay Audio
+to be selected as the macOS default input.
+
+On the sending Mac, select **iDisplay Audio** as the microphone or speakers
+in the device settings of Google Meet, Microsoft Teams, Zoom, or any app that
+uses the macOS audio devices.
+
+### Using the iMac’s camera
+
+The camera-enabled sender adds **iDisplay Camera** to the macOS camera list.
+Connect the two Macs directly by Thunderbolt and start iDisplay. On the sending
+Mac, go to **Audio & Input** and click **Enable** next to iDisplay Camera. Approve
+the camera extension in macOS, then turn on **Share Camera** in the Receiver’s
+menu on the iMac and grant camera access on the iMac. Select **iDisplay Camera**
+in your video app. Sharing stops when the app stops using the camera or when
+iDisplay disconnects. The Receiver clears its consent on disconnect.
+
+To build the camera-enabled sender, run `scripts/build-camera-macos` with
+`CODESIGN_IDENTITY`, `CAMERA_APP_PROFILE`, and `CAMERA_EXTENSION_PROFILE` set.
+Use profiles for `com.mattiaippoliti.idisplay.controller` and
+`com.mattiaippoliti.idisplay.controller.camera` from the same Apple developer
+team, with an App Group named `<TEAM_ID>.iDisplayCamera`. The app profile must
+allow System Extension installation. The regular local build ships without the
+camera extension.
 
 Volume, mute, brightness and playback keys on the keyboard plugged into the
 iMac work too while keyboard sharing is on.
@@ -313,6 +340,10 @@ another app on the iMac to take the keyboard back.
 To build the standalone sender from a checkout for the build Mac’s
 architecture, use `make -C apps/device-installer-macos verify-app`. The app
 is written to `apps/device-installer-macos/dist/iDisplay.app`.
+The default local build is ad hoc signed, so macOS can require a new Screen
+Recording grant after each rebuild, even if an older iDisplay entry is enabled.
+Use the same signing identity via `CODESIGN_IDENTITY` across local builds to
+retain the grant.
 
 The Linux appliance is the uncompressed, lowest-latency path, and it only runs
 on the 27-inch Retina 5K iMacs. For every other Mac, including iMacs and

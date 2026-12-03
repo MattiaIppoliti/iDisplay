@@ -6,7 +6,6 @@ import ServiceManagement
 
 private let controllerBundleID = "com.mattiaippoliti.idisplay.controller"
 private let helperRestartDelay: TimeInterval = 2
-private let permissionPollInterval: TimeInterval = 2
 
 private enum ManagementAction {
     case register
@@ -126,14 +125,12 @@ private func performManagementAction(_ action: ManagementAction) throws {
     }
 }
 
+@MainActor
 private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     private let paths = ControllerPaths.currentUser()
     private var helperProcess: Process?
     private var helperLogHandle: FileHandle?
     private var restartWorkItem: DispatchWorkItem?
-    private var permissionTimer: Timer?
-    private var requestedPermission = false
-    private var showedPermissionHelp = false
     private var terminating = false
     private var model: ControllerModel?
     private var statusMenu: ControllerStatusMenu?
@@ -177,6 +174,9 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
             helperRunning: { [weak self] in
                 self?.helperProcess?.isRunning ?? false
             },
+            startHelper: { [weak self] in
+                self?.startHelperIfNeeded()
+            },
             restartHelper: { [weak self] in
                 self?.restartHelper()
             },
@@ -197,8 +197,6 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
             log("login-item registration failed: \(error)")
         }
 
-        evaluateScreenRecordingPermission()
-
         if !launchedAsLoginItem {
             mainWindow.show()
         }
@@ -206,8 +204,6 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
-        permissionTimer?.invalidate()
-        permissionTimer = nil
         restartWorkItem?.cancel()
         restartWorkItem = nil
 
@@ -217,6 +213,10 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
         helperLogHandle?.closeFile()
         helperLogHandle = nil
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.refresh()
     }
 
     private func configureAnalyticsIfNeeded() {
@@ -383,64 +383,10 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func evaluateScreenRecordingPermission() {
-        if CGPreflightScreenCaptureAccess() {
-            permissionTimer?.invalidate()
-            permissionTimer = nil
-            startHelperIfNeeded()
-            return
-        }
-
-        if !requestedPermission {
-            requestedPermission = true
-            log("requesting Screen Recording permission")
-            if CGRequestScreenCaptureAccess() {
-                startHelperIfNeeded()
-                return
-            }
-        }
-
-        if !showedPermissionHelp {
-            showedPermissionHelp = true
-            showPermissionHelp()
-        }
-
-        if permissionTimer == nil {
-            permissionTimer = Timer.scheduledTimer(
-                withTimeInterval: permissionPollInterval,
-                repeats: true
-            ) { [weak self] _ in
-                self?.evaluateScreenRecordingPermission()
-            }
-        }
-    }
-
-    private func showPermissionHelp() {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Allow Screen Recording for iDisplay"
-        alert.informativeText =
-            "iDisplay needs Screen Recording access to send the virtual display to your iMac. " +
-            "iDisplay stays open quietly and will start streaming as soon as permission is available."
-        alert.addButton(withTitle: "Open System Settings")
-        alert.addButton(withTitle: "Later")
-
-        if alert.runModal() == .alertFirstButtonReturn,
-           let url = URL(
-               string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-           ) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     private func startHelperIfNeeded() {
-        guard !terminating else {
-            return
-        }
-        if let process = helperProcess, process.isRunning {
-            return
-        }
+        guard !terminating, model?.connectionRequested == true,
+              CGPreflightScreenCaptureAccess() else { return }
+        guard helperProcess == nil else { return }
 
         guard FileManager.default.isExecutableFile(atPath: paths.helperURL.path) else {
             log("helper is missing from iDisplay.app at \(paths.helperURL.path); retrying")
@@ -513,7 +459,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleHelperRestart(after delay: TimeInterval) {
-        guard !terminating else {
+        guard !terminating, model?.connectionRequested == true else {
             return
         }
         restartWorkItem?.cancel()
@@ -553,6 +499,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
 
 @main
 private struct IDisplayController {
+    @MainActor
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
 

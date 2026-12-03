@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+: "${CODESIGN_IDENTITY:?Set CODESIGN_IDENTITY to a valid Apple application signing identity}"
+: "${CAMERA_APP_PROFILE:?Set CAMERA_APP_PROFILE to the host app provisioning profile}"
+: "${CAMERA_EXTENSION_PROFILE:?Set CAMERA_EXTENSION_PROFILE to the camera provisioning profile}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+plist=/usr/libexec/PlistBuddy
+security cms -D -i "$CAMERA_APP_PROFILE" > "$work/app-profile.plist"
+security cms -D -i "$CAMERA_EXTENSION_PROFILE" > "$work/camera-profile.plist"
+team="$("$plist" -c 'Print :TeamIdentifier:0' "$work/app-profile.plist")"
+[[ "$team" =~ ^[A-Z0-9]{10}$ ]]
+[[ "$team" == "$("$plist" -c 'Print :TeamIdentifier:0' "$work/camera-profile.plist")" ]]
+[[ "$CODESIGN_IDENTITY" != "-" ]]
+
+group="$team.iDisplayCamera"
+id=com.mattiaippoliti.idisplay.controller.camera
+version="$("$root/scripts/version")"
+dist="$root/apps/device-installer-macos/dist"
+payload="$dist/camera/pkgroot"
+app="$payload/Applications/iDisplay.app"
+extension="$app/Contents/Library/SystemExtensions/$id.systemextension"
+helper="$app/Contents/Helpers/idisplay-helper"
+
+make -C "$root/apps/device-installer-macos" assemble CODESIGN_IDENTITY="$CODESIGN_IDENTITY"
+rm -rf "$payload"
+ditto "$dist/pkgroot" "$payload"
+mkdir -p "$extension/Contents/MacOS"
+install -m644 "$root/apps/camera-macos/Info.plist" "$extension/Contents/Info.plist"
+"$plist" -c "Add :IDisplayCameraAppGroup string $group" "$extension/Contents/Info.plist"
+"$plist" -c "Set :CMIOExtension:CMIOExtensionMachServiceName $group" "$extension/Contents/Info.plist"
+"$plist" -c "Add :CFBundleShortVersionString string $version" "$extension/Contents/Info.plist"
+"$plist" -c "Add :CFBundleVersion string $version" "$extension/Contents/Info.plist"
+"$plist" -c "Add :IDisplayCameraAppGroup string $group" "$app/Contents/Info.plist"
+install -m644 "$CAMERA_APP_PROFILE" "$app/Contents/embedded.provisionprofile"
+install -m644 "$CAMERA_EXTENSION_PROFILE" "$extension/Contents/embedded.provisionprofile"
+xcrun swiftc -O -parse-as-library -target arm64-apple-macos13.0 \
+    "$root/apps/camera-macos/CameraExtension.swift" -o "$extension/Contents/MacOS/iDisplayCamera"
+
+entitlements() {
+    local output="$1"
+    shift
+    {
+        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>'
+        printf '<key>com.apple.security.application-groups</key><array><string>%s</string></array>\n' "$group"
+        printf '%s\n' "$@"
+        printf '%s\n' '</dict></plist>'
+    } > "$output"
+}
+entitlements "$work/helper.plist"
+entitlements "$work/app.plist" '<key>com.apple.developer.system-extension.install</key><true/>'
+entitlements "$work/camera.plist" '<key>com.apple.security.app-sandbox</key><true/>' \
+    '<key>com.apple.security.network.server</key><true/>'
+
+codesign --force --options runtime --sign "$CODESIGN_IDENTITY" --entitlements "$work/helper.plist" "$helper"
+codesign --force --options runtime --sign "$CODESIGN_IDENTITY" --entitlements "$work/camera.plist" "$extension"
+codesign --force --options runtime --sign "$CODESIGN_IDENTITY" --entitlements "$work/app.plist" "$app"
+codesign --verify --deep --strict "$app"
+signing=()
+if [[ -n "${INSTALLER_IDENTITY:-}" ]]; then signing=(--sign "$INSTALLER_IDENTITY"); fi
+pkgbuild --root "$payload" --scripts "$root/apps/device-installer-macos/Packaging/scripts" \
+    --identifier com.iDisplay.pkg --version "$version" --install-location / --ownership recommended \
+    "${signing[@]}" "$dist/camera/iDisplay-Camera-Apple-Silicon.pkg"

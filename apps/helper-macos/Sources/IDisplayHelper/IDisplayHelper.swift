@@ -351,6 +351,7 @@ func helperDisplayConfiguration() -> IDisplayVirtualDisplayConfiguration {
 final class HelperDisplayController {
     private var display: IDisplayVirtualDisplay?
     private var configuration: IDisplayVirtualDisplayConfiguration?
+    var startsExtended = true
 
     var retainedDisplayIsSleepingOrInactive: Bool {
         guard let display else {
@@ -435,6 +436,11 @@ final class HelperDisplayController {
         try await display.waitUntilReady(
             requireConfiguredLogicalSize: false
         )
+        if startsExtended, IDisplayNativeDisplay.isMirrored(display.displayID),
+           !IDisplayNativeDisplay.setMirrored(false, display.displayID) {
+            throw IDisplayCaptureError("Could not switch the receiver to an extended display")
+        }
+        startsExtended = false
         await IDisplayDisplayColorProfile.initializeDisplayP3IfNeeded(
             displayID: display.displayID
         )
@@ -879,6 +885,7 @@ struct IDisplayHelper {
             let settings = store.loadSettings()
 
             if !settings.streamingEnabled {
+                displayController.startsExtended = true
                 displayController.releaseRetainedDisplay(
                     reason: "streaming stopped from the menu bar"
                 )

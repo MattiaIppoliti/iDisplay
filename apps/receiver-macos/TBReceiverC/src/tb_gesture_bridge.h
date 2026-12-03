@@ -14,6 +14,7 @@ int tb_window_on_active_space(void *sdl_window);
 
 /* Returns 1 while the receiver is the frontmost app on this Mac. */
 int tb_receiver_app_is_active(void);
+int tb_receiver_pointer_over_content(void);
 
 /* Decodes a keyboard media key (volume, brightness, play) from a system
  * defined event. Returns 1 and fills NX_KEYTYPE and down when it is one. */

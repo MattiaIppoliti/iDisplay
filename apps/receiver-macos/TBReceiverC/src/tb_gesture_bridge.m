@@ -217,6 +217,14 @@ int tb_receiver_app_is_active(void) {
     return NSApp.isActive ? 1 : 0;
 }
 
+int tb_receiver_pointer_over_content(void) {
+    @autoreleasepool {
+        NSWindow *window = tb_receiver_content_window();
+        return window.isOnActiveSpace &&
+            NSMouseInRect(NSEvent.mouseLocation, [window contentRectForFrameRect:window.frame], NO);
+    }
+}
+
 int tb_media_key_from_event(const void *cg_event, int *key, int *down) {
     @autoreleasepool {
         NSEvent *event = [NSEvent eventWithCGEvent:(CGEventRef)cg_event];

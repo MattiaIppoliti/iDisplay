@@ -8,10 +8,16 @@ import IDisplayCapture
 final class IDisplayMicrophoneRelay {
     static let socketPath = "/tmp/idisplay-audio-mic.sock"
 
+    private struct Client {
+        let fd: Int32
+        let connectedAt: TimeInterval
+        var lastDemand: TimeInterval?
+    }
+
     private let driverUID = getpwnam("_coreaudiod")?.pointee.pw_uid
     private let listenFD: Int32
     private let lock = NSLock()
-    private var clients: [Int32] = []
+    private var clients: [Client] = []
     private var acceptSource: DispatchSourceRead?
 
     init() throws {
@@ -66,7 +72,7 @@ final class IDisplayMicrophoneRelay {
         lock.unlock()
         guard let source else { return }
         source.cancel()
-        open.forEach { _ = Darwin.close($0) }
+        open.forEach { _ = Darwin.close($0.fd) }
         unlink(Self.socketPath)
     }
 
@@ -88,9 +94,37 @@ final class IDisplayMicrophoneRelay {
             var buffer: Int32 = 8 * 1024 // about 21 ms of float stereo
             setsockopt(client, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
-            clients.append(client)
+            clients.append(Client(fd: client, connectedAt: ProcessInfo.processInfo.systemUptime))
             print("iDisplay Helper: microphone driver connected")
         }
+    }
+
+    func inputIsRequested(allowLegacyDriver: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        var active: [Client] = []
+        var requested = false
+        var demand = [UInt8](repeating: 0, count: 32)
+        for var client in clients {
+            let count = demand.withUnsafeMutableBytes { recv(client.fd, $0.baseAddress, $0.count, 0) }
+            if count == 0 || (count < 0 && errno != EAGAIN && errno != EINTR) {
+                Darwin.close(client.fd)
+                continue
+            }
+            if count > 0 && demand.prefix(count).contains(1) {
+                client.lastDemand = now
+            }
+            if let lastDemand = client.lastDemand {
+                requested = requested || now - lastDemand < 1.5
+            } else if allowLegacyDriver && now - client.connectedAt >= 0.25 {
+                // Older drivers connect without sending demand. Keep their default-input behavior.
+                requested = true
+            }
+            active.append(client)
+        }
+        clients = active
+        return requested
     }
 
     /// `pcm` is interleaved stereo Int16, little-endian.
@@ -108,13 +142,13 @@ final class IDisplayMicrophoneRelay {
         defer { lock.unlock() }
         clients.removeAll { client in
             let count = floats.count * MemoryLayout<Float32>.size
-            let sent = floats.withUnsafeBytes { send(client, $0.baseAddress, count, 0) }
+            let sent = floats.withUnsafeBytes { send(client.fd, $0.baseAddress, count, 0) }
             // A full socket means the driver is not reading right now: drop
             // this chunk instead of building latency.
             if sent == count || (sent < 0 && errno == EAGAIN) { return false }
             // A partial write would leave the stream off a frame boundary;
             // closing makes the driver reconnect and start clean.
-            Darwin.close(client)
+            Darwin.close(client.fd)
             return true
         }
     }

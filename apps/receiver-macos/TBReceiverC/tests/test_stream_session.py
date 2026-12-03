@@ -53,6 +53,7 @@ def exercise(sock, units, modern):
     profile = json.loads(payload)
     assert all(profile[k] for k in ("supportsVideoSlices", "supportsProbes", "supportsSequencedAudio"))
     assert not profile["supportsKeyboard"]  # loopback must never grant keyboard access
+    assert not profile["supportsCamera"]  # camera sharing requires a direct Thunderbolt link
     send(sock, "HELLO_RECEIVER", {"senderName": "Loopback", "supportsProbes": modern})
     sps, pps = [next(n for n in units if n[0] & 31 == k) for k in (7, 8)]
     send(sock, "PARAM_SETS", bytes([1, 2]) + b"".join(struct.pack(">I", len(n)) + n for n in (sps, pps)))

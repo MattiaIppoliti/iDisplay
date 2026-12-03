@@ -37,6 +37,8 @@ struct MacReceiverPacketType {
     static let keyboardEvent = Self(rawValue: UInt8(TB_PKT_KEYBOARD_EVENT))
     static let micControl = Self(rawValue: UInt8(TB_PKT_MIC_CONTROL))
     static let micFrame = Self(rawValue: UInt8(TB_PKT_MIC_FRAME))
+    static let cameraControl = Self(rawValue: UInt8(TB_PKT_CAMERA_CONTROL))
+    static let cameraFrame = Self(rawValue: UInt8(TB_PKT_CAMERA_FRAME))
     static let probe = Self(rawValue: UInt8(TB_PKT_PROBE))
     static let probeAck = Self(rawValue: UInt8(TB_PKT_PROBE_ACK))
     static let videoSlice = Self(rawValue: UInt8(TB_PKT_VIDEO_SLICE))
@@ -170,6 +172,7 @@ struct MacReceiverDisplayProfile: Decodable, Equatable, Sendable {
     var supportsProbes: Bool?
     var supportsVideoSlices: Bool?
     var supportsMicrophone: Bool?
+    var supportsCamera: Bool?
 
     /// Logical (points) size for the virtual display. A Retina receiver
     /// reports its current HiDPI mode; a non-Retina one reports raw pixels,
@@ -438,6 +441,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     private var muted = false
     private let keyboard = RemoteKeyboard()
     private var microphone: IDisplayMicrophoneRelay?
+    private var camera: IDisplayCameraRelay?
     private var heartbeat: DispatchSourceTimer?
 
     /// Video packets allowed in the send queue before new frames are dropped.
@@ -593,6 +597,12 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
                         let sink = microphone
                         lock.unlock()
                         sink?.write(s16: payload)
+                    } else if type == MacReceiverPacketType.cameraFrame.rawValue,
+                              !payload.isEmpty, payload.count <= Int(TB_CAMERA_FRAME_MAX) {
+                        lock.lock()
+                        let sink = camera
+                        lock.unlock()
+                        sink?.send(payload)
                     }
                 } catch {
                     fail("receiver closed the connection: \(error)")
@@ -759,6 +769,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         let wasClosed = closed
         closed = true
         microphone = nil
+        camera = nil
         lock.unlock()
         guard !wasClosed else { return }
         keyboard.stop()
@@ -794,6 +805,16 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         microphone = relay
         send(MacReceiverWire.jsonPacket(.micControl, ["enabled": relay != nil]))
         print("iDisplay Helper: receiver microphone \(relay != nil ? "on" : "off")")
+    }
+
+    func setCamera(_ relay: IDisplayCameraRelay?) {
+        lock.lock()
+        camera = relay
+        lock.unlock()
+    }
+
+    func requestCamera(_ enabled: Bool) {
+        send(MacReceiverWire.packet(.cameraControl, Data([enabled ? 1 : 0])))
     }
 
     func sendAudio(pcm: [UInt8], frameCount: Int, ptsNanos: UInt64) {

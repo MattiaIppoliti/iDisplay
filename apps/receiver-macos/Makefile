@@ -35,7 +35,8 @@ app: all
 	install -m644 Packaging/Info.plist "$(APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(VERSION)" "$(APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(VERSION)" "$(APP)/Contents/Info.plist"
-	install -m644 "$(ICON)" "$(ROOT)/assets/iDisplay-menu.png" "$(APP)/Contents/Resources/"
+	install -m644 "$(ICON)" "$(APP)/Contents/Resources/iDisplay-Receiver-Icon.icns"
+	install -m644 "$(ROOT)/assets/iDisplay-menu.png" "$(APP)/Contents/Resources/"
 	/usr/bin/ditto Languages "$(APP)/Contents/Resources/Languages"
 	install -m644 LICENSE.targetbridge.txt "$(APP)/Contents/Resources/LICENSE.targetbridge.txt"
 	@if [[ -n "$(BUNDLE_NOTICES_DIR)" ]]; then /usr/bin/ditto "$(BUNDLE_NOTICES_DIR)" "$(APP)/Contents/Resources/Licenses"; fi

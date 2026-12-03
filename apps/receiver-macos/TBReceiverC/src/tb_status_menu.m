@@ -6,9 +6,15 @@
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic) enum tb_status_action pendingAction;
 @property(nonatomic) BOOL sharesKeyboard;
+@property(nonatomic, strong) NSMenuItem *keyboardItem;
+@property(nonatomic, strong) NSMenuItem *cameraItem;
 @end
 
 @implementation TBStatusMenu
+
+- (void)toggleCameraSharing:(NSMenuItem *)sender {
+    sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+}
 
 - (void)toggleKeyboardSharing:(NSMenuItem *)sender {
     self.sharesKeyboard = !self.sharesKeyboard;
@@ -17,10 +23,6 @@
 
 - (void)selectAction:(NSMenuItem *)sender {
     self.pendingAction = (enum tb_status_action)sender.tag;
-    if (self.pendingAction == TB_STATUS_SHOW) {
-        if (@available(macOS 14.0, *)) [NSApp activate];
-        else [NSApp activateIgnoringOtherApps:YES];
-    }
 }
 
 - (void)showAbout:(id)sender {
@@ -46,7 +48,10 @@
 static TBStatusMenu *statusMenu;
 
 void tb_status_menu_start(void) {
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSString *iconFile = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
+    NSURL *appIconURL = iconFile ? [[NSBundle mainBundle] URLForResource:iconFile withExtension:nil] : nil;
+    NSImage *appIcon = appIconURL ? [[NSImage alloc] initWithContentsOfURL:appIconURL] : nil;
+    if (appIcon) NSApp.applicationIconImage = appIcon;
     statusMenu = [TBStatusMenu new];
     statusMenu.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSURL *url = [[NSBundle mainBundle] URLForResource:@"iDisplay-menu" withExtension:@"png"];
@@ -64,7 +69,16 @@ void tb_status_menu_start(void) {
                                                      action:@selector(toggleKeyboardSharing:)
                                               keyEquivalent:@""];
     keyboard.target = statusMenu;
+    statusMenu.keyboardItem = keyboard;
     [statusMenu.item.menu addItem:keyboard];
+    NSMenuItem *camera = [[NSMenuItem alloc] initWithTitle:@"Share Camera"
+                                                  action:@selector(toggleCameraSharing:)
+                                           keyEquivalent:@""];
+    camera.target = statusMenu;
+    camera.enabled = NO;
+    statusMenu.cameraItem = camera;
+    statusMenu.item.menu.autoenablesItems = NO;
+    [statusMenu.item.menu addItem:camera];
     [statusMenu.item.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About iDisplay Receiver"
                                                   action:@selector(showAbout:)
@@ -87,4 +101,32 @@ enum tb_status_action tb_status_menu_action(void) {
 
 int tb_status_menu_shares_keyboard(void) {
     return statusMenu.sharesKeyboard;
+}
+
+int tb_status_menu_shares_camera(void) {
+    return statusMenu.cameraItem.state == NSControlStateValueOn;
+}
+
+void tb_status_menu_set_camera_available(int available) {
+    statusMenu.cameraItem.enabled = available != 0;
+    if (!available) statusMenu.cameraItem.state = NSControlStateValueOff;
+}
+
+void tb_status_menu_set_shares_keyboard(int enabled) {
+    statusMenu.sharesKeyboard = enabled != 0;
+    statusMenu.keyboardItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+void tb_status_menu_set_action(enum tb_status_action action) {
+    statusMenu.pendingAction = action;
+}
+
+void tb_status_menu_set_visible(int visible) {
+    [NSApp setActivationPolicy:visible ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory];
+}
+
+void tb_status_menu_activate(void) {
+    tb_status_menu_set_visible(1);
+    if (@available(macOS 14.0, *)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
 }

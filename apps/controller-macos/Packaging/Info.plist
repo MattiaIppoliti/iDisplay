@@ -33,5 +33,7 @@
     <string>iDisplay finds your iMac or iDisplay Receiver over Thunderbolt, USB or the local network and streams your display to it.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>iDisplay captures your extended display to stream it to your other device.</string>
 </dict>
 </plist>

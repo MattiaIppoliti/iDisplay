@@ -176,6 +176,7 @@ typedef struct
 static pthread_mutex_t                      gMic_Mutex                        = PTHREAD_MUTEX_INITIALIZER;
 static int                                  gMic_SocketFD                     = -1;
 static UInt64                               gMic_LastConnectNanos             = 0;
+static UInt64                               gMic_LastDemandNanos              = 0;
 static Float32                              gMic_Ring[kIDisplayAudioMicRingFrames * 2];
 static struct ids_playout                   gMic_Playout = { .storage = (unsigned char *)gMic_Ring,
     .capacity = kIDisplayAudioMicRingFrames, .stride = sizeof(Float32) * 2 };
@@ -333,6 +334,7 @@ static void IDisplayAudio_MicResetLocked(void)
 {
     gMic_Playout = ids_playout_init(gMic_Ring, kIDisplayAudioMicRingFrames, sizeof(Float32) * 2);
     gMic_PartialBytes = 0;
+    gMic_LastDemandNanos = 0;
 }
 
 static void IDisplayAudio_MicDisconnectLocked(void)
@@ -359,7 +361,9 @@ static void IDisplayAudio_MicConnectLocked(void)
         return;
     }
     int flags = fcntl(fd, F_GETFL, 0);
-    if((flags < 0) || (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+    int noSigPipe = 1;
+    if((flags < 0) || (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) ||
+       (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) < 0))
     {
         close(fd);
         return;
@@ -441,10 +445,21 @@ static void IDisplayAudio_MicDrainLocked(void)
 static void IDisplayAudio_ReadMicrophone(UInt32 inFrameCount, Float32* outFrames)
 {
     pthread_mutex_lock(&gMic_Mutex);
+    UInt64 now = IDisplayAudio_HostTimeToNanos(mach_absolute_time());
     if((gMic_SocketFD < 0) &&
-       (IDisplayAudio_HostTimeToNanos(mach_absolute_time()) - gMic_LastConnectNanos >= 1000000000ULL))
+       (now - gMic_LastConnectNanos >= 1000000000ULL))
     {
         IDisplayAudio_MicConnectLocked();
+    }
+    // Signal demand from ReadInput, not StartIO, which also runs for speakers.
+    if((gMic_SocketFD >= 0) &&
+       ((gMic_LastDemandNanos == 0) || (now - gMic_LastDemandNanos >= 250000000ULL)))
+    {
+        const UInt8 demand = 1;
+        if(send(gMic_SocketFD, &demand, sizeof(demand), MSG_DONTWAIT) == sizeof(demand))
+        {
+            gMic_LastDemandNanos = now;
+        }
     }
     IDisplayAudio_MicDrainLocked();
 
@@ -3502,9 +3517,6 @@ static OSStatus	IDisplayAudio_StartIO(AudioServerPlugInDriverRef inDriver, Audio
 		gDevice_AnchorSampleTime = 0;
 		gDevice_AnchorHostTime = mach_absolute_time();
 
-		pthread_mutex_lock(&gMic_Mutex);
-		IDisplayAudio_MicConnectLocked();
-		pthread_mutex_unlock(&gMic_Mutex);
 	}
 	else
 	{

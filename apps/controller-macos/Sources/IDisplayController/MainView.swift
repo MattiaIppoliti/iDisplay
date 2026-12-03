@@ -237,7 +237,7 @@ private struct Sidebar: View {
 
     private var needsAttention: Bool {
         !model.canCaptureScreen || model.keyboardNeedsAccess ||
-            (model.settings.streamingEnabled && !model.helperIsRunning)
+            (model.connectionRequested && !model.helperIsRunning)
     }
 }
 
@@ -316,7 +316,9 @@ private struct StatusPill: View {
     }
 
     private var label: String {
-        guard model.settings.streamingEnabled else { return "Paused" }
+        if !model.canCaptureScreen { return "Permission needed" }
+        if model.connectionError != nil { return "Connection error" }
+        guard model.connectionRequested else { return "Ready" }
         guard model.helperIsRunning, let status = model.status else { return "Starting…" }
         switch status.state {
         case .streaming: return ["Streaming", status.link?.displayName].compactMap { $0 }.joined(separator: " · ")
@@ -328,7 +330,8 @@ private struct StatusPill: View {
     }
 
     private var color: Color {
-        guard model.settings.streamingEnabled, model.helperIsRunning, let status = model.status else {
+        if model.connectionError != nil { return Color(hex: 0xFFC24A) }
+        guard model.connectionRequested, model.helperIsRunning, let status = model.status else {
             return .white.opacity(0.4)
         }
         switch status.state {
@@ -448,7 +451,9 @@ private func orbAction(for section: MainSection, model: ControllerModel) -> OrbA
     case .display:
         return displayHeadline(model).orb
     case .connection:
-        return OrbAction(title: "Repair") { model.repairConnection() }
+        return OrbAction(title: model.connectionRequested ? "Repair" : model.streamingActionTitle) {
+            model.repairConnection()
+        }
     case .diagnostics:
         return OrbAction(title: "Export", enabled: !model.exportingDiagnostics) {
             model.exportDiagnostics()
@@ -1294,6 +1299,12 @@ private struct AudioKeyboardPage: View {
                 CardRow(title: "iDisplay Audio plays and records on the iMac") {
                     PillButton(title: "Open Sound") { model.openSoundSettings() }
                 }
+                if CameraActivation.isBundled {
+                    CardDivider()
+                    CardRow(title: "iDisplay Camera", caption: "Requires a direct Thunderbolt connection") {
+                        PillButton(title: "Enable") { CameraActivation.shared.install() }
+                    }
+                }
                 CardDivider()
                 CardRow(title: "Use external keyboard") {
                     Toggle("", isOn: Binding(
@@ -1359,42 +1370,37 @@ private struct StateLabel: View {
 /// Title, subtitle and orb action for the Display page, from the live state.
 @MainActor
 private func displayHeadline(_ model: ControllerModel) -> (title: String, subtitle: String, orb: OrbAction) {
-    let stop = OrbAction(title: "Stop") { model.toggleStreaming() }
+    let action = OrbAction(title: model.streamingActionTitle) { model.performStreamingAction() }
 
     guard model.canCaptureScreen else {
         return (
             "Allow Screen Recording",
-            "iDisplay needs Screen Recording access to send this Mac's display to your iMac.",
-            OrbAction(title: "Allow") { model.openScreenRecordingSettings() }
+            "Grant iDisplay access in System Settings. If access is already on, quit and reopen iDisplay.",
+            action
         )
     }
-    guard model.settings.streamingEnabled else {
-        return (
-            "Streaming is paused",
-            "Start to send this Mac's display to your iMac again.",
-            OrbAction(title: "Start") { model.toggleStreaming() }
-        )
+    if let error = model.connectionError {
+        return ("Connection error", error, action)
+    }
+    guard model.connectionRequested else {
+        return ("Ready to connect", "Start to use the other device as an extended display.", action)
     }
     guard model.helperIsRunning, let status = model.status else {
-        return ("Starting iDisplay…", "The streaming helper is launching.", stop)
+        return ("Starting iDisplay…", "The streaming helper is launching.", action)
     }
 
     switch status.state {
     case .streaming:
         let receiver = status.receiverName
             ?? (status.receiverKind == .macReceiver ? "your Mac" : "your iMac")
-        return ("Streaming to \(receiver)", status.detailLine ?? status.message, stop)
+        return ("Streaming to \(receiver)", status.detailLine ?? status.message, action)
     case .searching:
-        return ("Looking for your iMac", status.message, stop)
+        return ("Looking for your iMac", status.message, action)
     case .connecting:
-        return ("Connecting…", status.message, stop)
+        return ("Connecting…", status.message, action)
     case .waiting:
-        return ("Waiting for your iMac", status.message, stop)
+        return ("Waiting for your iMac", status.message, action)
     case .stopped:
-        return (
-            "Not streaming",
-            status.message,
-            OrbAction(title: "Start") { model.toggleStreaming() }
-        )
+        return ("Connecting…", "Waiting for the streaming helper.", action)
     }
 }

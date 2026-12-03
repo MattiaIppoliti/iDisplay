@@ -5,12 +5,19 @@ enum tb_status_action {
     TB_STATUS_NONE,
     TB_STATUS_SHOW,
     TB_STATUS_HIDE,
-    TB_STATUS_QUIT
+    TB_STATUS_QUIT,
+    TB_STATUS_CYCLE_LANGUAGE
 };
 
 void tb_status_menu_start(void);
 void tb_status_menu_stop(void);
 enum tb_status_action tb_status_menu_action(void);
+void tb_status_menu_set_action(enum tb_status_action action);
+void tb_status_menu_activate(void);
+void tb_status_menu_set_visible(int visible);
 int tb_status_menu_shares_keyboard(void);
+void tb_status_menu_set_shares_keyboard(int enabled);
+int tb_status_menu_shares_camera(void);
+void tb_status_menu_set_camera_available(int available);
 
 #endif

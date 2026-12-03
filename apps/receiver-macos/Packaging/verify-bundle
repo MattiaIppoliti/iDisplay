@@ -3,6 +3,8 @@ set -euo pipefail
 
 contents="$1/Contents"
 binary="$contents/MacOS/tbreceiver"
+icon="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$contents/Info.plist")"
+test -s "$contents/Resources/$icon"
 arch="$(/usr/bin/lipo -archs "$binary")"
 expected="${RECEIVER_ARCH:-$(uname -m)}"
 [[ "$arch" == "$expected" ]] || {

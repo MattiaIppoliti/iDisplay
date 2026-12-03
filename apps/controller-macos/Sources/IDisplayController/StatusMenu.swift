@@ -70,8 +70,12 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         let status = model.status
 
         let headline: String
-        if !model.helperIsRunning {
-            headline = "iDisplay helper is not running"
+        if !model.canCaptureScreen {
+            headline = "Screen Recording permission required"
+        } else if let error = model.connectionError {
+            headline = error
+        } else if !model.connectionRequested {
+            headline = "Ready to connect"
         } else if let status {
             headline = status.message
         } else {
@@ -85,8 +89,8 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
 
         menu.addItem(actionItem("Open iDisplay…", #selector(openMainWindow)))
         menu.addItem(actionItem(
-            settings.streamingEnabled ? "Stop Streaming" : "Start Streaming",
-            #selector(toggleStreaming)
+            model.streamingActionTitle,
+            #selector(performStreamingAction)
         ))
         menu.addItem(.separator())
 
@@ -135,7 +139,9 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         if model.iDisplayIsMain {
             menu.addItem(actionItem("Use This Mac's Screen as Main", #selector(useMacScreenAsMain)))
         }
-        menu.addItem(actionItem("Repair Connection", #selector(repairConnection)))
+        if model.connectionRequested {
+            menu.addItem(actionItem("Repair Connection", #selector(repairConnection)))
+        }
         menu.addItem(actionItem("Export Diagnostics…", #selector(exportDiagnostics)))
         menu.addItem(actionItem("Open Logs Folder", #selector(openLogs)))
         menu.addItem(.separator())
@@ -148,8 +154,8 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         openWindow()
     }
 
-    @objc private func toggleStreaming() {
-        model.toggleStreaming()
+    @objc private func performStreamingAction() {
+        model.performStreamingAction()
     }
 
     @objc private func toggleMirror() {
