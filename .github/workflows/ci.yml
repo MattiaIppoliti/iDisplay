@@ -91,6 +91,11 @@ jobs:
       - name: Build and verify macOS package
         run: make -C apps/device-installer-macos verify
 
+      - name: Package standalone sender
+        run: |
+          scripts/package-macos-app apps/device-installer-macos/dist/iDisplay.app /tmp/iDisplay-Apple-Silicon.pkg
+          pkgutil --payload-files /tmp/iDisplay-Apple-Silicon.pkg | grep -Fx './iDisplay.app/Contents/MacOS/idisplay-controller'
+
   receiver-intel:
     runs-on: macos-15-intel
     steps:
@@ -98,3 +103,7 @@ jobs:
       - run: brew install pkgconf dylibbundler
       - run: make -C apps/receiver-macos test
       - run: bash apps/receiver-macos/Packaging/build-catalina
+      - name: Package Intel receiver
+        run: |
+          scripts/package-macos-app 'apps/receiver-macos/dist/intel/iDisplay Receiver.app' /tmp/iDisplay-Receiver-Intel.pkg
+          pkgutil --payload-files /tmp/iDisplay-Receiver-Intel.pkg | grep -Fx './iDisplay Receiver.app/Contents/MacOS/tbreceiver'

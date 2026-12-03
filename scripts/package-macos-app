@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -ne 2 || ! -d "$1" || "$1" != *.app || "$2" != *.pkg ]]; then
+    echo "usage: $0 path/to/App.app path/to/Installer.pkg" >&2
+    exit 2
+fi
+
+app="$1"
+package="$2"
+info="$app/Contents/Info.plist"
+identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")"
+version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")"
+codesign --verify --deep --strict "$app"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/payload"
+ditto --noextattr --norsrc "$app" "$work/payload/$(basename "$app")"
+pkgbuild --analyze --root "$work/payload" "$work/components.plist"
+# Always install in Applications, even if Finder knows about a copy in Downloads.
+/usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' "$work/components.plist" 2>/dev/null ||
+    /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$work/components.plist"
+pkgbuild --root "$work/payload" --component-plist "$work/components.plist" \
+    --install-location /Applications --identifier "${identifier}.pkg" \
+    --version "$version" "$package"

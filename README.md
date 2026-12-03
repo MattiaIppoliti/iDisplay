@@ -267,18 +267,18 @@ recording again on the sending Mac.
 The Receiver uses dynamically linked FFmpeg libraries under LGPL 2.1 or later.
 The corresponding dependency sources are available with the release.
 
-The two Finder apps are installed on different Macs:
-
-1. Copy **iDisplay.app** to Applications on the Mac that sends its desktop.
-   Open it once and grant Screen Recording. Its controls are in the menu bar.
-2. Copy the native **iDisplay Receiver.app** to Applications on the display
-   Mac and open it. Its menu-bar icon can show or hide the receiver window or
-   quit the receiver.
+1. On the Apple silicon Mac that sends its desktop, open
+   **iDisplay-Apple-Silicon.pkg** and follow the macOS Installer steps. Then
+   open **iDisplay** from Applications and grant Screen Recording.
+2. On the Intel iMac that acts as the display, open
+   **iDisplay-Receiver-Intel.pkg** and follow the macOS Installer steps. Then
+   open **iDisplay Receiver** from Applications. Its menu-bar icon can show
+   or hide the receiver window or quit the receiver.
 3. Connect the Macs by Thunderbolt or Ethernet. Choose **Extended Display**
    from the sender’s menu-bar icon.
 
-The Finder apps include their executables and can be copied to a Mac with no
-development tools installed. The full `iDisplay.pkg` also installs the
+Each installer places its app in Applications. The ZIP downloads are also
+available for manual installation. The full `iDisplay.pkg` also installs the
 optional **iDisplay Speakers** Core Audio driver on the sender.
 
 To build the standalone sender from a checkout for the build Mac’s
