@@ -287,40 +287,27 @@ func runMacReceiverSession(
     let profile = try await Task.detached {
         try connection.readDisplayProfile()
     }.value
-    connection.start()
     let receiverName = profile.receiverName?.isEmpty == false ? profile.receiverName! : receiver.name
 
-    // 2. Pick codec and frame size.
-    let encoderSupportsHEVC = MacReceiverEncoder.canEncodeHEVC()
-    let codec = MacReceiverStreamPlan.codec(
+    // 2. Pick codec, features and frame size.
+    let plan = MacReceiverStreamPlan(
+        profile: profile,
+        advertised: receiver,
+        link: connection.link,
         preference: settings.codec,
-        hardwareHEVC: profile.supportsHEVCDecode ?? receiver.supportsHEVCDecode,
-        softwareHEVC: profile.supportsHEVCSoftwareDecode ?? receiver.supportsHEVCSoftwareDecode,
-        encoderSupportsHEVC: encoderSupportsHEVC
+        encoderSupportsHEVC: MacReceiverEncoder.canEncodeHEVC()
     )
-    let wanted = profile.capturePixels
+    let codec = plan.codec
+    let features = plan.features
+    connection.start(features: features)
     var ladder = MacReceiverQualityLadder(
         link: connection.link,
         now: Date().timeIntervalSinceReferenceDate
     )
-    func plan(for level: MacReceiverQualityLadder.Level) -> (width: Int, height: Int, bitrate: Int) {
-        let size = MacReceiverStreamPlan.encodeSize(
-            width: Int(Double(wanted.width) * level.scale),
-            height: Int(Double(wanted.height) * level.scale),
-            codec: codec
-        )
-        let bitrate = MacReceiverStreamPlan.bitrate(
-            width: size.width,
-            height: size.height,
-            codec: codec,
-            link: connection.link
-        ) * level.framesPerSecond / 60
-        return (size.width, size.height, bitrate)
-    }
-    var size = plan(for: ladder.current)
+    var size = plan.encoding(at: ladder.current)
     print(
         "iDisplay Helper: receiver panel \(profile.panelWidth)x\(profile.panelHeight), " +
-        "streaming \(codec.displayName) \(size.width)x\(size.height)@\(ladder.current.framesPerSecond) " +
+        "streaming \(codec.displayName) \(size.width)x\(size.height)@\(size.framesPerSecond) " +
         "at \(size.bitrate / 1_000_000) Mb/s target"
     )
 
@@ -348,7 +335,7 @@ func runMacReceiverSession(
     connection.send(.hello(MacReceiverOutbound.Hello(
         senderName: Host.current().localizedName ?? "Mac",
         uiLanguage: String((Locale.preferredLanguages.first ?? "en").prefix(2)),
-        supportsProbes: profile.supportsProbes == true,
+        supportsProbes: features.probes,
         captureSource: IDisplayNativeDisplay.isMirrored(captureDisplayID) ? .mirror : .extended,
         codec: codec,
         captureWidth: size.width,
@@ -372,7 +359,11 @@ func runMacReceiverSession(
 
     let keyboardSettings = DispatchQueue(label: "idisplay.keyboard.settings", qos: .userInitiated)
     let refreshKeyboard: @Sendable () -> Void = {
-        connection.setKeyboardEnabled(profile.supportsKeyboard == true && store.loadSettings().macReceiverKeyboardEnabled)
+        // The permission is checked last and on every refresh: the user can
+        // grant or revoke it while the session runs.
+        connection.setKeyboardEnabled(
+            features.keyboard && store.loadSettings().macReceiverKeyboardEnabled && CGPreflightPostEventAccess()
+        )
     }
     keyboardSettings.async(execute: refreshKeyboard)
     let keyboardObserver = DistributedNotificationCenter.default().addObserver(
@@ -380,7 +371,7 @@ func runMacReceiverSession(
     ) { _ in keyboardSettings.async(execute: refreshKeyboard) }
     defer { DistributedNotificationCenter.default().removeObserver(keyboardObserver) }
     let audioRelay: IDisplayAudioRelay?
-    if profile.supportsAudio == false {
+    if !features.audio {
         audioRelay = nil
     } else {
         do {
@@ -398,7 +389,7 @@ func runMacReceiverSession(
     // reads the iDisplay input. Apps can select it independently of macOS.
     var microphone: IDisplayMicrophoneRelay?
     func updateMicrophone() {
-        guard profile.supportsMicrophone == true else { return }
+        guard features.microphone else { return }
         if microphone == nil {
             do {
                 microphone = try IDisplayMicrophoneRelay()
@@ -418,7 +409,7 @@ func runMacReceiverSession(
     }
 
     let camera: IDisplayCameraRelay?
-    if profile.supportsCamera == true, connection.link == .thunderbolt {
+    if features.camera {
         camera = IDisplayCameraRelay { [weak connection] requested in
             connection?.requestCamera(requested)
         }
@@ -442,7 +433,7 @@ func runMacReceiverSession(
     configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
     configuration.minimumFrameInterval = CMTime(
         value: 1,
-        timescale: CMTimeScale(ladder.current.framesPerSecond)
+        timescale: CMTimeScale(size.framesPerSecond)
     )
     configuration.queueDepth = 4
     // The receiver draws the pointer from CURSOR packets.
@@ -469,7 +460,7 @@ func runMacReceiverSession(
 
     let cursorRelay = HelperCursorRelay(
         displayID: captureDisplayID,
-        sendImage: profile.supportsCursorImage == true ? { connection.send(.cursorImage($0)) } : nil
+        sendImage: features.cursorImage ? { connection.send(.cursorImage($0)) } : nil
     ) { state in
         connection.sendCursor(state)
     }
@@ -533,10 +524,10 @@ func runMacReceiverSession(
             lastDropped = counters.dropped
             lastFrames = counters.frames
             if ladder.update(dropped: dropped, offered: offered, now: Date().timeIntervalSinceReferenceDate) {
-                size = plan(for: ladder.current)
+                size = plan.encoding(at: ladder.current)
                 print(
                     "iDisplay Helper: quality step \(ladder.index): " +
-                    "\(size.width)x\(size.height)@\(ladder.current.framesPerSecond) " +
+                    "\(size.width)x\(size.height)@\(size.framesPerSecond) " +
                     "at \(size.bitrate / 1_000_000) Mb/s (dropped \(dropped)/\(offered))"
                 )
                 do {
@@ -546,7 +537,7 @@ func runMacReceiverSession(
                     configuration.height = size.height
                     configuration.minimumFrameInterval = CMTime(
                         value: 1,
-                        timescale: CMTimeScale(ladder.current.framesPerSecond)
+                        timescale: CMTimeScale(size.framesPerSecond)
                     )
                     try await stream.updateConfiguration(configuration)
                 } catch {

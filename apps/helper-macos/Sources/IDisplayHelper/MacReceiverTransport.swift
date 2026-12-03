@@ -52,7 +52,100 @@ enum MacReceiverCodec: String, Sendable {
     }
 }
 
-enum MacReceiverStreamPlan {
+/// What one session with a Mac receiver streams and which features it uses.
+/// Built once, after the receiver's DISPLAY_PROFILE arrives, from what the
+/// receiver said about itself, what it advertised over Bonjour, the link the
+/// socket ended up on and the user's codec choice. The session and the
+/// connection read their decisions from here.
+///
+/// Live permissions stay out of it: whether macOS lets the helper post key
+/// events is checked where the keyboard is switched on.
+struct MacReceiverStreamPlan: Equatable {
+    struct Features: Equatable {
+        /// Speaker audio. On unless the receiver says it cannot play it.
+        var audio: Bool
+        var microphone: Bool
+        /// Needs a physically connected receiver, like the keyboard.
+        var camera: Bool
+        /// The receiver draws the Mac's own cursor bitmap.
+        var cursorImage: Bool
+        /// The receiver has a keyboard to share and the link allows it. The
+        /// user's setting and the macOS permission are checked separately.
+        var keyboard: Bool
+        var sequencedAudio: Bool
+        /// Latency probes, and with them stamped keyboard packets.
+        var probes: Bool
+        var videoSlices: Bool
+    }
+
+    struct Encoding: Equatable {
+        var width: Int
+        var height: Int
+        /// Bits per second at `framesPerSecond`.
+        var bitrate: Int
+        var framesPerSecond: Int
+    }
+
+    let codec: MacReceiverCodec
+    let features: Features
+    let link: IDisplayLinkKind
+    /// Pixel size the receiver wants at full quality.
+    private let captureWidth: Int
+    private let captureHeight: Int
+
+    init(
+        profile: MacReceiverDisplayProfile,
+        advertised: MacReceiverCandidate,
+        link: IDisplayLinkKind,
+        preference: IDisplayCodecPreference,
+        encoderSupportsHEVC: Bool
+    ) {
+        // An older receiver leaves the HEVC fields out of its profile; its
+        // Bonjour TXT record then decides.
+        codec = Self.codec(
+            preference: preference,
+            hardwareHEVC: profile.supportsHEVCDecode ?? advertised.supportsHEVCDecode,
+            softwareHEVC: profile.supportsHEVCSoftwareDecode ?? advertised.supportsHEVCSoftwareDecode,
+            encoderSupportsHEVC: encoderSupportsHEVC
+        )
+        // The input protocol and the camera are for a physically connected
+        // receiver.
+        let wired = link == .thunderbolt
+        features = Features(
+            audio: profile.supportsAudio != false,
+            microphone: profile.supportsMicrophone == true,
+            camera: profile.supportsCamera == true && wired,
+            cursorImage: profile.supportsCursorImage == true,
+            keyboard: profile.supportsKeyboard == true && wired,
+            sequencedAudio: profile.supportsSequencedAudio == true,
+            probes: profile.supportsProbes == true,
+            videoSlices: profile.supportsVideoSlices == true
+        )
+        self.link = link
+        (captureWidth, captureHeight) = profile.capturePixels
+    }
+
+    /// Frame size and bitrate for one step of the quality ladder.
+    func encoding(at level: MacReceiverQualityLadder.Level) -> Encoding {
+        let size = Self.encodeSize(
+            width: Int(Double(captureWidth) * level.scale),
+            height: Int(Double(captureHeight) * level.scale),
+            codec: codec
+        )
+        let bitrate = Self.bitrate(
+            width: size.width,
+            height: size.height,
+            codec: codec,
+            link: link
+        ) * level.framesPerSecond / 60
+        return Encoding(
+            width: size.width,
+            height: size.height,
+            bitrate: bitrate,
+            framesPerSecond: level.framesPerSecond
+        )
+    }
+
     static func codec(
         preference: IDisplayCodecPreference,
         hardwareHEVC: Bool,
@@ -286,8 +379,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     private var queuedVideoPackets = 0
     private var receiverNeedsKeyframe = false
     private var realtime = ReceiverRealtimePackets()
-    private var sequencedAudio = false
     private var realtimeScheduled = false
+    // Negotiated features, set once by start(features:). Until then the
+    // connection only reads, and reads nothing stamped.
+    private var sequencedAudio = false
     private var supportsSlices = false
     private var supportsProbes = false
     private var probes = [UInt8: ids_latency]()
@@ -400,8 +495,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         return MacReceiverConnection(fd: fd, host: endpoint.host, link: link)
     }
 
-    /// Reads packets until DISPLAY_PROFILE arrives, then starts the reader
-    /// thread and the heartbeat.
+    /// Reads packets until DISPLAY_PROFILE arrives.
     func readDisplayProfile(timeout: TimeInterval = 5) throws -> MacReceiverDisplayProfile {
         var receiveTimeout = timeval(tv_sec: Int(timeout), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
@@ -413,9 +507,6 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         for _ in 0..<16 {
             switch try readMessage() {
             case .displayProfile(let profile):
-                sequencedAudio = profile.supportsSequencedAudio == true
-                supportsProbes = profile.supportsProbes == true
-                supportsSlices = profile.supportsVideoSlices == true
                 return profile
             case .malformedDisplayProfile(let error):
                 throw IDisplayCaptureError("invalid display profile: \(error)")
@@ -426,7 +517,12 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         throw IDisplayCaptureError("receiver sent no display profile")
     }
 
-    func start() {
+    /// Starts the reader thread and the heartbeat. Call once, after
+    /// `readDisplayProfile` and before anything is sent.
+    func start(features: MacReceiverStreamPlan.Features) {
+        sequencedAudio = features.sequencedAudio
+        supportsProbes = features.probes
+        supportsSlices = features.videoSlices
         let thread = Thread { [self] in
             while !isClosed {
                 do {
@@ -647,9 +743,9 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
 
     // MARK: IDisplayAudioDestination
 
-    func setKeyboardEnabled(_ requested: Bool) {
-        // The input protocol is for a physically connected receiver.
-        let enabled = requested && link == .thunderbolt && CGPreflightPostEventAccess()
+    /// The caller decides whether the keyboard may be on (receiver, link,
+    /// setting and macOS permission); this applies it and tells the receiver.
+    func setKeyboardEnabled(_ enabled: Bool) {
         guard keyboard.setEnabled(enabled) else { return }
         send(.inputControl(keyboard: enabled))
         print("iDisplay Helper: external keyboard forwarding \(enabled ? "enabled" : "disabled")")
