@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/iDisplay.svg" width="128" height="128" alt="iDisplay">
+</p>
+
 <h1 align="center">iDisplay</h1>
 
 <p align="center">

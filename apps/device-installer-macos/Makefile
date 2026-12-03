@@ -13,9 +13,7 @@ CONTROLLER_BINARY := $(ROOT)/apps/controller-macos/.build/$(CONFIGURATION)/idisp
 UNINSTALLER_BINARY := $(CURDIR)/.build/$(CONFIGURATION)/idisplay-uninstaller
 HELPER_BINARY := $(ROOT)/apps/helper-macos/.build/$(CONFIGURATION)/idisplay-helper
 AUDIO_DRIVER := $(ROOT)/apps/audio-driver-macos/build/iDisplayAudio.driver
-APP_ICON := $(ROOT)/apps/controller-macos/Packaging/iDisplay.icns
-UNINSTALLER_ARTWORK := $(CURDIR)/Resources/imac.svg
-UNINSTALLER_ICON := $(CURDIR)/Packaging/iDisplay.icns
+APP_ICON := $(ROOT)/assets/iDisplay.icns
 SCRIPTS := $(CURDIR)/Packaging/scripts
 PACKAGE_ID := com.iDisplay.pkg
 GIT_HEAD := $(shell git -C "$(ROOT)" rev-parse HEAD 2>/dev/null || printf 'unknown')
@@ -51,7 +49,7 @@ app: build-app
 	install -m644 "$(ROOT)/apps/controller-macos/Packaging/Info.plist" "$(HOST_APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(VERSION)" "$(HOST_APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(VERSION)" "$(HOST_APP)/Contents/Info.plist"
-	install -m644 "$(APP_ICON)" "$(HOST_APP)/Contents/Resources/iDisplay.icns"
+	install -m644 "$(APP_ICON)" "$(ROOT)/assets/iDisplay-menu.png" "$(HOST_APP)/Contents/Resources/"
 	printf '%s\n' "$(GIT_HEAD)" > "$(HOST_APP)/Contents/Resources/git-head.txt"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --sign "$(CODESIGN_IDENTITY)" "$(HOST_APP)/Contents/Helpers/idisplay-helper"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --sign "$(CODESIGN_IDENTITY)" "$(HOST_APP)"
@@ -74,8 +72,7 @@ assemble: app build
 	install -m644 Packaging/Info-uninstaller.plist "$(UNINSTALLER_APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(VERSION)" "$(UNINSTALLER_APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(VERSION)" "$(UNINSTALLER_APP)/Contents/Info.plist"
-	install -m644 "$(UNINSTALLER_ARTWORK)" "$(UNINSTALLER_APP)/Contents/Resources/imac.svg"
-	install -m644 "$(UNINSTALLER_ICON)" "$(UNINSTALLER_APP)/Contents/Resources/iDisplay.icns"
+	install -m644 "$(APP_ICON)" "$(UNINSTALLER_APP)/Contents/Resources/iDisplay.icns"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --sign "$(CODESIGN_IDENTITY)" "$(UNINSTALLER_APP)"
 	/usr/bin/codesign --verify --strict "$(UNINSTALLER_APP)"
 

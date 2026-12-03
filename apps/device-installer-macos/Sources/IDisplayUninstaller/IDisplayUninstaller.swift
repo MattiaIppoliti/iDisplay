@@ -184,7 +184,7 @@ private struct UninstallerView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            Image(nsImage: artwork)
+            Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
                 .scaledToFit()
                 .frame(width: 110, height: 90)
@@ -233,18 +233,6 @@ private struct UninstallerView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-    }
-
-    private var artwork: NSImage {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent("imac.svg"),
-           let image = NSImage(contentsOf: url) {
-            return image
-        }
-
-        return NSImage(
-            systemSymbolName: "display",
-            accessibilityDescription: nil
-        ) ?? NSImage()
     }
 }
 

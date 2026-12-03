@@ -28,10 +28,12 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.image = NSImage(
-                systemSymbolName: "display",
-                accessibilityDescription: "iDisplay"
-            )
+            let icon = Bundle.main.url(forResource: "iDisplay-menu", withExtension: "png")
+                .flatMap { NSImage(contentsOf: $0) }
+                ?? NSImage(systemSymbolName: "display", accessibilityDescription: "iDisplay")
+            icon?.size = NSSize(width: 18, height: 18)
+            icon?.accessibilityDescription = "iDisplay"
+            button.image = icon
             button.image?.isTemplate = true
         }
         statusSubscription = model.$status.sink { [weak self] status in

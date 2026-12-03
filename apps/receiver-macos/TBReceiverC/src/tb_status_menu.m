@@ -49,11 +49,11 @@ void tb_status_menu_start(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     statusMenu = [TBStatusMenu new];
     statusMenu.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *icon = nil;
-    if (@available(macOS 11.0, *)) {
-        icon = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:@"iDisplay Receiver"];
-    }
+    NSURL *url = [[NSBundle mainBundle] URLForResource:@"iDisplay-menu" withExtension:@"png"];
+    NSImage *icon = url ? [[NSImage alloc] initWithContentsOfURL:url] : nil;
     if (!icon) icon = [[NSImage imageNamed:NSImageNameComputer] copy];
+    icon.size = NSMakeSize(18, 18);
+    icon.accessibilityDescription = @"iDisplay Receiver";
     icon.template = YES;
     statusMenu.item.button.image = icon;
     statusMenu.item.button.toolTip = @"iDisplay Receiver";
