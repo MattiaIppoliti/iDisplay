@@ -10,6 +10,60 @@ import Testing
 @Suite(.serialized) struct IDisplayCaptureTests {
     private static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
 
+    /// The same bytes are GOLDEN_DELTA_HEADER and GOLDEN_RECT in the appliance
+    /// worker's test (apps/idisplay-imac/video/imac5k-core-test.c), which feeds
+    /// them to the parser. A layout change on either side fails one of the two.
+    @Test func frameHeaderAndRectMatchTheBytesTheWorkerParses() throws {
+        let header = try ApplianceVideoRecord.frameHeader(
+            frameID: 0x0102_0304_0506_0708,
+            ptsNanos: 0x1112_1314_1516_1718,
+            fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
+            planeCount: 1,
+            stride0: 10240,
+            stride1: 0,
+            size0: 272,
+            size1: 0,
+            rectCount: 2
+        )
+        #expect(header == [
+            0x49, 0x44, 0x53, 0x35, 0x4b, 0x30, 0x30, 0x32,
+            0x00, 0x00, 0x00, 0x40, 0x01, 0x02, 0x03, 0x04,
+            0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14,
+            0x15, 0x16, 0x17, 0x18, 0x00, 0x00, 0x14, 0x00,
+            0x00, 0x00, 0x0b, 0x40, 0x79, 0x75, 0x76, 0x66,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x28, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x10,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        ])
+
+        var descriptors = [UInt8](repeating: 0xee, count: 48)
+        ApplianceVideoRecord.put(
+            IDisplayDamageRegion(x: 5116, y: 2878, width: 4, height: 2),
+            into: &descriptors,
+            at: 16
+        )
+        #expect(descriptors == [UInt8](repeating: 0xee, count: 16) + [
+            0x00, 0x00, 0x13, 0xfc, 0x00, 0x00, 0x0b, 0x3e,
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02,
+        ] + [UInt8](repeating: 0xee, count: 16))
+    }
+
+    @Test func frameHeaderRefusesSizesTheWireCannotCarry() {
+        #expect(throws: IDisplayCaptureError.self) {
+            try ApplianceVideoRecord.frameHeader(
+                frameID: 1,
+                ptsNanos: 1,
+                fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
+                planeCount: 1,
+                stride0: 10240,
+                stride1: 0,
+                size0: Int(UInt32.max) + 1,
+                size1: 0,
+                rectCount: 0
+            )
+        }
+    }
+
     @Test func transportEndpointAcceptsScopedIPv6() throws {
         let endpoint = try IDisplayTransportEndpoint(
             target: "[fe80::1234%bridge0]:59202"

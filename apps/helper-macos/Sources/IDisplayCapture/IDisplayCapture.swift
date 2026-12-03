@@ -563,10 +563,74 @@ public enum IDisplayStreamStopReason: UInt8, Sendable {
     case restarting
 }
 
+/// The two records the appliance's video worker reads ahead of the pixels.
+/// IDisplayWire.h owns their layout: the worker decodes with the functions
+/// that sit beside these encoders.
+enum ApplianceVideoRecord {
+    static let headerSize = Int(IDS_FRAME_HEADER_SIZE)
+    static let rectSize = Int(IDS_RECT_SIZE)
+
+    static func frameHeader(
+        frameID: UInt64,
+        ptsNanos: UInt64,
+        fourCC: OSType,
+        planeCount: Int,
+        stride0: Int,
+        stride1: Int,
+        size0: Int,
+        size1: Int,
+        rectCount: Int
+    ) throws -> [UInt8] {
+        guard stride0 <= Int(UInt32.max),
+              stride1 <= Int(UInt32.max),
+              size0 <= Int(UInt32.max),
+              size1 <= Int(UInt32.max),
+              rectCount <= Int(UInt32.max) else {
+            throw IDisplayCaptureError(
+                "frame metadata exceeds transport protocol limits"
+            )
+        }
+
+        var record = ids_frame_header(
+            frame_id: frameID,
+            pts_nanos: ptsNanos,
+            width: UInt32(iDisplayFrameWidth),
+            height: UInt32(iDisplayFrameHeight),
+            fourcc: fourCC,
+            plane_count: UInt32(planeCount),
+            stride_y: UInt32(stride0),
+            stride_uv: UInt32(stride1),
+            size_y: UInt32(size0),
+            size_uv: UInt32(size1),
+            rect_count: UInt32(rectCount)
+        )
+        var header = [UInt8](repeating: 0, count: Self.headerSize)
+        ids_frame_header_encode(&header, &record)
+        return header
+    }
+
+    /// Writes one rect descriptor at `offset` of `descriptors`.
+    static func put(
+        _ region: IDisplayDamageRegion,
+        into descriptors: inout [UInt8],
+        at offset: Int
+    ) {
+        precondition(offset >= 0 && offset + rectSize <= descriptors.count)
+        var rect = ids_rect(
+            x: UInt32(region.x),
+            y: UInt32(region.y),
+            width: UInt32(region.width),
+            height: UInt32(region.height)
+        )
+        descriptors.withUnsafeMutableBufferPointer { bytes in
+            ids_rect_encode(bytes.baseAddress! + offset, &rect)
+        }
+    }
+}
+
 private final class TcpFrameSender: @unchecked Sendable {
-    private static let magic = Array(IDS_FRAME_MAGIC.utf8)
-    private static let headerSize = Int(IDS_FRAME_HEADER_SIZE)
-    private static let rectDescriptorSize = Int(IDS_RECT_SIZE)
+    private static let headerSize = ApplianceVideoRecord.headerSize
+    private static let rectDescriptorSize = ApplianceVideoRecord.rectSize
 
     private var socketFD: Int32
     private let capabilities: UInt8?
@@ -713,7 +777,7 @@ private final class TcpFrameSender: @unchecked Sendable {
 
         switch refinedDecision.damage {
         case .full:
-            let header = try makeHeader(
+            let header = try ApplianceVideoRecord.frameHeader(
                 frameID: frameID,
                 ptsNanos: ptsNanos,
                 fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
@@ -772,25 +836,10 @@ private final class TcpFrameSender: @unchecked Sendable {
 
             for (index, region) in regions.enumerated() {
                 let descriptorOffset = index * Self.rectDescriptorSize
-                putUInt32(
-                    UInt32(region.x),
+                ApplianceVideoRecord.put(
+                    region,
                     into: &descriptors,
                     at: descriptorOffset
-                )
-                putUInt32(
-                    UInt32(region.y),
-                    into: &descriptors,
-                    at: descriptorOffset + 4
-                )
-                putUInt32(
-                    UInt32(region.width),
-                    into: &descriptors,
-                    at: descriptorOffset + 8
-                )
-                putUInt32(
-                    UInt32(region.height),
-                    into: &descriptors,
-                    at: descriptorOffset + 12
                 )
 
                 let rowBytes = region.width * 2
@@ -812,7 +861,7 @@ private final class TcpFrameSender: @unchecked Sendable {
             let packingDurationSeconds =
                 Double(packingEnd - packingStart) / 1_000_000_000
 
-            let header = try makeHeader(
+            let header = try ApplianceVideoRecord.frameHeader(
                 frameID: frameID,
                 ptsNanos: ptsNanos,
                 fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
@@ -853,44 +902,6 @@ private final class TcpFrameSender: @unchecked Sendable {
                 )
             )
         }
-    }
-
-    private func makeHeader(
-        frameID: UInt64,
-        ptsNanos: UInt64,
-        fourCC: OSType,
-        planeCount: Int,
-        stride0: Int,
-        stride1: Int,
-        size0: Int,
-        size1: Int,
-        rectCount: Int
-    ) throws -> [UInt8] {
-        guard stride0 <= Int(UInt32.max),
-              stride1 <= Int(UInt32.max),
-              size0 <= Int(UInt32.max),
-              size1 <= Int(UInt32.max),
-              rectCount <= Int(UInt32.max) else {
-            throw IDisplayCaptureError(
-                "frame metadata exceeds transport protocol limits"
-            )
-        }
-
-        var header = [UInt8](repeating: 0, count: Self.headerSize)
-        header.replaceSubrange(0..<8, with: Self.magic)
-        putUInt32(UInt32(Self.headerSize), into: &header, at: 8)
-        putUInt64(frameID, into: &header, at: 12)
-        putUInt64(ptsNanos, into: &header, at: 20)
-        putUInt32(5120, into: &header, at: 28)
-        putUInt32(2880, into: &header, at: 32)
-        putUInt32(fourCC, into: &header, at: 36)
-        putUInt32(UInt32(planeCount), into: &header, at: 40)
-        putUInt32(UInt32(stride0), into: &header, at: 44)
-        putUInt32(UInt32(stride1), into: &header, at: 48)
-        putUInt32(UInt32(size0), into: &header, at: 52)
-        putUInt32(UInt32(size1), into: &header, at: 56)
-        putUInt32(UInt32(rectCount), into: &header, at: 60)
-        return header
     }
 
     private func sendHeader(_ header: [UInt8]) throws {
@@ -951,16 +962,6 @@ private final class TcpFrameSender: @unchecked Sendable {
         bytes[offset + 3] = UInt8(value & 0xff)
     }
 
-    private func putUInt64(
-        _ value: UInt64,
-        into bytes: inout [UInt8],
-        at offset: Int
-    ) {
-        for index in 0..<8 {
-            let shift = UInt64((7 - index) * 8)
-            bytes[offset + index] = UInt8((value >> shift) & 0xff)
-        }
-    }
 }
 
 private struct PendingTransportFrame {

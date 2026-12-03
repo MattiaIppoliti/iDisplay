@@ -493,35 +493,6 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         return value
     }
 
-    private static func appendUInt16BE(
-        _ value: UInt16,
-        to bytes: inout [UInt8]
-    ) {
-        bytes.append(UInt8(truncatingIfNeeded: value >> 8))
-        bytes.append(UInt8(truncatingIfNeeded: value))
-    }
-
-    private static func appendUInt32BE(
-        _ value: UInt32,
-        to bytes: inout [UInt8]
-    ) {
-        bytes.append(UInt8(truncatingIfNeeded: value >> 24))
-        bytes.append(UInt8(truncatingIfNeeded: value >> 16))
-        bytes.append(UInt8(truncatingIfNeeded: value >> 8))
-        bytes.append(UInt8(truncatingIfNeeded: value))
-    }
-
-    private static func appendUInt64BE(
-        _ value: UInt64,
-        to bytes: inout [UInt8]
-    ) {
-        for index in stride(from: 7, through: 0, by: -1) {
-            bytes.append(
-                UInt8(truncatingIfNeeded: value >> UInt64(index * 8))
-            )
-        }
-    }
-
     private static func appendUInt32LE(
         _ value: UInt32,
         to bytes: inout [UInt8]
@@ -543,24 +514,24 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         }
     }
 
-    private static func networkHeader(
+    static func networkHeader(
         sequence: UInt64,
         ptsNanos: UInt64,
         frameCount: Int
     ) -> [UInt8] {
         precondition(frameCount > 0 && frameCount <= Int(UInt32.max))
 
-        var header = iDisplayAudioMagic
-        appendUInt32BE(
-            UInt32(iDisplayAudioNetworkHeaderSize),
-            to: &header
+        // IDisplayWire.h owns the layout; the worker decodes with its twin.
+        var record = ids_audio_header(
+            sequence: sequence,
+            pts_nanos: ptsNanos,
+            frame_count: UInt32(frameCount),
+            sample_rate: iDisplayAudioSampleRate,
+            channels: iDisplayAudioChannels,
+            format: iDisplayAudioFormatS16LE
         )
-        appendUInt64BE(sequence, to: &header)
-        appendUInt64BE(ptsNanos, to: &header)
-        appendUInt32BE(UInt32(frameCount), to: &header)
-        appendUInt32BE(iDisplayAudioSampleRate, to: &header)
-        appendUInt16BE(iDisplayAudioChannels, to: &header)
-        appendUInt16BE(iDisplayAudioFormatS16LE, to: &header)
+        var header = [UInt8](repeating: 0, count: iDisplayAudioNetworkHeaderSize)
+        ids_audio_header_encode(&header, &record)
         return header
     }
 

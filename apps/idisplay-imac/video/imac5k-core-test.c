@@ -14,7 +14,10 @@
     } while (0)
 
 /* One known record of each kind, written out independently of IDisplayWire.h
- * (Python's struct.pack with the documented layout). */
+ * (Python's struct.pack with the documented layout). The Mac sender's tests
+ * expect the same arrays from its encoders (IDisplayCaptureTests.swift and
+ * ApplianceAudioRecordTests.swift), so a layout change on either side fails
+ * one of the two. */
 static const uint8_t GOLDEN_DELTA_HEADER[FRAME_HEADER_SIZE] = {
     0x49, 0x44, 0x53, 0x35, 0x4b, 0x30, 0x30, 0x32,
     0x00, 0x00, 0x00, 0x40, 0x01, 0x02, 0x03, 0x04,
