@@ -92,4 +92,156 @@ static inline size_t ids_keyboard_packet(uint8_t packet[12], uint8_t action,
 
 #define TB_HDR_BYTES        5   /* 4 length + 1 type */
 
+/* ---- Appliance records -------------------------------------------------
+ * The Mac sender writes these and the Linux iMac's video worker reads them,
+ * on the video and audio ports. Every field is big-endian. Each record has
+ * one encoder and one decoder here, so its offsets are written once: the
+ * Swift sender calls the encoder, the C worker calls the decoder, and a test
+ * feeds one to the other.
+ *
+ * A record starts [8 bytes magic][BE32 size of this header]. The decoders
+ * check those two and nothing else; what a value may be is the reader's rule. */
+
+#define IDS_RECORD_OK 0
+#define IDS_RECORD_MAGIC (-1) /* another record, or not iDisplay */
+#define IDS_RECORD_SIZE (-2)  /* another version of this record */
+
+static inline uint16_t ids_get16(const uint8_t *b) {
+    return (uint16_t)(((uint16_t)b[0] << 8) | (uint16_t)b[1]);
+}
+static inline uint32_t ids_get32(const uint8_t *b) {
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+static inline uint64_t ids_get64(const uint8_t *b) {
+    return ((uint64_t)ids_get32(b) << 32) | (uint64_t)ids_get32(b + 4);
+}
+static inline void ids_put16(uint8_t *b, uint16_t v) {
+    b[0] = (uint8_t)(v >> 8);
+    b[1] = (uint8_t)v;
+}
+static inline void ids_put32(uint8_t *b, uint32_t v) {
+    b[0] = (uint8_t)(v >> 24);
+    b[1] = (uint8_t)(v >> 16);
+    b[2] = (uint8_t)(v >> 8);
+    b[3] = (uint8_t)v;
+}
+static inline void ids_put64(uint8_t *b, uint64_t v) {
+    ids_put32(b, (uint32_t)(v >> 32));
+    ids_put32(b + 4, (uint32_t)v);
+}
+
+/* The header size a record declares, for a diagnostic after IDS_RECORD_SIZE. */
+static inline uint32_t ids_record_declared_size(const uint8_t *record) {
+    return ids_get32(record + 8);
+}
+
+/* One video update: this header, then rect_count rects, then size_y + size_uv
+ * bytes of pixels. rect_count 0 is a full frame; otherwise the pixels are the
+ * rects' rows, in order. */
+struct ids_frame_header {
+    uint64_t frame_id;
+    uint64_t pts_nanos;
+    uint32_t width;
+    uint32_t height;
+    uint32_t fourcc;
+    uint32_t plane_count;
+    uint32_t stride_y;
+    uint32_t stride_uv;
+    uint32_t size_y;
+    uint32_t size_uv;
+    uint32_t rect_count;
+};
+
+static inline void ids_frame_header_encode(uint8_t out[IDS_FRAME_HEADER_SIZE],
+                                           const struct ids_frame_header *h) {
+    memcpy(out, IDS_FRAME_MAGIC, 8);
+    ids_put32(out + 8, IDS_FRAME_HEADER_SIZE);
+    ids_put64(out + 12, h->frame_id);
+    ids_put64(out + 20, h->pts_nanos);
+    ids_put32(out + 28, h->width);
+    ids_put32(out + 32, h->height);
+    ids_put32(out + 36, h->fourcc);
+    ids_put32(out + 40, h->plane_count);
+    ids_put32(out + 44, h->stride_y);
+    ids_put32(out + 48, h->stride_uv);
+    ids_put32(out + 52, h->size_y);
+    ids_put32(out + 56, h->size_uv);
+    ids_put32(out + 60, h->rect_count);
+}
+
+static inline int ids_frame_header_decode(const uint8_t in[IDS_FRAME_HEADER_SIZE],
+                                          struct ids_frame_header *h) {
+    if (memcmp(in, IDS_FRAME_MAGIC, 8) != 0) return IDS_RECORD_MAGIC;
+    if (ids_get32(in + 8) != IDS_FRAME_HEADER_SIZE) return IDS_RECORD_SIZE;
+    h->frame_id = ids_get64(in + 12);
+    h->pts_nanos = ids_get64(in + 20);
+    h->width = ids_get32(in + 28);
+    h->height = ids_get32(in + 32);
+    h->fourcc = ids_get32(in + 36);
+    h->plane_count = ids_get32(in + 40);
+    h->stride_y = ids_get32(in + 44);
+    h->stride_uv = ids_get32(in + 48);
+    h->size_y = ids_get32(in + 52);
+    h->size_uv = ids_get32(in + 56);
+    h->rect_count = ids_get32(in + 60);
+    return IDS_RECORD_OK;
+}
+
+/* A changed rectangle in panel pixels, origin top-left. No magic. */
+struct ids_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+};
+
+static inline void ids_rect_encode(uint8_t out[IDS_RECT_SIZE], const struct ids_rect *r) {
+    ids_put32(out, r->x);
+    ids_put32(out + 4, r->y);
+    ids_put32(out + 8, r->width);
+    ids_put32(out + 12, r->height);
+}
+
+static inline void ids_rect_decode(const uint8_t in[IDS_RECT_SIZE], struct ids_rect *r) {
+    r->x = ids_get32(in);
+    r->y = ids_get32(in + 4);
+    r->width = ids_get32(in + 8);
+    r->height = ids_get32(in + 12);
+}
+
+/* One audio block: this header, then frame_count frames of PCM. */
+struct ids_audio_header {
+    uint64_t sequence;
+    uint64_t pts_nanos;
+    uint32_t frame_count;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t format; /* 1 is signed 16-bit little-endian */
+};
+
+static inline void ids_audio_header_encode(uint8_t out[IDS_AUDIO_HEADER_SIZE],
+                                           const struct ids_audio_header *h) {
+    memcpy(out, IDS_AUDIO_MAGIC, 8);
+    ids_put32(out + 8, IDS_AUDIO_HEADER_SIZE);
+    ids_put64(out + 12, h->sequence);
+    ids_put64(out + 20, h->pts_nanos);
+    ids_put32(out + 28, h->frame_count);
+    ids_put32(out + 32, h->sample_rate);
+    ids_put16(out + 36, h->channels);
+    ids_put16(out + 38, h->format);
+}
+
+static inline int ids_audio_header_decode(const uint8_t in[IDS_AUDIO_HEADER_SIZE],
+                                          struct ids_audio_header *h) {
+    if (memcmp(in, IDS_AUDIO_MAGIC, 8) != 0) return IDS_RECORD_MAGIC;
+    if (ids_get32(in + 8) != IDS_AUDIO_HEADER_SIZE) return IDS_RECORD_SIZE;
+    h->sequence = ids_get64(in + 12);
+    h->pts_nanos = ids_get64(in + 20);
+    h->frame_count = ids_get32(in + 28);
+    h->sample_rate = ids_get32(in + 32);
+    h->channels = ids_get16(in + 36);
+    h->format = ids_get16(in + 38);
+    return IDS_RECORD_OK;
+}
+
 #endif

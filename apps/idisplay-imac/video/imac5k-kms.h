@@ -5,8 +5,8 @@
 
 #include <xf86drmMode.h>
 
-#define IDISPLAY_WIDTH 5120u
-#define IDISPLAY_HEIGHT 2880u
+#include "imac5k-core.h" /* IDISPLAY_WIDTH, IDISPLAY_HEIGHT */
+
 #define IDISPLAY_TILE_WIDTH 2560u
 
 struct idisplay_scanout_target {

@@ -19,28 +19,15 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#include "../../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
+#include "imac5k-core.h"
 #define AUDIO_PORT ((unsigned)IDS_AUDIO_PORT)
-#define AUDIO_MAGIC IDS_AUDIO_MAGIC
-#define AUDIO_HEADER_SIZE IDS_AUDIO_HEADER_SIZE
-#define AUDIO_SOURCE_SAMPLE_RATE 48000u
 #define AUDIO_SINK_SAMPLE_RATE 48000u
-#define AUDIO_CHANNELS 2u
-#define AUDIO_FORMAT_S16_LE 1u
-#define AUDIO_MAX_BLOCK_FRAMES 1024u
 #define AUDIO_OUTPUT_CAPACITY_FRAMES 2048u
 #include "../../shared-c/playout.h"
 #include <sys/ioctl.h>
 #define AUDIO_TARGET_DELAY_FRAMES ((long)IDS_AUDIO_TARGET)
 #define AUDIO_LATENCY_US 40000u
 #define AUDIO_PTS_TOLERANCE_NS 2000000ULL
-#define AUDIO_CLOCK_STALE_NS 100000000ULL
-
-struct audio_header {
-    uint64_t sequence;
-    uint64_t pts_nanos;
-    uint32_t frame_count;
-};
 
 struct idisplay_audio_sink {
     int listener_fd;
@@ -62,89 +49,6 @@ static uint64_t monotonic_nanos(void)
 
     return (uint64_t)now.tv_sec * 1000000000ULL +
            (uint64_t)now.tv_nsec;
-}
-
-static bool audio_clock_is_fresh(
-    uint64_t now_nanos,
-    uint64_t update_nanos)
-{
-    return update_nanos != 0u &&
-           now_nanos >= update_nanos &&
-           now_nanos - update_nanos <= AUDIO_CLOCK_STALE_NS;
-}
-
-static uint16_t read_be16(const uint8_t *bytes)
-{
-    return (uint16_t)(((uint16_t)bytes[0] << 8) | (uint16_t)bytes[1]);
-}
-
-static uint32_t read_be32(const uint8_t *bytes)
-{
-    return ((uint32_t)bytes[0] << 24) |
-           ((uint32_t)bytes[1] << 16) |
-           ((uint32_t)bytes[2] << 8) |
-           (uint32_t)bytes[3];
-}
-
-static uint64_t read_be64(const uint8_t *bytes)
-{
-    uint64_t value = 0u;
-    for (size_t i = 0; i < 8u; ++i) {
-        value = (value << 8) | (uint64_t)bytes[i];
-    }
-    return value;
-}
-
-static void write_be16(uint8_t *bytes, uint16_t value)
-{
-    bytes[0] = (uint8_t)((value >> 8) & 0xffu);
-    bytes[1] = (uint8_t)(value & 0xffu);
-}
-
-static void write_be32(uint8_t *bytes, uint32_t value)
-{
-    bytes[0] = (uint8_t)((value >> 24) & 0xffu);
-    bytes[1] = (uint8_t)((value >> 16) & 0xffu);
-    bytes[2] = (uint8_t)((value >> 8) & 0xffu);
-    bytes[3] = (uint8_t)(value & 0xffu);
-}
-
-static void write_be64(uint8_t *bytes, uint64_t value)
-{
-    for (size_t i = 0; i < 8u; ++i) {
-        const unsigned shift = (unsigned)(7u - i) * 8u;
-        bytes[i] = (uint8_t)((value >> shift) & 0xffu);
-    }
-}
-
-static int parse_audio_header(
-    const uint8_t bytes[AUDIO_HEADER_SIZE],
-    struct audio_header *header)
-{
-    if (memcmp(bytes, AUDIO_MAGIC, 8u) != 0) {
-        return -1;
-    }
-    if (read_be32(bytes + 8u) != AUDIO_HEADER_SIZE) {
-        return -1;
-    }
-
-    const uint32_t frame_count = read_be32(bytes + 28u);
-    const uint32_t sample_rate = read_be32(bytes + 32u);
-    const uint16_t channels = read_be16(bytes + 36u);
-    const uint16_t format = read_be16(bytes + 38u);
-
-    if (frame_count == 0u ||
-        frame_count > AUDIO_MAX_BLOCK_FRAMES ||
-        sample_rate != AUDIO_SOURCE_SAMPLE_RATE ||
-        channels != AUDIO_CHANNELS ||
-        format != AUDIO_FORMAT_S16_LE) {
-        return -1;
-    }
-
-    header->sequence = read_be64(bytes + 12u);
-    header->pts_nanos = read_be64(bytes + 20u);
-    header->frame_count = frame_count;
-    return 0;
 }
 
 static int create_listener(void)
@@ -355,7 +259,7 @@ static uint64_t frame_duration_nanos(uint64_t frames)
 static void update_master_clock(
     struct idisplay_audio_sink *sink,
     snd_pcm_t *pcm,
-    const struct audio_header *header,
+    const struct ids_audio_header *header,
     double ratio)
 {
     snd_pcm_sframes_t delay_frames = 0;
@@ -473,7 +377,7 @@ static int play_client(
             break;
         }
 
-        struct audio_header header = {0};
+        struct ids_audio_header header = {0};
         if (parse_audio_header(raw_header, &header) != 0) {
             fprintf(stderr, "speaker audio: invalid audio block header\n");
             break;
@@ -779,54 +683,6 @@ double idisplay_audio_sink_buffer_error_ms(
 
 int idisplay_audio_self_test(void)
 {
-    uint8_t bytes[AUDIO_HEADER_SIZE] = {0};
-    memcpy(bytes, AUDIO_MAGIC, 8u);
-    write_be32(bytes + 8u, AUDIO_HEADER_SIZE);
-    write_be64(bytes + 12u, 7u);
-    write_be64(bytes + 20u, 123456789u);
-    write_be32(bytes + 28u, 128u);
-    write_be32(bytes + 32u, AUDIO_SOURCE_SAMPLE_RATE);
-    write_be16(bytes + 36u, AUDIO_CHANNELS);
-    write_be16(bytes + 38u, AUDIO_FORMAT_S16_LE);
-
-    struct audio_header header = {0};
-    if (parse_audio_header(bytes, &header) != 0 ||
-        header.sequence != 7u ||
-        header.pts_nanos != 123456789u ||
-        header.frame_count != 128u) {
-        fprintf(stderr,
-                "audio self-test failed: valid block rejected\n");
-        return 1;
-    }
-
-    bytes[0] = 'X';
-    if (parse_audio_header(bytes, &header) == 0) {
-        fprintf(stderr,
-                "audio self-test failed: invalid magic accepted\n");
-        return 1;
-    }
-    bytes[0] = AUDIO_MAGIC[0];
-
-    write_be32(bytes + 32u, 44100u);
-    if (parse_audio_header(bytes, &header) == 0) {
-        fprintf(stderr,
-                "audio self-test failed: invalid rate accepted\n");
-        return 1;
-    }
-
-    if (!audio_clock_is_fresh(
-            1000000000ULL,
-            1000000000ULL - AUDIO_CLOCK_STALE_NS) ||
-        audio_clock_is_fresh(
-            1000000000ULL,
-            1000000000ULL - AUDIO_CLOCK_STALE_NS - 1u) ||
-        audio_clock_is_fresh(999u, 1000u) ||
-        audio_clock_is_fresh(1000u, 0u)) {
-        fprintf(stderr,
-                "audio self-test failed: clock freshness boundary\n");
-        return 1;
-    }
-
     const double base_ratio = base_rate_ratio();
     const double target_ratio =
         rate_ratio_for_delay(AUDIO_TARGET_DELAY_FRAMES);

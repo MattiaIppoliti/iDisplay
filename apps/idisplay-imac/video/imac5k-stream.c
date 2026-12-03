@@ -25,6 +25,7 @@
 #include <xf86drmMode.h>
 
 #include "imac5k-audio.h"
+#include "imac5k-core.h"
 #include "imac5k-kms.h"
 #include "imac5k-overlay.h"
 
@@ -36,56 +37,17 @@
 #define EGL_BUFFER_AGE_EXT 0x313D
 #endif
 
-#include "../../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
 #define IDS_STRINGIFY_(v) #v
 #define IDS_STRINGIFY(v) IDS_STRINGIFY_(v)
 #define DEFAULT_BIND "[::]:" IDS_STRINGIFY(IDS_VIDEO_PORT)
-#define FRAME_HEADER_SIZE IDS_FRAME_HEADER_SIZE
-#define FRAME_MAGIC_V2 IDS_FRAME_MAGIC
 #define CURSOR_MAGIC IDS_CURSOR_MAGIC
 #define STOP_MAGIC IDS_STOP_MAGIC
-#define FRAME_FOURCC_YUVF 0x79757666u
-#define FRAME_YUV422_STRIDE 10240u
-#define FRAME_YUV422_BYTES 29491200u
-#define FRAME_RECT_DESCRIPTOR_SIZE IDS_RECT_SIZE
-#define FRAME_MAX_RECTS 64u
 #define FRAME_MAILBOX_SLOTS 3u
-#define DAMAGE_HISTORY_SLOTS 8u
-#define REDRAW_MAX_RECTS (FRAME_MAX_RECTS * DAMAGE_HISTORY_SLOTS)
 #define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
 #define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
-#define BRIGHTNESS_FINE_STEPS 64u
-#define BRIGHTNESS_SOFTWARE_FLOOR_UNIT 13u
 
 static volatile sig_atomic_t stop_requested = 0;
-
-struct frame_header {
-    uint64_t frame_id;
-    uint64_t pts_nanos;
-    uint32_t width;
-    uint32_t height;
-    uint32_t fourcc;
-    uint32_t plane_count;
-    uint32_t stride_y;
-    uint32_t stride_uv;
-    uint32_t size_y;
-    uint32_t size_uv;
-    uint32_t rect_count;
-};
-
-struct frame_rect {
-    uint32_t x;
-    uint32_t y;
-    uint32_t width;
-    uint32_t height;
-};
-
-struct damage_set {
-    bool full;
-    uint32_t rect_count;
-    struct frame_rect rects[FRAME_MAX_RECTS];
-};
 
 struct drm_fb {
     uint32_t fb_id;
@@ -121,8 +83,8 @@ enum frame_slot_state {
 };
 
 struct frame_slot {
-    struct frame_header header;
-    struct frame_rect rects[FRAME_MAX_RECTS];
+    struct ids_frame_header header;
+    struct ids_rect rects[FRAME_MAX_RECTS];
     uint8_t *plane_y;
     double receive_ms;
     enum frame_slot_state state;
@@ -176,9 +138,7 @@ struct renderer {
     GLint uniform_yuv422;
     GLint uniform_brightness_yuv422;
     bool has_buffer_age;
-    struct damage_set damage_history[DAMAGE_HISTORY_SLOTS];
-    size_t damage_history_next;
-    size_t damage_history_count;
+    struct damage_history damage_history;
     uint64_t full_redraw_frames;
     uint64_t partial_redraw_frames;
     uint64_t partial_redraw_rects;
@@ -194,19 +154,6 @@ struct renderer {
     uint8_t brightness_unit;
     bool brightness_redraw_pending;
 };
-
-static uint8_t brightness_software_unit(uint8_t fine_unit)
-{
-    return (uint32_t)fine_unit < BRIGHTNESS_SOFTWARE_FLOOR_UNIT
-        ? fine_unit
-        : (uint8_t)BRIGHTNESS_SOFTWARE_FLOOR_UNIT;
-}
-
-static double brightness_software_scale(uint8_t fine_unit)
-{
-    return (double)brightness_software_unit(fine_unit) /
-           (double)BRIGHTNESS_SOFTWARE_FLOOR_UNIT;
-}
 
 static int renderer_drain_brightness(struct renderer *renderer)
 {
@@ -388,138 +335,6 @@ static double timing_mean(const struct timing_stat *stat)
     return stat->count == 0 ? 0.0 : stat->sum_ms / (double)stat->count;
 }
 
-static uint32_t read_be32(const uint8_t *bytes)
-{
-    return ((uint32_t)bytes[0] << 24) |
-           ((uint32_t)bytes[1] << 16) |
-           ((uint32_t)bytes[2] << 8) |
-           (uint32_t)bytes[3];
-}
-
-static uint64_t read_be64(const uint8_t *bytes)
-{
-    uint64_t value = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        value = (value << 8) | (uint64_t)bytes[i];
-    }
-    return value;
-}
-
-static void write_be32(uint8_t *bytes, uint32_t value)
-{
-    bytes[0] = (uint8_t)((value >> 24) & 0xffu);
-    bytes[1] = (uint8_t)((value >> 16) & 0xffu);
-    bytes[2] = (uint8_t)((value >> 8) & 0xffu);
-    bytes[3] = (uint8_t)(value & 0xffu);
-}
-
-static void write_be64(uint8_t *bytes, uint64_t value)
-{
-    for (size_t i = 0; i < 8; ++i) {
-        const unsigned shift = (unsigned)(7u - i) * 8u;
-        bytes[i] = (uint8_t)((value >> shift) & 0xffu);
-    }
-}
-
-static int parse_frame_header(const uint8_t bytes[FRAME_HEADER_SIZE],
-                              struct frame_header *header)
-{
-    if (memcmp(bytes, FRAME_MAGIC_V2, 8) != 0) {
-        fprintf(stderr, "invalid transport magic\n");
-        return -1;
-    }
-
-    const uint32_t header_size = read_be32(bytes + 8);
-    if (header_size != FRAME_HEADER_SIZE) {
-        fprintf(stderr, "unsupported transport header size %u\n", header_size);
-        return -1;
-    }
-
-    header->frame_id = read_be64(bytes + 12);
-    header->pts_nanos = read_be64(bytes + 20);
-    header->width = read_be32(bytes + 28);
-    header->height = read_be32(bytes + 32);
-    header->fourcc = read_be32(bytes + 36);
-    header->plane_count = read_be32(bytes + 40);
-    header->stride_y = read_be32(bytes + 44);
-    header->stride_uv = read_be32(bytes + 48);
-    header->size_y = read_be32(bytes + 52);
-    header->size_uv = read_be32(bytes + 56);
-    header->rect_count = read_be32(bytes + 60);
-
-    if (header->width != IDISPLAY_WIDTH ||
-        header->height != IDISPLAY_HEIGHT) {
-        fprintf(stderr, "unexpected frame geometry %ux%u\n",
-                header->width, header->height);
-        return -1;
-    }
-
-    if (header->fourcc != FRAME_FOURCC_YUVF) {
-        fprintf(stderr,
-                "unsupported frame format fourcc=0x%08x planes=%u\n",
-                header->fourcc, header->plane_count);
-        return -1;
-    }
-
-    if (header->plane_count != 1u ||
-        header->stride_y != FRAME_YUV422_STRIDE ||
-        header->stride_uv != 0u ||
-        header->size_uv != 0u ||
-        header->rect_count > FRAME_MAX_RECTS) {
-        fprintf(stderr,
-                "unexpected yuvf layout planes=%u strides=%u/%u "
-                "sizes=%u/%u rects=%u\n",
-                header->plane_count, header->stride_y, header->stride_uv,
-                header->size_y, header->size_uv, header->rect_count);
-        return -1;
-    }
-
-    if (header->rect_count == 0u) {
-        if (header->size_y != FRAME_YUV422_BYTES) {
-            fprintf(stderr,
-                    "unexpected full yuvf payload size=%u\n",
-                    header->size_y);
-            return -1;
-        }
-    } else if (header->size_y == 0u ||
-               header->size_y >= FRAME_YUV422_BYTES) {
-        fprintf(stderr,
-                "unexpected delta yuvf payload size=%u rects=%u\n",
-                header->size_y, header->rect_count);
-        return -1;
-    }
-
-    return 0;
-}
-
-static int split_bind_target(const char *text,
-                             char *host, size_t host_size,
-                             char *service, size_t service_size)
-{
-    if (text[0] != '[') {
-        return -1;
-    }
-
-    const char *closing = strchr(text + 1, ']');
-    if (closing == NULL || closing == text + 1 ||
-        closing[1] != ':' || closing[2] == '\0') {
-        return -1;
-    }
-
-    const char *host_start = text + 1;
-    const char *service_start = closing + 2;
-    const size_t host_length = (size_t)(closing - host_start);
-    const size_t service_length = strlen(service_start);
-    if (host_length >= host_size || service_length >= service_size) {
-        return -1;
-    }
-
-    memcpy(host, host_start, host_length);
-    host[host_length] = '\0';
-    memcpy(service, service_start, service_length + 1u);
-    return 0;
-}
-
 static int create_listener(const char *bind_address)
 {
     char host[NI_MAXHOST];
@@ -627,156 +442,6 @@ static int receive_exact(int fd, void *buffer, size_t length)
     return 1;
 }
 
-
-static int parse_frame_rects(const uint8_t *bytes,
-                             struct frame_slot *slot)
-{
-    uint64_t expected_payload = 0u;
-
-    for (uint32_t i = 0; i < slot->header.rect_count; ++i) {
-        const uint8_t *descriptor =
-            bytes + (size_t)i * FRAME_RECT_DESCRIPTOR_SIZE;
-        struct frame_rect *rect = &slot->rects[i];
-        rect->x = read_be32(descriptor);
-        rect->y = read_be32(descriptor + 4);
-        rect->width = read_be32(descriptor + 8);
-        rect->height = read_be32(descriptor + 12);
-
-        if (rect->width == 0u || rect->height == 0u ||
-            (rect->x & 1u) != 0u || (rect->width & 1u) != 0u ||
-            rect->x >= IDISPLAY_WIDTH ||
-            rect->y >= IDISPLAY_HEIGHT ||
-            rect->width > IDISPLAY_WIDTH - rect->x ||
-            rect->height > IDISPLAY_HEIGHT - rect->y) {
-            fprintf(stderr,
-                    "invalid yuvf delta rect %u: x=%u y=%u w=%u h=%u\n",
-                    i, rect->x, rect->y, rect->width, rect->height);
-            return -1;
-        }
-
-        expected_payload +=
-            (uint64_t)rect->width * (uint64_t)rect->height * 2u;
-    }
-
-    if (expected_payload != slot->header.size_y) {
-        fprintf(stderr,
-                "delta payload mismatch expected=%llu header=%u rects=%u\n",
-                (unsigned long long)expected_payload,
-                slot->header.size_y, slot->header.rect_count);
-        return -1;
-    }
-
-    return 0;
-}
-
-/*
- * Damage of one presented update, in panel pixels with a top-left origin. A
- * full update (rect_count == 0 on the wire) invalidates the whole panel.
- */
-static void damage_set_from_slot(const struct frame_slot *slot,
-                                 struct damage_set *damage)
-{
-    memset(damage, 0, sizeof(*damage));
-    if (slot->header.rect_count == 0u ||
-        slot->header.rect_count > FRAME_MAX_RECTS) {
-        damage->full = true;
-        return;
-    }
-
-    damage->rect_count = slot->header.rect_count;
-    memcpy(damage->rects, slot->rects,
-           (size_t)slot->header.rect_count * sizeof(slot->rects[0]));
-}
-
-/* Remember what each swap changed, newest last, for EGL buffer-age repair. */
-static void damage_history_push(struct renderer *renderer,
-                                const struct damage_set *damage)
-{
-    renderer->damage_history[renderer->damage_history_next] = *damage;
-    renderer->damage_history_next =
-        (renderer->damage_history_next + 1u) % DAMAGE_HISTORY_SLOTS;
-    if (renderer->damage_history_count < DAMAGE_HISTORY_SLOTS) {
-        renderer->damage_history_count += 1u;
-    }
-}
-
-/* back == 0 is the most recently pushed update. */
-static const struct damage_set *damage_history_get(
-    const struct renderer *renderer,
-    size_t back)
-{
-    if (back >= renderer->damage_history_count) {
-        return NULL;
-    }
-    const size_t index =
-        (renderer->damage_history_next + DAMAGE_HISTORY_SLOTS - 1u - back) %
-        DAMAGE_HISTORY_SLOTS;
-    return &renderer->damage_history[index];
-}
-
-static bool append_redraw_rects(const struct damage_set *damage,
-                                struct frame_rect *rects,
-                                size_t capacity,
-                                size_t *count)
-{
-    if (damage->full || damage->rect_count > capacity - *count) {
-        return false;
-    }
-    memcpy(rects + *count, damage->rects,
-           (size_t)damage->rect_count * sizeof(damage->rects[0]));
-    *count += damage->rect_count;
-    return true;
-}
-
-/*
- * EGL_EXT_buffer_age: a back buffer of age N still holds the image presented
- * N swaps ago, so it needs this update's damage plus the damage of the N - 1
- * updates presented since. Age 0 (undefined contents), any full update in that
- * window, missing history, or more rects than the scissor budget all fall
- * back to a full redraw, which the caller reports by a false return.
- */
-static bool build_partial_redraw_rects(const struct renderer *renderer,
-                                       const struct damage_set *current,
-                                       EGLint buffer_age,
-                                       struct frame_rect *rects,
-                                       size_t capacity,
-                                       size_t *count)
-{
-    *count = 0u;
-    if (current->full || current->rect_count == 0u || buffer_age <= 0) {
-        return false;
-    }
-
-    const size_t history_needed = (size_t)buffer_age - 1u;
-    if (history_needed > renderer->damage_history_count) {
-        return false;
-    }
-
-    if (!append_redraw_rects(current, rects, capacity, count)) {
-        *count = 0u;
-        return false;
-    }
-    for (size_t back = 0u; back < history_needed; ++back) {
-        const struct damage_set *previous = damage_history_get(renderer, back);
-        if (previous == NULL ||
-            !append_redraw_rects(previous, rects, capacity, count)) {
-            *count = 0u;
-            return false;
-        }
-    }
-    return *count > 0u;
-}
-
-/* Panel rects use a top-left origin; glScissor uses bottom-left. */
-static void frame_rect_to_gl_scissor(const struct frame_rect *rect,
-                                     GLint *x, GLint *y,
-                                     GLsizei *width, GLsizei *height)
-{
-    *x = (GLint)rect->x;
-    *y = (GLint)(IDISPLAY_HEIGHT - rect->y - rect->height);
-    *width = (GLsizei)rect->width;
-    *height = (GLsizei)rect->height;
-}
 
 static int frame_mailbox_init(struct frame_mailbox *mailbox, int client_fd)
 {
@@ -1001,18 +666,6 @@ static void frame_mailbox_release_display(struct frame_mailbox *mailbox,
     pthread_mutex_unlock(&mailbox->mutex);
 }
 
-static const char *stop_message(uint8_t reason)
-{
-    switch (reason) {
-    case 1: return "Your Mac is asleep";
-    case 2: return "Streaming stopped";
-    case 3: return "iDisplay was quit";
-    case 4: return "Screen capture failed";
-    case 5: return "Reconnecting";
-    default: return "Connection lost";
-    }
-}
-
 static void present_cursor(struct frame_mailbox *mailbox)
 {
     if (mailbox->cursor_visible) {
@@ -1115,7 +768,8 @@ static void *receiver_thread_main(void *data)
                 FRAME_RECT_DESCRIPTOR_SIZE;
             if (receive_exact(mailbox->client_fd, raw_rects,
                               rect_bytes) != 1 ||
-                parse_frame_rects(raw_rects, slot) != 0) {
+                parse_frame_rects(raw_rects, &slot->header,
+                                  slot->rects) != 0) {
                 if (!stop_requested) {
                     fprintf(stderr,
                             "failed to receive/parse delta descriptors\n");
@@ -1393,26 +1047,6 @@ static struct drm_fb *framebuffer_for_bo(struct gbm_bo *bo)
 
     gbm_bo_set_user_data(bo, framebuffer, drm_fb_destroy_callback);
     return framebuffer;
-}
-
-/* Whole-token match in a space-separated EGL/GL extension string. */
-static bool extension_list_contains(const char *list, const char *name)
-{
-    if (list == NULL || name == NULL || name[0] == '\0') {
-        return false;
-    }
-
-    const size_t name_length = strlen(name);
-    const char *cursor = list;
-    while ((cursor = strstr(cursor, name)) != NULL) {
-        const bool starts = cursor == list || cursor[-1] == ' ';
-        const char end = cursor[name_length];
-        if (starts && (end == '\0' || end == ' ')) {
-            return true;
-        }
-        cursor += name_length;
-    }
-    return false;
 }
 
 static int renderer_init(struct renderer *renderer, int drm_fd,
@@ -1706,10 +1340,10 @@ static int renderer_present(struct renderer *renderer,
                             bool present_to_kms,
                             double *render_ms)
 {
-    const struct frame_header *header = &slot->header;
+    const struct ids_frame_header *header = &slot->header;
     const uint8_t *plane_y = slot->plane_y;
     struct damage_set current_damage;
-    damage_set_from_slot(slot, &current_damage);
+    damage_set_from_update(header->rect_count, slot->rects, &current_damage);
     if (renderer->brightness_redraw_pending) {
         current_damage.full = true;
         current_damage.rect_count = 0u;
@@ -1728,7 +1362,7 @@ static int renderer_present(struct renderer *renderer,
     } else {
         size_t payload_offset = 0u;
         for (uint32_t i = 0; i < header->rect_count; ++i) {
-            const struct frame_rect *rect = &slot->rects[i];
+            const struct ids_rect *rect = &slot->rects[i];
             glTexSubImage2D(
                 GL_TEXTURE_2D, 0,
                 (GLint)(rect->x / 2u),
@@ -1775,24 +1409,24 @@ static int renderer_present(struct renderer *renderer,
         renderer->max_buffer_age = buffer_age;
     }
 
-    struct frame_rect redraw_rects[REDRAW_MAX_RECTS];
+    struct ids_rect redraw_rects[REDRAW_MAX_RECTS];
     size_t redraw_count = 0u;
     const bool partial_redraw =
         renderer->has_buffer_age &&
         build_partial_redraw_rects(
-            renderer, &current_damage, buffer_age,
+            &renderer->damage_history, &current_damage, buffer_age,
             redraw_rects, REDRAW_MAX_RECTS, &redraw_count);
 
     if (partial_redraw) {
         glEnable(GL_SCISSOR_TEST);
         for (size_t i = 0; i < redraw_count; ++i) {
-            GLint x = 0;
-            GLint y = 0;
-            GLsizei width = 0;
-            GLsizei height = 0;
+            int x = 0;
+            int y = 0;
+            int width = 0;
+            int height = 0;
             frame_rect_to_gl_scissor(
                 &redraw_rects[i], &x, &y, &width, &height);
-            glScissor(x, y, width, height);
+            glScissor((GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
         glDisable(GL_SCISSOR_TEST);
@@ -1830,7 +1464,7 @@ static int renderer_present(struct renderer *renderer,
             renderer->buffer_age_history_fallbacks += 1u;
         }
     }
-    damage_history_push(renderer, &current_damage);
+    damage_history_push(&renderer->damage_history, &current_damage);
 
     struct gbm_bo *next_bo =
         gbm_surface_lock_front_buffer(renderer->gbm_surface);
@@ -1895,7 +1529,7 @@ static int renderer_present(struct renderer *renderer,
 }
 
 static void metrics_record(struct stream_metrics *metrics,
-                           const struct frame_header *header,
+                           const struct ids_frame_header *header,
                            double wall_seconds,
                            double render_ms,
                            double flip_ms,
@@ -2001,45 +1635,6 @@ static void print_metrics(const struct stream_metrics *metrics,
            timing_mean(&metrics->total), metrics->total.max_ms);
 }
 
-static void encode_test_header(uint8_t bytes[FRAME_HEADER_SIZE],
-                               uint64_t frame_id,
-                               uint32_t size_y,
-                               uint32_t rect_count)
-{
-    memset(bytes, 0, FRAME_HEADER_SIZE);
-    memcpy(bytes, FRAME_MAGIC_V2, 8);
-    write_be32(bytes + 8, FRAME_HEADER_SIZE);
-    write_be64(bytes + 12, frame_id);
-    write_be64(bytes + 20, 1000000000ULL + frame_id);
-    write_be32(bytes + 28, IDISPLAY_WIDTH);
-    write_be32(bytes + 32, IDISPLAY_HEIGHT);
-    write_be32(bytes + 36, FRAME_FOURCC_YUVF);
-    write_be32(bytes + 40, 1u);
-    write_be32(bytes + 44, FRAME_YUV422_STRIDE);
-    write_be32(bytes + 48, 0u);
-    write_be32(bytes + 52, size_y);
-    write_be32(bytes + 56, 0u);
-    write_be32(bytes + 60, rect_count);
-}
-
-static void encode_test_rect(uint8_t *bytes, uint32_t x, uint32_t y,
-                             uint32_t width, uint32_t height)
-{
-    write_be32(bytes, x);
-    write_be32(bytes + 4, y);
-    write_be32(bytes + 8, width);
-    write_be32(bytes + 12, height);
-}
-
-static struct damage_set test_damage(uint32_t x, uint32_t y,
-                                     uint32_t width, uint32_t height)
-{
-    struct damage_set damage = {0};
-    damage.rect_count = 1u;
-    damage.rects[0] = (struct frame_rect){x, y, width, height};
-    return damage;
-}
-
 #define SELF_TEST_CHECK(condition)                                        \
     do {                                                                  \
         if (!(condition)) {                                               \
@@ -2050,160 +1645,24 @@ static struct damage_set test_damage(uint32_t x, uint32_t y,
     } while (0)
 
 /*
- * Hardware-free checks of the transport parser and the buffer-age damage
- * history. Rejection cases print the same diagnostics the live path would.
+ * Hardware-free checks. The rules in imac5k-core.h first, then the receiver
+ * thread against a socket pair: a cursor record, then a stop record.
  */
 static int self_test(void)
 {
-    uint8_t raw[FRAME_HEADER_SIZE];
-    struct frame_header header;
-
-    SELF_TEST_CHECK(strcmp(stop_message(1), "Your Mac is asleep") == 0);
-    SELF_TEST_CHECK(strcmp(stop_message(4), "Screen capture failed") == 0);
-    SELF_TEST_CHECK(strcmp(stop_message(255), "Connection lost") == 0);
-    encode_test_header(raw, 7u, FRAME_YUV422_BYTES, 0u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) == 0);
-    SELF_TEST_CHECK(header.frame_id == 7u);
-    SELF_TEST_CHECK(header.pts_nanos == 1000000007ULL);
-    SELF_TEST_CHECK(header.size_y == FRAME_YUV422_BYTES);
-    SELF_TEST_CHECK(header.rect_count == 0u);
-
-    puts("self-test: the next rejections are expected");
-    raw[0] = 'X';
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
-    encode_test_header(raw, 0u, FRAME_YUV422_BYTES, 0u);
-    write_be32(raw + 28, 2560u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
-    encode_test_header(raw, 0u, FRAME_YUV422_BYTES - 2u, 0u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
-    encode_test_header(raw, 0u, FRAME_YUV422_BYTES, 1u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
-    encode_test_header(raw, 0u, 64u, FRAME_MAX_RECTS + 1u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
-
-    struct frame_slot slot;
-    memset(&slot, 0, sizeof(slot));
-    uint8_t rects[2u * FRAME_RECT_DESCRIPTOR_SIZE];
-    encode_test_rect(rects, 0u, 0u, 16u, 8u);
-    encode_test_rect(rects + FRAME_RECT_DESCRIPTOR_SIZE,
-                     IDISPLAY_WIDTH - 4u, IDISPLAY_HEIGHT - 2u, 4u, 2u);
-    encode_test_header(raw, 1u, 16u * 8u * 2u + 4u * 2u * 2u, 2u);
-    SELF_TEST_CHECK(parse_frame_header(raw, &slot.header) == 0);
-    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) == 0);
-    SELF_TEST_CHECK(slot.rects[1].x == IDISPLAY_WIDTH - 4u);
-
-    slot.header.size_y += 2u;
-    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
-    slot.header.size_y -= 2u;
-    encode_test_rect(rects, 1u, 0u, 16u, 8u);
-    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
-    encode_test_rect(rects, IDISPLAY_WIDTH - 8u, 0u, 16u, 8u);
-    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
-    puts("self-test: end of expected rejections");
-
-    SELF_TEST_CHECK(extension_list_contains(
-        "EGL_KHR_image EGL_EXT_buffer_age EGL_MESA_x", "EGL_EXT_buffer_age"));
-    SELF_TEST_CHECK(extension_list_contains("EGL_EXT_buffer_age",
-                                            "EGL_EXT_buffer_age"));
-    SELF_TEST_CHECK(!extension_list_contains("EGL_EXT_buffer_age_v2",
-                                             "EGL_EXT_buffer_age"));
-    SELF_TEST_CHECK(!extension_list_contains("XEGL_EXT_buffer_age",
-                                             "EGL_EXT_buffer_age"));
-    SELF_TEST_CHECK(!extension_list_contains(NULL, "EGL_EXT_buffer_age"));
-
-    struct damage_set from_slot;
-    damage_set_from_slot(&slot, &from_slot);
-    SELF_TEST_CHECK(!from_slot.full && from_slot.rect_count == 2u);
-    slot.header.rect_count = 0u;
-    damage_set_from_slot(&slot, &from_slot);
-    SELF_TEST_CHECK(from_slot.full);
-
-    struct renderer renderer;
-    memset(&renderer, 0, sizeof(renderer));
-    struct frame_rect redraw[REDRAW_MAX_RECTS];
-    size_t redraw_count = 0u;
-    const struct damage_set a = test_damage(0u, 0u, 2u, 2u);
-    const struct damage_set b = test_damage(10u, 10u, 2u, 2u);
-    const struct damage_set c = test_damage(20u, 20u, 2u, 2u);
-    struct damage_set full = {0};
-    full.full = true;
-
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, 2, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    damage_history_push(&renderer, &a);
-    damage_history_push(&renderer, &b);
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, 0, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(build_partial_redraw_rects(
-        &renderer, &c, 1, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(redraw_count == 1u && redraw[0].x == 20u);
-    SELF_TEST_CHECK(build_partial_redraw_rects(
-        &renderer, &c, 3, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(redraw_count == 3u && redraw[1].x == 10u &&
-                    redraw[2].x == 0u);
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, 4, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &full, 1, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    damage_history_push(&renderer, &full);
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, 2, redraw, REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, 2, redraw, 1u, &redraw_count));
-
-    for (size_t i = 0u; i < DAMAGE_HISTORY_SLOTS + 3u; ++i) {
-        damage_history_push(&renderer, &b);
+    if (idisplay_core_self_test() != 0) {
+        return 1;
     }
-    damage_history_push(&renderer, &a);
-    SELF_TEST_CHECK(renderer.damage_history_count == DAMAGE_HISTORY_SLOTS);
-    SELF_TEST_CHECK(damage_history_get(&renderer, 0u)->rects[0].x == 0u);
-    SELF_TEST_CHECK(damage_history_get(&renderer, 1u)->rects[0].x == 10u);
-    SELF_TEST_CHECK(damage_history_get(&renderer, DAMAGE_HISTORY_SLOTS) ==
-                    NULL);
-    SELF_TEST_CHECK(build_partial_redraw_rects(
-        &renderer, &c, (EGLint)DAMAGE_HISTORY_SLOTS + 1, redraw,
-        REDRAW_MAX_RECTS, &redraw_count));
-    SELF_TEST_CHECK(redraw_count == DAMAGE_HISTORY_SLOTS + 1u);
-    SELF_TEST_CHECK(!build_partial_redraw_rects(
-        &renderer, &c, (EGLint)DAMAGE_HISTORY_SLOTS + 2, redraw,
-        REDRAW_MAX_RECTS, &redraw_count));
 
-    GLint x = 0;
-    GLint y = 0;
-    GLsizei width = 0;
-    GLsizei height = 0;
-    const struct frame_rect top_left = {0u, 0u, 100u, 50u};
-    frame_rect_to_gl_scissor(&top_left, &x, &y, &width, &height);
-    SELF_TEST_CHECK(x == 0 && y == (GLint)IDISPLAY_HEIGHT - 50 &&
-                    width == 100 && height == 50);
-    const struct frame_rect bottom = {
-        IDISPLAY_WIDTH - 2u, IDISPLAY_HEIGHT - 4u, 2u, 4u};
-    frame_rect_to_gl_scissor(&bottom, &x, &y, &width, &height);
-    SELF_TEST_CHECK(x == (GLint)IDISPLAY_WIDTH - 2 && y == 0);
-
-    SELF_TEST_CHECK(brightness_software_scale(0u) == 0.0);
-    SELF_TEST_CHECK(brightness_software_scale(
-                        BRIGHTNESS_SOFTWARE_FLOOR_UNIT) == 1.0);
-    SELF_TEST_CHECK(brightness_software_scale(BRIGHTNESS_FINE_STEPS) == 1.0);
-
-    char host[64];
-    char service[16];
-    SELF_TEST_CHECK(split_bind_target("[fe80::1%thunderbolt0]:59202",
-                                      host, sizeof(host),
-                                      service, sizeof(service)) == 0);
-    SELF_TEST_CHECK(strcmp(host, "fe80::1%thunderbolt0") == 0 &&
-                    strcmp(service, "59202") == 0);
-    SELF_TEST_CHECK(split_bind_target("127.0.0.1:59202", host, sizeof(host),
-                                      service, sizeof(service)) != 0);
-
+    uint8_t raw[FRAME_HEADER_SIZE];
     int sockets[2];
     struct frame_mailbox mailbox;
     SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
     memset(raw, 0, sizeof(raw));
     memcpy(raw, CURSOR_MAGIC, 8);
-    write_be32(raw + 8, 320u);
-    write_be32(raw + 12, 240u);
+    ids_put32(raw + 8, 320u);
+    ids_put32(raw + 12, 240u);
     raw[16] = 1u;
     SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
 

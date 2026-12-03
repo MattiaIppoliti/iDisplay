@@ -75,6 +75,9 @@ jobs:
           make -C apps/receiver-macos app
           python3 apps/receiver-macos/TBReceiverC/tests/test_stream_session.py
 
+      - name: Test iMac worker rules without Linux
+        run: make -C apps/idisplay-imac/video host-test
+
       - name: Test helper package
         run: swift test --package-path apps/helper-macos
 
