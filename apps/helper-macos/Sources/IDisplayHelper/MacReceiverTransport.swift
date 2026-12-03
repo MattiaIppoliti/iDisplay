@@ -10,40 +10,13 @@ import IDisplayShared
 import VideoToolbox
 import SystemConfiguration
 
-// Sender side of the TargetBridge wire protocol spoken by the iDisplay
-// Receiver (apps/receiver-macos/TBReceiverC/src/proto.h):
-//
-//   [4 bytes BE length][1 byte type][payload], length counts type + payload.
+// The session with an iDisplay Receiver. MacReceiverMessages.swift owns the
+// message layouts; this file owns the order they go out in.
 //
 // The receiver sends DISPLAY_PROFILE as soon as the TCP connection is
 // accepted. The sender answers with HELLO, then streams PARAM_SETS before
 // every keyframe, FRAME packets in AVCC form, AUDIO_FRAME PCM and a
 // HEARTBEAT at least every 10 s (the receiver's idle watchdog).
-
-struct MacReceiverPacketType {
-    let rawValue: UInt8
-
-    static let hello = Self(rawValue: UInt8(TB_PKT_HELLO_RECEIVER))
-    static let displayProfile = Self(rawValue: UInt8(TB_PKT_DISPLAY_PROFILE))
-    static let paramSets = Self(rawValue: UInt8(TB_PKT_PARAM_SETS))
-    static let frame = Self(rawValue: UInt8(TB_PKT_FRAME))
-    static let audioFrame = Self(rawValue: UInt8(TB_PKT_AUDIO_FRAME))
-    static let sequencedAudio = Self(rawValue: UInt8(TB_PKT_SEQUENCED_AUDIO))
-    static let heartbeat = Self(rawValue: UInt8(TB_PKT_HEARTBEAT))
-    static let teardown = Self(rawValue: UInt8(TB_PKT_TEARDOWN))
-    static let cursor = Self(rawValue: UInt8(TB_PKT_CURSOR))
-    static let inputControl = Self(rawValue: UInt8(TB_PKT_INPUT_CONTROL))
-    static let volume = Self(rawValue: UInt8(TB_PKT_VOLUME))
-    static let keyboardEvent = Self(rawValue: UInt8(TB_PKT_KEYBOARD_EVENT))
-    static let micControl = Self(rawValue: UInt8(TB_PKT_MIC_CONTROL))
-    static let micFrame = Self(rawValue: UInt8(TB_PKT_MIC_FRAME))
-    static let cameraControl = Self(rawValue: UInt8(TB_PKT_CAMERA_CONTROL))
-    static let cameraFrame = Self(rawValue: UInt8(TB_PKT_CAMERA_FRAME))
-    static let probe = Self(rawValue: UInt8(TB_PKT_PROBE))
-    static let probeAck = Self(rawValue: UInt8(TB_PKT_PROBE_ACK))
-    static let videoSlice = Self(rawValue: UInt8(TB_PKT_VIDEO_SLICE))
-    static let cursorImage = Self(rawValue: UInt8(TB_PKT_CURSOR_IMAGE))
-}
 
 enum MacReceiverCodec: String, Sendable {
     case h264
@@ -76,122 +49,6 @@ enum MacReceiverCodec: String, Sendable {
         case .h264: return 4096
         case .hevc: return 8192
         }
-    }
-}
-
-enum MacReceiverWire {
-    static let headerSize = Int(TB_HDR_BYTES)
-    /// The receiver rejects packets above 64 MiB (net.c).
-    static let maximumPacketLength = 64 * 1024 * 1024
-
-    static func packet(_ type: MacReceiverPacketType, _ payload: Data) -> Data {
-        var data = Data(capacity: headerSize + payload.count)
-        appendUInt32BE(&data, UInt32(payload.count + 1))
-        data.append(type.rawValue)
-        data.append(payload)
-        return data
-    }
-
-    static func jsonPacket(_ type: MacReceiverPacketType, _ object: [String: Any]) -> Data {
-        let payload = (try? JSONSerialization.data(
-            withJSONObject: object,
-            options: [.sortedKeys]
-        )) ?? Data("{}".utf8)
-        return packet(type, payload)
-    }
-
-    static func parameterSetsPacket(codec: MacReceiverCodec, sets: [Data]) -> Data {
-        var payload = Data()
-        payload.append(codec.marker)
-        payload.append(UInt8(min(sets.count, 255)))
-        for set in sets.prefix(255) {
-            appendUInt32BE(&payload, UInt32(set.count))
-            payload.append(set)
-        }
-        return packet(.paramSets, payload)
-    }
-
-    static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
-        data.append(UInt8(truncatingIfNeeded: value >> 24))
-        data.append(UInt8(truncatingIfNeeded: value >> 16))
-        data.append(UInt8(truncatingIfNeeded: value >> 8))
-        data.append(UInt8(truncatingIfNeeded: value))
-    }
-
-    static func readUInt32BE(_ bytes: [UInt8], offset: Int = 0) -> UInt32 {
-        (UInt32(bytes[offset]) << 24)
-            | (UInt32(bytes[offset + 1]) << 16)
-            | (UInt32(bytes[offset + 2]) << 8)
-            | UInt32(bytes[offset + 3])
-    }
-
-    static func keyboardPayload(_ payload: Data) -> (action: UInt8, key: CGKeyCode, modifiers: UInt8)? {
-        // [action, key, modifiers]. Up, down, repeat and release all carry a
-        // virtual key code; media down (4) and up (5) carry an NX_KEYTYPE.
-        guard payload.count == 3 else { return nil }
-        let bytes = Array(payload)
-        guard bytes[0] <= IDS_MEDIA_UP, bytes[1] <= 127, bytes[2] <= 31 else { return nil }
-        return (bytes[0], CGKeyCode(bytes[1]), bytes[2])
-    }
-
-    static func keyboardSelfTest() -> Bool {
-        // Matches the Receiver's TB_PKT_KEYBOARD_EVENT packet for Shift+A.
-        let packet = Data([0, 0, 0, 4, 0x39, 1, 0, 1])
-        var encoded = [UInt8](repeating: 0, count: 12)
-        let size = ids_keyboard_packet(&encoded, UInt8(IDS_KEY_DOWN), 0, 1, 0)
-        guard Data(encoded.prefix(size)) == packet,
-              ids_keyboard_packet(&encoded, UInt8(IDS_KEY_DOWN), 0, 1, 0x01020304) == 12,
-              Data(encoded) == Data([0, 0, 0, 8, 0x39, 1, 0, 1, 1, 2, 3, 4]),
-              self.packet(.keyboardEvent, Data([1, 0, 1])) == packet,
-              let key = keyboardPayload(packet.dropFirst(headerSize)),
-              key.action == 1, key.key == 0, key.modifiers == 1 else { return false }
-        return keyboardPayload(Data([1, 0])) == nil
-            && keyboardPayload(Data([4, 0, 0]))?.action == 4
-            && keyboardPayload(Data([6, 0, 0])) == nil
-            && keyboardPayload(Data([1, 128, 0])) == nil
-            && keyboardPayload(Data([1, 0, 32])) == nil
-    }
-}
-
-/// The receiver's DISPLAY_PROFILE JSON (send_display_profile in main.c).
-struct MacReceiverDisplayProfile: Decodable, Equatable, Sendable {
-    var receiverName: String?
-    var panelWidth: Int
-    var panelHeight: Int
-    var modeWidth: Int?
-    var modeHeight: Int?
-    var hiDPI: Bool?
-    var captureWidth: Int?
-    var captureHeight: Int?
-    var supportsHEVCDecode: Bool?
-    var supportsHEVCSoftwareDecode: Bool?
-    var supportsKeyboard: Bool?
-    var supportsAudio: Bool?
-    var supportsCursorImage: Bool?
-    var supportsSequencedAudio: Bool?
-    var supportsProbes: Bool?
-    var supportsVideoSlices: Bool?
-    var supportsMicrophone: Bool?
-    var supportsCamera: Bool?
-
-    /// Logical (points) size for the virtual display. A Retina receiver
-    /// reports its current HiDPI mode; a non-Retina one reports raw pixels,
-    /// which become a 1x-looking logical size backed by a 2x canvas.
-    var logicalSize: (width: Int, height: Int) {
-        if hiDPI == true, let modeWidth, let modeHeight, modeWidth > 0, modeHeight > 0 {
-            return (modeWidth, modeHeight)
-        }
-        if panelWidth > 3840 {
-            return (panelWidth / 2, panelHeight / 2)
-        }
-        return (panelWidth, panelHeight)
-    }
-
-    /// Pixel size the receiver wants frames in.
-    var capturePixels: (width: Int, height: Int) {
-        let width = (captureWidth ?? 0) > 0 ? captureWidth! : panelWidth
-        let height = (captureHeight ?? 0) > 0 ? captureHeight! : panelHeight
-        return (width, height)
     }
 }
 
@@ -272,10 +129,10 @@ enum MacReceiverStreamPlan {
             modeHeight: 1440,
             hiDPI: false
         )
-        let packet = MacReceiverWire.parameterSetsPacket(
+        let packet = MacReceiverOutbound.parameterSets(
             codec: .hevc,
             sets: [Data([1, 2]), Data([3])]
-        )
+        ).packet
         return fiveK == (4096, 2304)
             && fiveKHEVC == (5120, 2880)
             && odd == (2878, 1798)
@@ -554,18 +411,16 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         }
 
         for _ in 0..<16 {
-            let (type, payload) = try readPacket()
-            guard type == MacReceiverPacketType.displayProfile.rawValue else {
-                continue
-            }
-            do {
-                let profile = try JSONDecoder().decode(MacReceiverDisplayProfile.self, from: payload)
+            switch try readMessage() {
+            case .displayProfile(let profile):
                 sequencedAudio = profile.supportsSequencedAudio == true
                 supportsProbes = profile.supportsProbes == true
                 supportsSlices = profile.supportsVideoSlices == true
                 return profile
-            } catch {
+            case .malformedDisplayProfile(let error):
                 throw IDisplayCaptureError("invalid display profile: \(error)")
+            default:
+                continue
             }
         }
         throw IDisplayCaptureError("receiver sent no display profile")
@@ -575,34 +430,32 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         let thread = Thread { [self] in
             while !isClosed {
                 do {
-                    let (type, payload) = try readPacket()
-                    if type == MacReceiverPacketType.keyboardEvent.rawValue {
-                        if supportsProbes, payload.count == 7 {
-                            if keyboard.receive(Data(payload.prefix(3))) {
-                                var ack = Data([type])
-                                ack.append(payload.suffix(4))
-                                enqueueRealtime(.probeAck, MacReceiverWire.packet(.probeAck, ack))
-                            }
-                        } else {
-                            _ = keyboard.receive(payload)
+                    switch try readMessage() {
+                    case .keyboard(let event, let stamp):
+                        // Only a key that took effect is acknowledged.
+                        if keyboard.receive(event), let stamp {
+                            enqueueRealtime(.keyboardAck(
+                                MacReceiverOutbound.probeAck(target: .keyboardEvent, stamp: stamp).packet
+                            ))
                         }
-                    } else if type == TB_PKT_REQUEST_KEYFRAME && payload.isEmpty {
+                    case .keyframeRequest:
                         lock.lock()
                         receiverNeedsKeyframe = true
                         lock.unlock()
-                    } else if type == MacReceiverPacketType.probeAck.rawValue {
-                        recordProbe(payload)
-                    } else if type == MacReceiverPacketType.micFrame.rawValue {
+                    case .probeAck(let target, let stamp):
+                        recordProbe(target: target, stamp: stamp)
+                    case .micFrame(let pcm):
                         lock.lock()
                         let sink = microphone
                         lock.unlock()
-                        sink?.write(s16: payload)
-                    } else if type == MacReceiverPacketType.cameraFrame.rawValue,
-                              !payload.isEmpty, payload.count <= Int(TB_CAMERA_FRAME_MAX) {
+                        sink?.write(s16: pcm)
+                    case .cameraFrame(let jpeg):
                         lock.lock()
                         let sink = camera
                         lock.unlock()
-                        sink?.send(payload)
+                        sink?.send(jpeg)
+                    case .displayProfile, .malformedDisplayProfile, .ignored:
+                        break
                     }
                 } catch {
                     fail("receiver closed the connection: \(error)")
@@ -619,7 +472,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let millis = Int(Date().timeIntervalSince1970 * 1000)
-            self.enqueueRealtime(.heartbeat, MacReceiverWire.jsonPacket(.heartbeat, ["timestamp": millis]))
+            self.enqueueRealtime(.heartbeat(MacReceiverOutbound.heartbeat(milliseconds: millis).packet))
         }
         timer.resume()
         heartbeat = timer
@@ -637,7 +490,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         return closed
     }
 
-    func send(_ packet: Data) {
+    /// Queues a message behind whatever the writer already holds. Encoding
+    /// happens here, on the caller's thread.
+    func send(_ message: MacReceiverOutbound) {
+        let packet = message.packet
         sendQueue.async { [self] in
             writeNow(packet)
         }
@@ -652,48 +508,51 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         guard supportsProbes else { return nil }
         let stamp = ids_probe_start(&probes[type.rawValue, default: ids_latency()], Self.monotonicMilliseconds)
         guard stamp != 0 else { return nil }
-        var payload = Data([type.rawValue])
-        MacReceiverWire.appendUInt32BE(&payload, stamp)
-        return MacReceiverWire.packet(.probe, payload)
+        return MacReceiverOutbound.probe(target: type, stamp: stamp).packet
     }
 
-    private func recordProbe(_ payload: Data) {
-        guard payload.count == 5 else { return }
-        let bytes = Array(payload)
+    private func recordProbe(target: UInt8, stamp: UInt32) {
         lock.lock()
         defer { lock.unlock() }
-        guard var probe = probes[bytes[0]],
-              ids_probe_echo(&probe, MacReceiverWire.readUInt32BE(bytes, offset: 1), Self.monotonicMilliseconds) != 0 else { return }
-        probes[bytes[0]] = probe
+        guard var probe = probes[target],
+              ids_probe_echo(&probe, stamp, Self.monotonicMilliseconds) != 0 else { return }
+        probes[target] = probe
         if probe.acknowledged == 1 || probe.acknowledged % 20 == 0 {
-            let name = bytes[0] == MacReceiverPacketType.frame.rawValue ? "video" :
-                (bytes[0] == MacReceiverPacketType.cursor.rawValue ? "pointer" : "audio")
+            let name = target == MacReceiverPacketType.frame.rawValue ? "video" :
+                (target == MacReceiverPacketType.cursor.rawValue ? "pointer" : "audio")
             print("iDisplay effect+ack \(name): p50=\(ids_probe_percentile(&probe, 50)) ms " +
                   "p95=\(ids_probe_percentile(&probe, 95)) ms samples=\(probe.acknowledged)/\(probe.offered)")
         }
     }
 
-    func sendCursor(_ packet: Data) {
-        enqueueRealtime(.cursor, packet)
+    func sendCursor(_ state: HelperCursorRelay.State) {
+        enqueueRealtime(.cursor(MacReceiverOutbound.cursor(state).packet))
     }
 
-    private func enqueueRealtime(_ type: MacReceiverPacketType, _ packet: Data) {
+    /// What the realtime queue accepts. Cursor, keyboard ack and heartbeat
+    /// arrive framed and replace an unsent predecessor. PCM arrives raw,
+    /// because the queue assigns its sequence number.
+    private enum RealtimeItem {
+        case cursor(Data)
+        case keyboardAck(Data)
+        case heartbeat(Data)
+        case pcm(Data)
+    }
+
+    private func enqueueRealtime(_ item: RealtimeItem) {
         lock.lock()
         guard !closed, failure == nil else { lock.unlock(); return }
-        switch type.rawValue {
-        case MacReceiverPacketType.cursor.rawValue:
+        switch item {
+        case .cursor(let packet):
             let marker = probeMarker(.cursor)
             realtime.cursor = marker.map { $0 + packet } ?? packet
-        case MacReceiverPacketType.audioFrame.rawValue:
+        case .pcm(let pcm):
             let marker = probeMarker(.audioFrame)
-            realtime.addPCM(packet, sequenced: sequencedAudio, marker: marker)
-        case MacReceiverPacketType.heartbeat.rawValue:
+            realtime.addPCM(pcm, sequenced: sequencedAudio, marker: marker)
+        case .heartbeat(let packet):
             realtime.heartbeat = packet
-        case MacReceiverPacketType.probeAck.rawValue:
+        case .keyboardAck(let packet):
             realtime.keyboardAck = packet
-        default:
-            lock.unlock()
-            return
         }
         let schedule = !realtimeScheduled
         realtimeScheduled = true
@@ -717,11 +576,13 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         for packet in batch { writeNow(packet) }
     }
 
-    /// Queues an encoded video packet. Returns false when the link is
-    /// already behind; the caller must then restart from a keyframe.
-    func sendVideo(_ packets: [Data]) -> Bool {
+    /// Queues one encoded frame. Returns false when the link is already
+    /// behind; the caller must then restart from a keyframe.
+    func sendVideo(_ output: MacReceiverEncoder.Output) -> Bool {
         lock.lock()
-        let waitingForKeyframe = receiverNeedsKeyframe && packets.first?.dropFirst(4).first != MacReceiverPacketType.paramSets.rawValue
+        // Parameter sets travel only with a keyframe, so a frame without
+        // them cannot answer the receiver's keyframe request.
+        let waitingForKeyframe = receiverNeedsKeyframe && output.parameterSets == nil
         if closed || failure != nil || waitingForKeyframe || queuedVideoPackets >= Self.maximumQueuedVideoPackets {
             videoFramesDropped &+= 1
             lock.unlock()
@@ -733,10 +594,12 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         lock.unlock()
 
         sendQueue.async { [self] in
-            for packet in packets {
-                if packet.count >= 5, packet[4] == MacReceiverPacketType.frame.rawValue, let marker { writeNow(marker) }
-                ReceiverPacketWriter.video(packet, slicing: supportsSlices, write: { writeNow($0) }, flushRealtime: flushRealtime)
+            if let parameterSets = output.parameterSets {
+                ReceiverPacketWriter.video(parameterSets, slicing: supportsSlices, write: { writeNow($0) }, flushRealtime: flushRealtime)
             }
+            // The probe measures the frame, so its marker goes right before it.
+            if let marker { writeNow(marker) }
+            ReceiverPacketWriter.video(output.frame, slicing: supportsSlices, write: { writeNow($0) }, flushRealtime: flushRealtime)
             lock.lock()
             queuedVideoPackets -= 1
             if !closed, failure == nil { videoFramesSent &+= 1 }
@@ -762,8 +625,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     }
 
     /// Sends TEARDOWN (best effort, bounded by SO_SNDTIMEO) and closes.
-    /// `reason` is one of the keys the iDisplay Receiver knows (asleep,
-    /// stopped, quit, capture_failed); it shows a matching message.
+    /// `reason` picks the message the receiver shows afterwards.
     func close(sendTeardown: Bool, reason: String? = nil) {
         lock.lock()
         let wasClosed = closed
@@ -777,10 +639,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         heartbeat?.cancel()
         if sendTeardown {
             sendQueue.sync {
-                writeNow(
-                    MacReceiverWire.jsonPacket(.teardown, ["reason": reason ?? ""]),
-                    ignoreClosed: true
-                )
+                writeNow(MacReceiverOutbound.teardown(reason: reason).packet, ignoreClosed: true)
             }
         }
         shutdown(fd, SHUT_RDWR)
@@ -792,7 +651,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         // The input protocol is for a physically connected receiver.
         let enabled = requested && link == .thunderbolt && CGPreflightPostEventAccess()
         guard keyboard.setEnabled(enabled) else { return }
-        send(MacReceiverWire.jsonPacket(.inputControl, ["mode": enabled ? "keyboardOnly" : "off"]))
+        send(.inputControl(keyboard: enabled))
         print("iDisplay Helper: external keyboard forwarding \(enabled ? "enabled" : "disabled")")
     }
 
@@ -803,7 +662,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         defer { lock.unlock() }
         guard !closed, (relay == nil) != (microphone == nil) else { return }
         microphone = relay
-        send(MacReceiverWire.jsonPacket(.micControl, ["enabled": relay != nil]))
+        send(.micControl(enabled: relay != nil))
         print("iDisplay Helper: receiver microphone \(relay != nil ? "on" : "off")")
     }
 
@@ -814,11 +673,11 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     }
 
     func requestCamera(_ enabled: Bool) {
-        send(MacReceiverWire.packet(.cameraControl, Data([enabled ? 1 : 0])))
+        send(.cameraControl(enabled: enabled))
     }
 
     func sendAudio(pcm: [UInt8], frameCount: Int, ptsNanos: UInt64) {
-        enqueueRealtime(.audioFrame, Data(pcm))
+        enqueueRealtime(.pcm(Data(pcm)))
     }
 
     func setVolume(_ scalar: Float) {
@@ -826,7 +685,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         lastVolume = min(1, max(0, scalar))
         let level = muted ? 0 : min(1, max(0, scalar))
         lock.unlock()
-        send(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
+        send(.volume(level: level))
     }
 
     func setMute(_ isMuted: Bool) {
@@ -835,7 +694,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         let level = isMuted ? 0 : lastVolume
         lock.unlock()
         guard let level else { return }
-        send(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
+        send(.volume(level: level))
     }
 
     // MARK: Private
@@ -899,14 +758,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         return buffer
     }
 
-    private func readPacket() throws -> (UInt8, Data) {
-        let header = try readExactly(MacReceiverWire.headerSize)
-        let length = Int(MacReceiverWire.readUInt32BE(header))
-        guard length >= 1, length <= MacReceiverWire.maximumPacketLength else {
-            throw IDisplayCaptureError("invalid packet length \(length)")
-        }
-        let payload = length > 1 ? try readExactly(length - 1) : []
-        return (header[4], Data(payload))
+    private func readMessage() throws -> MacReceiverInbound {
+        let header = try MacReceiverWire.header(try readExactly(MacReceiverWire.headerSize))
+        let payload = header.payloadLength > 0 ? try readExactly(header.payloadLength) : []
+        return MacReceiverInbound(type: header.type, payload: Data(payload), stampedKeyboard: supportsProbes)
     }
 
     private static func connectedLink(_ fd: Int32) -> IDisplayLinkKind {
@@ -971,8 +826,11 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
 final class MacReceiverEncoder: @unchecked Sendable {
     struct Output {
         let isKeyframe: Bool
-        /// PARAM_SETS (keyframes only) followed by FRAME.
-        let packets: [Data]
+        /// Framed PARAM_SETS packet. Present on keyframes only, and sent
+        /// before `frame`.
+        let parameterSets: Data?
+        /// Framed FRAME packet.
+        let frame: Data
     }
 
     let codec: MacReceiverCodec
@@ -1179,14 +1037,14 @@ final class MacReceiverEncoder: @unchecked Sendable {
             isKeyframe = !notSync
         }
 
-        var packets: [Data] = []
+        var parameterSetsPacket: Data?
         if isKeyframe {
             guard let format = CMSampleBufferGetFormatDescription(sampleBuffer) else {
                 return nil
             }
             let sets = parameterSets(format, codec: codec)
             guard !sets.isEmpty else { return nil }
-            packets.append(MacReceiverWire.parameterSetsPacket(codec: codec, sets: sets))
+            parameterSetsPacket = MacReceiverOutbound.parameterSets(codec: codec, sets: sets).packet
         }
 
         // VideoToolbox already emits AVCC: 4-byte big-endian NAL lengths.
@@ -1201,8 +1059,11 @@ final class MacReceiverEncoder: @unchecked Sendable {
             )
         }
         guard copied == kCMBlockBufferNoErr else { return nil }
-        packets.append(MacReceiverWire.packet(.frame, frame))
-        return Output(isKeyframe: isKeyframe, packets: packets)
+        return Output(
+            isKeyframe: isKeyframe,
+            parameterSets: parameterSetsPacket,
+            frame: MacReceiverOutbound.frame(frame).packet
+        )
     }
 
     private static func parameterSets(_ format: CMFormatDescription, codec: MacReceiverCodec) -> [Data] {

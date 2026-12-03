@@ -345,17 +345,15 @@ func runMacReceiverSession(
 
     // 4. HELLO tells the receiver what is coming; it shows it on its idle
     //    screen and in its status line.
-    connection.send(MacReceiverWire.jsonPacket(.hello, [
-        "senderName": Host.current().localizedName ?? "Mac",
-        "uiLanguage": String((Locale.preferredLanguages.first ?? "en").prefix(2)),
-        "capturePreset": "iDisplay",
-        "supportsProbes": profile.supportsProbes == true,
-        "supportsKeyframeRequest": true,
-        "captureSource": IDisplayNativeDisplay.isMirrored(captureDisplayID) ? "mirror" : "extended",
-        "codec": codec.rawValue,
-        "captureWidth": size.width,
-        "captureHeight": size.height,
-    ]))
+    connection.send(.hello(MacReceiverOutbound.Hello(
+        senderName: Host.current().localizedName ?? "Mac",
+        uiLanguage: String((Locale.preferredLanguages.first ?? "en").prefix(2)),
+        supportsProbes: profile.supportsProbes == true,
+        captureSource: IDisplayNativeDisplay.isMirrored(captureDisplayID) ? .mirror : .extended,
+        codec: codec,
+        captureWidth: size.width,
+        captureHeight: size.height
+    )))
 
     func makeEncoder() throws -> MacReceiverEncoder {
         try MacReceiverEncoder(
@@ -364,7 +362,7 @@ func runMacReceiverSession(
             height: size.height,
             bitrate: size.bitrate
         ) { output in
-            connection.sendVideo(output.packets)
+            connection.sendVideo(output)
         }
     }
     let encoderSlot = MacReceiverEncoderSlot(try makeEncoder())
@@ -471,17 +469,9 @@ func runMacReceiverSession(
 
     let cursorRelay = HelperCursorRelay(
         displayID: captureDisplayID,
-        sendImage: profile.supportsCursorImage == true ? { connection.send(MacReceiverWire.packet(.cursorImage, $0)) } : nil
+        sendImage: profile.supportsCursorImage == true ? { connection.send(.cursorImage($0)) } : nil
     ) { state in
-        connection.sendCursor(MacReceiverWire.jsonPacket(.cursor, [
-            "x": state.x,
-            "y": state.y,
-            "width": state.width,
-            "height": state.height,
-            "visible": state.visible,
-            "type": state.type,
-            "large": state.large,
-        ]))
+        connection.sendCursor(state)
     }
     cursorRelay.start()
     defer {

@@ -15,11 +15,8 @@ struct ReceiverRealtimePackets {
     mutating func addPCM(_ pcm: Data, sequenced: Bool, marker: Data?) {
         guard !pcm.isEmpty, pcm.count % 4 == 0 else { return }
         let count = pcm.count / 4
-        var payload = Data()
-        if sequenced { MacReceiverWire.appendUInt32BE(&payload, sequence) }
+        let packet = MacReceiverOutbound.audio(pcm: pcm, sequence: sequenced ? sequence : nil).packet
         sequence &+= 1
-        payload.append(pcm)
-        let packet = MacReceiverWire.packet(sequenced ? .sequencedAudio : .audioFrame, payload)
         while !audio.isEmpty && frames + count > 960 {
             frames -= audio.removeFirst().frames
         }
@@ -46,7 +43,7 @@ enum ReceiverPacketWriter {
         var offset = 0
         while offset < packet.count {
             let end = min(offset + limit, packet.count)
-            write(MacReceiverWire.packet(.videoSlice, packet[offset..<end]))
+            write(MacReceiverOutbound.videoSlice(packet[offset..<end]).packet)
             offset = end
             flushRealtime()
         }
@@ -54,7 +51,7 @@ enum ReceiverPacketWriter {
 
     static func selfTest() -> Bool {
         let limit = Int(IDS_VIDEO_SLICE_SIZE)
-        let video = MacReceiverWire.packet(.frame, Data(repeating: 7, count: limit * 2))
+        let video = MacReceiverOutbound.frame(Data(repeating: 7, count: limit * 2)).packet
         let pointer = MacReceiverWire.packet(.cursor, Data([1]))
         var pending = ReceiverRealtimePackets()
         var sent: [Data] = []

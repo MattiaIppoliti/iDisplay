@@ -19,7 +19,7 @@ final class HelperCursorRelay {
     nonisolated static let unitsPerPoint: CGFloat = 4
 
     private let sendsAppearance: Bool
-    private let sendImage: ((Data) -> Void)?
+    private let sendImage: ((MacReceiverCursorImage) -> Void)?
     private let movement: CursorMovement
     private var appearanceTimer: Timer?
     private var sampledImage: NSImage?
@@ -28,7 +28,7 @@ final class HelperCursorRelay {
     private var large = false
     private var cursorSize: CGFloat = 1
     private var largeCheckedAt = Date.distantPast
-    private var lastImage: Data?
+    private var lastImage: MacReceiverCursorImage?
 
     // Receiver cursor types (display.c): 0 arrow, 1 I-beam, 2 pointing hand,
     // 3 horizontal resize, 4 vertical resize, 6 crosshair.
@@ -48,7 +48,7 @@ final class HelperCursorRelay {
     init(
         displayID: CGDirectDisplayID,
         sendsAppearance: Bool = true,
-        sendImage: ((Data) -> Void)? = nil,
+        sendImage: ((MacReceiverCursorImage) -> Void)? = nil,
         send: @escaping (State) -> Void
     ) {
         self.sendsAppearance = sendsAppearance
@@ -118,15 +118,15 @@ final class HelperCursorRelay {
     /// so the receiver shows the Mac's own pointer, not its built-in shapes.
     private func sendImageIfChanged(_ cursor: NSCursor) {
         guard let sendImage,
-              let payload = Self.imagePayload(cursor, size: cursorSize),
-              payload != lastImage else { return }
-        lastImage = payload
-        sendImage(payload)
+              let image = Self.image(cursor, size: cursorSize),
+              image != lastImage else { return }
+        lastImage = image
+        sendImage(image)
     }
 
-    /// TB_PKT_CURSOR_IMAGE payload: the cursor drawn at Retina scale (times
-    /// the Accessibility pointer size), straight-alpha RGBA, top row first.
-    static func imagePayload(_ cursor: NSCursor, size factor: CGFloat) -> Data? {
+    /// The cursor drawn at Retina scale (times the Accessibility pointer
+    /// size), straight-alpha RGBA, top row first.
+    static func image(_ cursor: NSCursor, size factor: CGFloat) -> MacReceiverCursorImage? {
         let points = cursor.image.size
         guard points.width > 0, points.height > 0 else { return nil }
         let scale = min(2 * factor, 1024 / max(points.width, points.height))
@@ -147,18 +147,6 @@ final class HelperCursorRelay {
         NSGraphicsContext.restoreGraphicsState()
         guard let pixels = context.data else { return nil }
 
-        var payload = Data(capacity: 10 + width * height * 4)
-        for value in [
-            width,
-            height,
-            Int((cursor.hotSpot.x * scale).rounded()),
-            Int((cursor.hotSpot.y * scale).rounded()),
-            // Image pixels per CURSOR position unit, times 100.
-            Int((scale / unitsPerPoint * 100).rounded()),
-        ] {
-            payload.append(UInt8(truncatingIfNeeded: value >> 8))
-            payload.append(UInt8(truncatingIfNeeded: value))
-        }
         let bytes = pixels.bindMemory(to: UInt8.self, capacity: width * height * 4)
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
         for index in stride(from: 0, to: rgba.count, by: 4) {
@@ -169,8 +157,14 @@ final class HelperCursorRelay {
                 rgba[index + channel] = UInt8(min(255, (Int(bytes[index + channel]) * 255 + alpha / 2) / alpha))
             }
         }
-        payload.append(contentsOf: rgba)
-        return payload
+        return MacReceiverCursorImage(
+            width: UInt16(truncatingIfNeeded: width),
+            height: UInt16(truncatingIfNeeded: height),
+            hotSpotX: UInt16(truncatingIfNeeded: Int((cursor.hotSpot.x * scale).rounded())),
+            hotSpotY: UInt16(truncatingIfNeeded: Int((cursor.hotSpot.y * scale).rounded())),
+            pixelsPerUnitTimes100: UInt16(truncatingIfNeeded: Int((scale / unitsPerPoint * 100).rounded())),
+            rgba: rgba
+        )
     }
 
 

@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import IDisplayWire
 
 final class RemoteKeyboard {
     private let lock = NSLock()
@@ -29,23 +28,25 @@ final class RemoteKeyboard {
         releaseKeyboardLocked()
     }
 
-    func receive(_ payload: Data) -> Bool {
-        guard let (action, key, modifiers) = MacReceiverWire.keyboardPayload(payload) else { return false }
+    /// Returns true when the event took effect, which is what a stamped key
+    /// press is acknowledged for.
+    func receive(_ input: MacReceiverKeyEvent) -> Bool {
+        let (action, key, modifiers) = (input.action, input.key, input.modifiers)
         lock.lock()
         defer { lock.unlock() }
         guard enabled else { return false }
-        if action == IDS_KEY_RELEASE_ALL {
+        if action == .releaseAll {
             releaseKeyboardLocked()
             return true
         }
-        if action >= IDS_MEDIA_DOWN {
-            if action == IDS_MEDIA_DOWN { media.insert(key) } else if media.remove(key) == nil { return false }
-            return Self.postMediaKey(Int(key), down: action == IDS_MEDIA_DOWN)
+        if action == .mediaDown || action == .mediaUp {
+            if action == .mediaDown { media.insert(key) } else if media.remove(key) == nil { return false }
+            return Self.postMediaKey(Int(key), down: action == .mediaDown)
         }
-        let down = action != IDS_KEY_UP
+        let down = action != .up
         guard let event = CGEvent(keyboardEventSource: keyboardSource, virtualKey: key, keyDown: down)
         else { return false }
-        if action == IDS_KEY_REPEAT && !pressedKeys.contains(key) { return false }
+        if action == .repeat && !pressedKeys.contains(key) { return false }
         if down {
             pressedKeys.insert(key)
         } else if pressedKeys.remove(key) == nil {
@@ -62,7 +63,7 @@ final class RemoteKeyboard {
         if (0x36...0x3E).contains(key) {
             event.type = .flagsChanged
         }
-        event.setIntegerValueField(.keyboardEventAutorepeat, value: action == IDS_KEY_REPEAT ? 1 : 0)
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: action == .repeat ? 1 : 0)
         event.post(tap: .cghidEventTap)
         return true
     }
