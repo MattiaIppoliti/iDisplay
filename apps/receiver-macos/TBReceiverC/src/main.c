@@ -202,12 +202,18 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
+static void write_be32(uint8_t *dst, uint32_t value) {
+    dst[0] = (uint8_t)((value >> 24) & 0xff);
+    dst[1] = (uint8_t)((value >> 16) & 0xff);
+    dst[2] = (uint8_t)((value >> 8) & 0xff);
+    dst[3] = (uint8_t)(value & 0xff);
+}
+
 static void acknowledge(struct app *a, uint8_t type, uint32_t stamp) {
     if (!stamp) return;
-    uint32_t be = htonl(stamp);
-    uint8_t packet[] = {0, 0, 0, 6, TB_PKT_PROBE_ACK, type, 0, 0, 0, 0};
-    memcpy(packet + 6, &be, 4);
-    tb_return_send(a->outgoing, packet, sizeof(packet));
+    uint8_t payload[5] = {type};
+    write_be32(payload + 1, stamp);
+    tb_return_send(a->outgoing, TB_PKT_PROBE_ACK, payload, sizeof(payload));
 }
 
 static void tb_copy_i18n(char *dest, size_t size, const char *key);
@@ -235,7 +241,6 @@ static int tb_receiver_input_monitoring_trusted(void);
 static int tb_receiver_accessibility_trusted(void);
 static void send_receiver_info(struct app *a);
 static void tb_receiver_apply_input_control_mode(struct app *a, const uint8_t *payload, size_t len);
-static void write_be32(uint8_t *dst, uint32_t value);
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a);
 
 static int tb_receiver_is_valid_language_pref(const char *language_pref) {
@@ -927,13 +932,9 @@ static void tb_audio_close_for_idle(struct app *a) {
 
 static void mic_callback(void *userdata, Uint8 *stream, int len) {
     struct app *a = (struct app *)userdata;
-    uint8_t packet[TB_HDR_BYTES + MIC_PACKET_BYTES];
-    packet[4] = TB_PKT_MIC_FRAME;
     while (len >= 4) {
         int bytes = len < MIC_PACKET_BYTES ? len - len % 4 : MIC_PACKET_BYTES;
-        write_be32(packet, (uint32_t)(bytes + 1));
-        memcpy(packet + TB_HDR_BYTES, stream, (size_t)bytes);
-        if (tb_return_send(a->outgoing, packet, TB_HDR_BYTES + (size_t)bytes) < 0) break;
+        if (tb_return_send(a->outgoing, TB_PKT_MIC_FRAME, stream, (size_t)bytes) < 0) break;
         stream += bytes;
         len -= bytes;
     }
@@ -1240,8 +1241,7 @@ static void on_sliced_video(uint8_t type, const uint8_t *payload, size_t len, vo
     if (result > 0 && a->reader_can_request_keyframe) {
         uint64_t now = now_ms();
         if (!a->last_keyframe_request_ms || now - a->last_keyframe_request_ms >= 200) {
-            uint8_t request[] = {0, 0, 0, 1, TB_PKT_REQUEST_KEYFRAME};
-            tb_return_send(a->outgoing, request, sizeof(request));
+            tb_return_send(a->outgoing, TB_PKT_REQUEST_KEYFRAME, NULL, 0);
             a->last_keyframe_request_ms = now;
         }
     }
@@ -1314,13 +1314,6 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
     }
 }
 
-static void write_be32(uint8_t *dst, uint32_t value) {
-    dst[0] = (uint8_t)((value >> 24) & 0xff);
-    dst[1] = (uint8_t)((value >> 16) & 0xff);
-    dst[2] = (uint8_t)((value >> 8) & 0xff);
-    dst[3] = (uint8_t)(value & 0xff);
-}
-
 static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip) {
     struct sockaddr_in local, peer;
     socklen_t local_size = sizeof(local), peer_size = sizeof(peer);
@@ -1338,8 +1331,12 @@ static void tb_receiver_send_keyboard_packet(struct app *a, uint8_t action,
     if (a->client_fd < 0 || a->close_requested) return;
     uint8_t packet[12];
     uint32_t stamp = a->probes_enabled ? ids_probe_start(&a->keyboard_latency, (uint32_t)now_ms()) : 0;
+    /* The keyboard layout is shared with the sender's decoder, which builds
+     * the whole packet; the link adds its own header, so pass the payload. */
     size_t size = ids_keyboard_packet(packet, action, (uint8_t)key, modifiers, stamp);
-    if (tb_return_send(a->outgoing, packet, size) < 0) a->close_requested = 1;
+    if (tb_return_send(a->outgoing, packet[4], packet + TB_HDR_BYTES, size - TB_HDR_BYTES) < 0) {
+        a->close_requested = 1;
+    }
 }
 
 static uint8_t tb_receiver_keyboard_modifiers(CGEventFlags flags) {
@@ -1529,11 +1526,7 @@ static void tb_receiver_send_display_tweaks_if_changed(struct app *a) {
                        tone ? "true" : "false");
     if (len <= 0 || (size_t)len >= sizeof(json)) return;
 
-    uint8_t pkt[4 + 1 + sizeof(json)];
-    write_be32(pkt, (uint32_t)(1 + len));
-    pkt[4] = TB_PKT_DISPLAY_TWEAKS;
-    memcpy(pkt + 5, json, (size_t)len);
-    (void)tb_return_send(a->outgoing, pkt, 5 + (size_t)len);
+    (void)tb_return_send(a->outgoing, TB_PKT_DISPLAY_TWEAKS, json, (size_t)len);
 }
 
 static void send_receiver_info(struct app *a) {
@@ -1590,21 +1583,12 @@ static void send_receiver_info(struct app *a) {
         !a->monitor_only && a->client_on_thunderbolt ? "true" : "false");
     if (json_len <= 0 || (size_t)json_len >= sizeof(json)) return;
 
-    const size_t packet_len = 4 + 1 + (size_t)json_len;
-    uint8_t *pkt = (uint8_t *)calloc(1, packet_len);
-    if (!pkt) return;
-
-    write_be32(pkt, (uint32_t)(1 + json_len));
-    pkt[4] = TB_PKT_DISPLAY_PROFILE;
-    memcpy(pkt + 5, json, (size_t)json_len);
-
-    if (tb_return_send(a->outgoing, pkt, packet_len) == 0) {
+    if (tb_return_send(a->outgoing, TB_PKT_DISPLAY_PROFILE, json, (size_t)json_len) == 0) {
         fprintf(stderr,
                 "[main] sent display profile: panel=%ux%u mode=%ux%u hidpi=%d name=%s\n",
                 profile.panel_w, profile.panel_h, profile.mode_w, profile.mode_h,
                 profile.hi_dpi, info.name);
     }
-    free(pkt);
 }
 
 static void close_client(struct app *a) {

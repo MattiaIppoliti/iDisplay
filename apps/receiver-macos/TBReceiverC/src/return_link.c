@@ -1,5 +1,6 @@
 #include "return_link.h"
 #include "proto.h"
+#include "return_outbox.h"
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -8,20 +9,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-struct message { size_t size; uint8_t bytes[4096]; };
-struct fifo {
-    struct message *items;
-    unsigned capacity, head, count;
-};
 struct tb_return_link {
     int fd, stopped;
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t ready;
-    struct message commands[32], audio[4];
-    struct fifo control, microphone;
-    uint8_t *camera;
-    size_t camera_size;
+    struct tb_outbox outbox;
 };
 
 static int write_message(int fd, const uint8_t *bytes, size_t size) {
@@ -40,27 +33,16 @@ static int write_message(int fd, const uint8_t *bytes, size_t size) {
 
 static void *writer(void *arg) {
     struct tb_return_link *l = arg;
+    struct tb_return_message m;
     pthread_mutex_lock(&l->mutex);
     while (!l->stopped) {
-        struct fifo *q = l->control.count ? &l->control : &l->microphone;
-        struct message m;
         uint8_t *camera = NULL;
-        size_t size;
-        if (q->count) {
-            m = q->items[q->head];
-            q->head = (q->head + 1) % q->capacity;
-            q->count--;
-            size = m.size;
-        } else if (l->camera) {
-            camera = l->camera;
-            size = l->camera_size;
-            l->camera = NULL;
-        } else {
+        if (!tb_outbox_pop(&l->outbox, &m, &camera)) {
             pthread_cond_wait(&l->ready, &l->mutex);
             continue;
         }
         pthread_mutex_unlock(&l->mutex);
-        int failed = write_message(l->fd, camera ? camera : m.bytes, size);
+        int failed = write_message(l->fd, camera ? camera : m.bytes, m.size);
         free(camera);
         pthread_mutex_lock(&l->mutex);
         if (failed) {
@@ -76,8 +58,6 @@ struct tb_return_link *tb_return_start(int fd) {
     struct tb_return_link *l = calloc(1, sizeof(*l));
     if (!l) return NULL;
     l->fd = fd;
-    l->control = (struct fifo){ .items = l->commands, .capacity = 32 };
-    l->microphone = (struct fifo){ .items = l->audio, .capacity = 4 };
     if (pthread_mutex_init(&l->mutex, NULL)) goto free_link;
     if (pthread_cond_init(&l->ready, NULL)) goto free_mutex;
     if (pthread_create(&l->thread, NULL, writer, l)) goto free_condition;
@@ -99,7 +79,7 @@ void tb_return_stop(struct tb_return_link *l) {
     pthread_cond_signal(&l->ready);
     pthread_mutex_unlock(&l->mutex);
     pthread_join(l->thread, NULL);
-    free(l->camera);
+    tb_outbox_set_camera(&l->outbox, NULL, 0);
     pthread_cond_destroy(&l->ready);
     pthread_mutex_destroy(&l->mutex);
     free(l);
@@ -109,17 +89,10 @@ void tb_return_send_camera(struct tb_return_link *l, const uint8_t *jpeg, size_t
     if (!l || !size || size > TB_CAMERA_FRAME_MAX) return;
     uint8_t *packet = malloc(TB_HDR_BYTES + size);
     if (!packet) return;
-    size_t payload = size + 1;
-    packet[0] = 0;
-    packet[1] = (uint8_t)(payload >> 16);
-    packet[2] = (uint8_t)(payload >> 8);
-    packet[3] = (uint8_t)payload;
-    packet[4] = TB_PKT_CAMERA_FRAME;
+    tb_frame_header(packet, TB_PKT_CAMERA_FRAME, size);
     memcpy(packet + TB_HDR_BYTES, jpeg, size);
     pthread_mutex_lock(&l->mutex);
-    free(l->camera);
-    l->camera = packet;
-    l->camera_size = TB_HDR_BYTES + size;
+    tb_outbox_set_camera(&l->outbox, packet, TB_HDR_BYTES + size);
     pthread_cond_signal(&l->ready);
     pthread_mutex_unlock(&l->mutex);
 }
@@ -127,29 +100,24 @@ void tb_return_send_camera(struct tb_return_link *l, const uint8_t *jpeg, size_t
 void tb_return_clear_camera(struct tb_return_link *l) {
     if (!l) return;
     pthread_mutex_lock(&l->mutex);
-    free(l->camera);
-    l->camera = NULL;
+    tb_outbox_set_camera(&l->outbox, NULL, 0);
     pthread_mutex_unlock(&l->mutex);
 }
 
-int tb_return_send(struct tb_return_link *l, const uint8_t *packet, size_t size) {
-    if (!l || size < TB_HDR_BYTES || size > sizeof(l->commands[0].bytes)) return -1;
+int tb_return_send(struct tb_return_link *l, uint8_t type, const void *payload, size_t size) {
+    if (!l) return -1;
     pthread_mutex_lock(&l->mutex);
-    struct fifo *q = packet[4] == TB_PKT_MIC_FRAME ? &l->microphone : &l->control;
-    if (q->count == q->capacity && q == &l->microphone) {
-        q->head = (q->head + 1) % q->capacity;
-        q->count--;
+    enum tb_outbox_result result = tb_outbox_push(&l->outbox, type, payload, size);
+    if (result == TB_OUTBOX_TOO_LARGE) {
+        pthread_mutex_unlock(&l->mutex);
+        return -1;
     }
-    if (q->count == q->capacity || l->stopped) {
+    if (result == TB_OUTBOX_FULL || l->stopped) {
         /* Losing a key-up would leave the sender in the wrong state. */
         shutdown(l->fd, SHUT_RDWR);
         pthread_mutex_unlock(&l->mutex);
         return -1;
     }
-    struct message *m = &q->items[(q->head + q->count) % q->capacity];
-    memcpy(m->bytes, packet, size);
-    m->size = size;
-    q->count++;
     pthread_cond_signal(&l->ready);
     pthread_mutex_unlock(&l->mutex);
     return 0;

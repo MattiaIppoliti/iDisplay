@@ -65,7 +65,7 @@ $(BIN): $(OBJ) $(CONFIG)
 	$(CC) $(CFLAGS) -MMD -MP -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_video_backpressure
+	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_return_link test_video_backpressure
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -99,6 +99,9 @@ test_stop_reason: tests/test_stop_reason.c src/stop_reason.h
 
 src/main.o: src/stop_reason.h
 
+test_return_link: tests/test_return_link.c src/return_link.c src/return_link.h src/return_outbox.h src/proto.h
+	$(CC) $(TEST_CFLAGS) -pthread -Isrc tests/test_return_link.c src/return_link.c -o $@
+
 test_realtime: tests/test_realtime.c src/keyboard_capture.h ../../shared-c/playout.h ../../helper-macos/Sources/IDisplayWire/include/LatencyProbe.h
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_realtime.c -o $@
 
@@ -112,7 +115,7 @@ test-video-backpressure: test_video_backpressure
 	./test_video_backpressure
 endif
 
-test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime
+test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime test_return_link
 	./$(TEST_BIN)
 	./$(TEST_INPUT_QUEUE_BIN)
 	./$(TEST_IDLE_WATCHDOG_BIN)
@@ -120,6 +123,7 @@ test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEI
 	./test_parser_yield
 	./test_stop_reason
 	./test_realtime
+	./test_return_link
 
 # AppKit lifecycle coverage requires a logged-in macOS GUI session.
 test_monitor_shield: tests/test_monitor_shield.m src/tb_gesture_bridge.m src/tb_gesture_bridge.h
