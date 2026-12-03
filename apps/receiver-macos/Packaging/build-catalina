@@ -1,0 +1,53 @@
+#!/bin/bash
+set -euo pipefail
+
+receiver="$(cd "$(dirname "$0")/.." && pwd)"
+command -v dylibbundler >/dev/null
+command -v pkgconf >/dev/null
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+prefix="$work/prefix"
+notices="$work/licenses"
+mkdir -p "$notices"
+source_dist="$receiver/dist/intel/sources"
+mkdir -p "$source_dist"
+jobs="$(sysctl -n hw.logicalcpu)"
+export MACOSX_DEPLOYMENT_TARGET=10.15
+export CC="clang -arch x86_64"
+ffmpeg_target=(--arch=x86_64)
+sdl_target=(--host=x86_64-apple-darwin)
+if [[ "$(uname -m)" != x86_64 ]]; then
+    ffmpeg_target+=(--enable-cross-compile --target-os=darwin)
+    sdl_target+=(--build=aarch64-apple-darwin)
+fi
+
+git clone --quiet --depth 1 --branch n7.1.2 https://github.com/FFmpeg/FFmpeg.git "$work/ffmpeg"
+git -C "$work/ffmpeg" rev-parse --verify HEAD | grep -Fx f893221c8d89cb798b829bebe71d55e1a3f242fd
+install -m644 "$work/ffmpeg/COPYING.LGPLv2.1" "$notices/FFmpeg-LGPL-2.1.txt"
+git -C "$work/ffmpeg" archive --format=tar --prefix=ffmpeg-7.1.2/ HEAD | gzip -n > "$source_dist/ffmpeg-7.1.2.tar.gz"
+(
+    cd "$work/ffmpeg"
+    ./configure "${ffmpeg_target[@]}" --cc="$CC" --ld="$CC" --prefix="$prefix" --enable-shared --disable-static \
+        --disable-autodetect --disable-doc --disable-programs --disable-everything \
+        --disable-avformat --disable-avdevice --disable-avfilter --disable-swresample \
+        --disable-postproc --disable-x86asm --enable-swscale --enable-videotoolbox \
+        --enable-decoder=h264,hevc --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox
+    make -j"$jobs" install
+)
+
+git clone --quiet --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$work/sdl"
+git -C "$work/sdl" rev-parse --verify HEAD | grep -Fx 5d249570393f7a37e037abf22cd6012a4cc56a71
+install -m644 "$work/sdl/LICENSE.txt" "$notices/SDL2-LICENSE.txt"
+git -C "$work/sdl" archive --format=tar --prefix=SDL2-2.32.10/ HEAD | gzip -n > "$source_dist/SDL2-2.32.10.tar.gz"
+(
+    cd "$work/sdl"
+    ./configure "${sdl_target[@]}" --prefix="$prefix" --disable-static --enable-shared
+    make -j"$jobs" install
+)
+
+export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
+export PKG_CONFIG_PATH=''
+make -C "$receiver" -j"$jobs" app CC="$CC" \
+    BUNDLE_LIBRARY_PATH="$prefix/lib" BUNDLE_NOTICES_DIR="$notices" RECEIVER_ARCH=x86_64 RECEIVER_MAX_MIN_OS=10.15 \
+    DIST="$receiver/dist/intel"

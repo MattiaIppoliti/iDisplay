@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euo pipefail
+
+contents="$1/Contents"
+binary="$contents/MacOS/tbreceiver"
+arch="$(/usr/bin/lipo -archs "$binary")"
+expected="${RECEIVER_ARCH:-$(uname -m)}"
+[[ "$arch" == "$expected" ]] || {
+    echo "Expected $expected receiver, found $arch" >&2
+    exit 1
+}
+
+bundle_versions() {
+    for library in "$binary" "$contents"/Frameworks/*.dylib; do
+        [[ "$(/usr/bin/lipo -archs "$library")" == "$arch" ]] || {
+            echo "Architecture mismatch: $library" >&2
+            exit 1
+        }
+        version="$(/usr/bin/xcrun vtool -show-build "$library" | awk '
+            $1 == "minos" || $1 == "version" { print $2; exit }
+        ')"
+        [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || {
+            echo "Missing macOS deployment target: $library" >&2
+            exit 1
+        }
+        while IFS= read -r dependency; do
+            case "$dependency" in
+                /usr/lib/*|/System/Library/*) ;;
+                @executable_path/../Frameworks/*)
+                    [[ -f "$contents/Frameworks/${dependency##*/}" ]] || {
+                        echo "Missing bundled dependency: $dependency" >&2
+                        exit 1
+                    }
+                    ;;
+                *)
+                    echo "Unresolved dependency in $library: $dependency" >&2
+                    exit 1
+                    ;;
+            esac
+        done < <(/usr/bin/otool -L "$library" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*/\1/p')
+        printf '%s\n' "$version"
+    done
+}
+minimum="$(bundle_versions | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
+if [[ -n "${RECEIVER_MAX_MIN_OS:-}" ]] &&
+   ! awk -v actual="$minimum" -v limit="$RECEIVER_MAX_MIN_OS" 'BEGIN {
+       split(actual, a, "."); split(limit, b, ".");
+       for (i = 1; i <= 3; i++) {
+           if (a[i] + 0 > b[i] + 0) exit 1;
+           if (a[i] + 0 < b[i] + 0) exit 0;
+       }
+   }'; then
+    echo "Bundle requires macOS $minimum, expected support for macOS $RECEIVER_MAX_MIN_OS" >&2
+    exit 1
+fi
+/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $minimum" "$contents/Info.plist"
+printf 'Verified %s bundle, macOS %s or newer\n' "$arch" "$minimum"

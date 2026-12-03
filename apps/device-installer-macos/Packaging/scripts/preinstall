@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+target_volume="${3:-/}"
+controller="$target_volume/Applications/iDisplay.app"
+uninstaller="$target_volume/Applications/Utilities/iDisplay/Remove iDisplay.app"
+audio_driver="$target_volume/Library/Audio/Plug-Ins/HAL/iDisplayAudio.driver"
+
+bundle_id() {
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+remove_expected_bundle() {
+    path="$1"
+    expected_id="$2"
+
+    [ -e "$path" ] || return 0
+
+    actual_id="$(bundle_id "$path")"
+    legacy_id="${3:-}"
+    if [ -n "$legacy_id" ] && [ "$actual_id" = "$legacy_id" ] &&
+       [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$path/Contents/Info.plist" 2>/dev/null || true)" = "$4" ]; then
+        actual_id="$expected_id"
+    fi
+    if [ "$actual_id" != "$expected_id" ]; then
+        echo "iDisplay: refusing to replace unexpected bundle at $path (bundle id: ${actual_id:-missing})" >&2
+        exit 1
+    fi
+
+    /bin/rm -rf "$path"
+}
+
+if [ "$target_volume" = "/" ]; then
+    /usr/bin/pkill -TERM -x idisplay-controller 2>/dev/null || true
+    /usr/bin/pkill -TERM -x idisplay-helper 2>/dev/null || true
+    /bin/sleep 1
+fi
+
+remove_expected_bundle "$controller" "com.mattiaippoliti.idisplay.controller" "com.monitorOS.controller" "iDisplay"
+remove_expected_bundle "$audio_driver" "com.mattiaippoliti.idisplay.audio"
+remove_expected_bundle "$uninstaller" "com.mattiaippoliti.idisplay.uninstaller" "com.monitorOS.uninstaller" "Remove iDisplay"
+
+exit 0

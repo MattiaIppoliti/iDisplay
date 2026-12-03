@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>iDisplay</string>
+    <key>CFBundleExecutable</key>
+    <string>idisplay-controller</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.mattiaippoliti.idisplay.controller</string>
+    <key>CFBundleIconFile</key>
+    <string>iDisplay.icns</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>iDisplay</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_idisplay-5k._tcp</string>
+        <string>_idisplay-rx._tcp</string>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>iDisplay finds your iMac or iDisplay Receiver over Thunderbolt, USB or the local network and streams your display to it.</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
