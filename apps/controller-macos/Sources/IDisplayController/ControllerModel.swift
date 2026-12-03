@@ -13,6 +13,8 @@ final class ControllerModel: ObservableObject {
     @Published private(set) var status: IDisplaySessionStatus?
     @Published private(set) var helperIsRunning = false
     @Published private(set) var canCaptureScreen = false
+    /// Accessibility access, which the external keyboard needs to type on this Mac.
+    @Published private(set) var canPostEvents = false
     @Published private(set) var exportingDiagnostics = false
 
     let store: IDisplaySharedStore
@@ -56,11 +58,13 @@ final class ControllerModel: ObservableObject {
         }
         let loaded = store.loadSettings()
         let capture = CGPreflightScreenCaptureAccess()
+        let postEvents = CGPreflightPostEventAccess()
 
         if helperIsRunning != running { helperIsRunning = running }
         if status != next { status = next }
         if settings != loaded { settings = loaded }
         if canCaptureScreen != capture { canCaptureScreen = capture }
+        if canPostEvents != postEvents { canPostEvents = postEvents }
     }
 
     var isStreaming: Bool {
@@ -95,6 +99,20 @@ final class ControllerModel: ObservableObject {
         update { $0.streamingEnabled.toggle() }
     }
 
+    /// Turning the external keyboard on asks for Accessibility access, which
+    /// the helper needs to post its key events.
+    func setKeyboardEnabled(_ enabled: Bool) {
+        update { $0.macReceiverKeyboardEnabled = enabled }
+        if enabled && !CGPreflightPostEventAccess() {
+            CGRequestPostEventAccess()
+        }
+    }
+
+    /// The keyboard is on but macOS has not allowed it to type yet.
+    var keyboardNeedsAccess: Bool {
+        settings.macReceiverKeyboardEnabled && !canPostEvents
+    }
+
     // MARK: Actions
 
     /// Restarts the helper: it ends the session (the receiver is told why),
@@ -107,6 +125,14 @@ final class ControllerModel: ObservableObject {
     func openScreenRecordingSettings() {
         if let url = URL(
             string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
         ) {
             NSWorkspace.shared.open(url)
         }

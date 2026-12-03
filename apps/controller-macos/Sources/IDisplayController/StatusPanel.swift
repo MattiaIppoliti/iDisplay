@@ -414,6 +414,22 @@ private struct SettingsTab: View {
                 .labelsHidden()
                 .fixedSize()
             }
+            PanelRow(symbol: "speaker.wave.2.fill", tint: Color(hex: 0x7C5CFF), title: "Mac receiver audio") {
+                Toggle("", isOn: binding(\.macReceiverSpeakerAudioEnabled))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            PanelRow(symbol: "keyboard", tint: Color(hex: 0x6E7A8A), title: "External keyboard") {
+                Toggle("", isOn: Binding(
+                    get: { model.settings.macReceiverKeyboardEnabled },
+                    set: { value in model.setKeyboardEnabled(value) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+            }
+            if model.keyboardNeedsAccess {
+                CapsuleButton(title: "Allow Keyboard in Accessibility") { model.openAccessibilitySettings() }
+            }
             PanelRow(symbol: "wifi", tint: Color(hex: 0x34C759), title: "Wi-Fi connections") {
                 Toggle("", isOn: binding(\.allowWiFi))
                     .toggleStyle(.switch)
@@ -430,8 +446,9 @@ private struct SettingsTab: View {
                     .padding(.top, 6)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 CapsuleButton(title: "Export Diagnostics") { model.exportDiagnostics() }
+                CapsuleButton(title: "Logs") { model.openLogs() }
                 CapsuleButton(title: "Quit") { NSApp.terminate(nil) }
             }
             .padding(.top, 8)
@@ -500,7 +517,7 @@ private struct CapsuleButton: View {
             Text(title)
                 .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.92))
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 16)
                 .frame(height: 36)
                 .background(Capsule().fill(.white.opacity(prominent ? 0.2 : 0.06)))
                 .overlay(Capsule().strokeBorder(.white.opacity(0.28)))

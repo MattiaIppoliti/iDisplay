@@ -213,6 +213,10 @@ int tb_window_on_active_space(void *sdl_window) {
     return on_active;
 }
 
+int tb_receiver_app_is_active(void) {
+    return NSApp.isActive ? 1 : 0;
+}
+
 static tb_gesture_space_switch_callback g_callback = NULL;
 static void *g_context = NULL;
 static id g_swipe_monitor = nil;

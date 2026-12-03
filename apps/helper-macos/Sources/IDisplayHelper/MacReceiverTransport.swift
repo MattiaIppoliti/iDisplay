@@ -712,7 +712,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         keyboardEnabled = enabled
         if !enabled { releaseKeyboardLocked() }
         send(MacReceiverWire.jsonPacket(.inputControl, ["mode": enabled ? "keyboardOnly" : "off"]))
-        print("iDisplay Helper: Thunderbolt keyboard forwarding \(enabled ? "enabled" : "disabled")")
+        print("iDisplay Helper: external keyboard forwarding \(enabled ? "enabled" : "disabled")")
     }
 
     private func receiveKeyboardEvent(_ payload: Data) {
@@ -737,6 +737,12 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         let flags: [CGEventFlags] = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskAlphaShift]
         for (index, flag) in flags.enumerated() where modifiers & (1 << index) != 0 {
             event.flags.insert(flag)
+        }
+        // A real keyboard reports Command, Shift, Option, Control and Caps
+        // Lock as flag changes, not key presses; hotkey apps such as Raycast
+        // track modifiers through those events.
+        if (0x36...0x3E).contains(key) {
+            event.type = .flagsChanged
         }
         event.setIntegerValueField(.keyboardEventAutorepeat, value: action == 2 ? 1 : 0)
         event.post(tap: .cghidEventTap)

@@ -114,7 +114,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
             #selector(toggleMacReceiverSpeakerAudio)
         ))
         menu.addItem(checkItem(
-            "Use iMac Keyboard over Thunderbolt",
+            "Use External Keyboard",
             on: settings.macReceiverKeyboardEnabled,
             #selector(toggleMacReceiverKeyboard)
         ))
@@ -177,10 +177,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleMacReceiverKeyboard() {
-        model.update { $0.macReceiverKeyboardEnabled.toggle() }
-        if model.settings.macReceiverKeyboardEnabled && !CGPreflightPostEventAccess() {
-            CGRequestPostEventAccess()
-        }
+        model.setKeyboardEnabled(!model.settings.macReceiverKeyboardEnabled)
     }
 
     @objc private func toggleKeepAwake() {

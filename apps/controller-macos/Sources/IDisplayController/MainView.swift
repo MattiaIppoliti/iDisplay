@@ -21,6 +21,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case connection
     case arrangement
     case performance
+    case audioKeyboard
     case diagnostics
 
     var id: String { rawValue }
@@ -31,6 +32,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .connection: return "Connection"
         case .arrangement: return "Arrangement"
         case .performance: return "Performance"
+        case .audioKeyboard: return "Audio & Input"
         case .diagnostics: return "Diagnostics"
         }
     }
@@ -41,6 +43,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .connection: return "cable.connector"
         case .arrangement: return "display.2"
         case .performance: return "speedometer"
+        case .audioKeyboard: return "keyboard"
         case .diagnostics: return "stethoscope"
         }
     }
@@ -70,6 +73,12 @@ enum MainSection: String, CaseIterable, Identifiable {
                 top: Color(hex: 0x2E0A26), bottom: Color(hex: 0xC1521F), glow: Color(hex: 0xFF8A3D),
                 heroLight: Color(hex: 0xFFD39A), heroDeep: Color(hex: 0xF0662A),
                 orbTop: Color(hex: 0xFFA045), orbBottom: Color(hex: 0xE04A28), icon: Color(hex: 0xFFD0A0)
+            )
+        case .audioKeyboard:
+            return SectionTheme(
+                top: Color(hex: 0x0E0A3E), bottom: Color(hex: 0x4B2FD1), glow: Color(hex: 0x8A6BFF),
+                heroLight: Color(hex: 0xCBBDFF), heroDeep: Color(hex: 0x6243E6),
+                orbTop: Color(hex: 0x9B7DFF), orbBottom: Color(hex: 0x5233D6), icon: Color(hex: 0xD2C7FF)
             )
         case .diagnostics:
             return SectionTheme(
@@ -194,6 +203,7 @@ struct MainView: View {
         case .connection: ConnectionPage(model: model)
         case .arrangement: ArrangementPage(model: model)
         case .performance: PerformancePage(model: model)
+        case .audioKeyboard: AudioKeyboardPage(model: model)
         case .diagnostics: DiagnosticsPage(model: model)
         }
     }
@@ -225,7 +235,8 @@ private struct Sidebar: View {
     }
 
     private var needsAttention: Bool {
-        !model.canCaptureScreen || (model.settings.streamingEnabled && !model.helperIsRunning)
+        !model.canCaptureScreen || model.keyboardNeedsAccess ||
+            (model.settings.streamingEnabled && !model.helperIsRunning)
     }
 }
 
@@ -253,6 +264,7 @@ private struct SidebarRow: View {
                     .frame(width: 28, height: 28)
                 Text(section.title)
                     .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
                     .foregroundStyle(.white.opacity(selected ? 1 : 0.88))
                 Spacer(minLength: 0)
             }
@@ -440,7 +452,7 @@ private func orbAction(for section: MainSection, model: ControllerModel) -> OrbA
         return OrbAction(title: "Export", enabled: !model.exportingDiagnostics) {
             model.exportDiagnostics()
         }
-    case .arrangement, .performance:
+    case .arrangement, .performance, .audioKeyboard:
         return nil
     }
 }
@@ -1200,9 +1212,64 @@ private struct DiagnosticsPage: View {
                         PillButton(title: "Open Settings") { model.openScreenRecordingSettings() }
                     }
                 }
+                if model.settings.macReceiverKeyboardEnabled {
+                    CardDivider()
+                    CardRow(title: "Accessibility", caption: "For the external keyboard") {
+                        if model.canPostEvents {
+                            StateLabel(ok: true, text: "Allowed")
+                        } else {
+                            PillButton(title: "Open Settings") { model.openAccessibilitySettings() }
+                        }
+                    }
+                }
                 CardDivider()
                 CardRow(title: "Logs") {
                     PillButton(title: "Show in Finder") { model.openLogs() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: Audio & Keyboard
+
+private struct AudioKeyboardPage: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        let theme = MainSection.audioKeyboard.theme
+
+        SectionPage(
+            theme: theme,
+            title: "Audio & Input"
+        ) {
+            GlossyBadge(symbol: MainSection.audioKeyboard.symbol, theme: theme)
+        } details: {
+            GlassCard {
+                CardRow(title: "Send audio to Mac receivers") {
+                    Toggle("", isOn: Binding(
+                        get: { model.settings.macReceiverSpeakerAudioEnabled },
+                        set: { value in model.update { $0.macReceiverSpeakerAudioEnabled = value } }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .tint(theme.orbBottom)
+                }
+                CardDivider()
+                CardRow(title: "Use external keyboard") {
+                    Toggle("", isOn: Binding(
+                        get: { model.settings.macReceiverKeyboardEnabled },
+                        set: { value in model.setKeyboardEnabled(value) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .tint(theme.orbBottom)
+                }
+                if model.keyboardNeedsAccess {
+                    CardDivider()
+                    CardRow(title: "Allow Accessibility so the keyboard can type") {
+                        PillButton(title: "Open Settings") { model.openAccessibilitySettings() }
+                    }
                 }
             }
         }

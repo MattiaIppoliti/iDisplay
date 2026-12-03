@@ -30,6 +30,7 @@
 #include <dns_sd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreVideo/CoreVideo.h>
 #include <poll.h>
@@ -128,6 +129,12 @@ struct app {
     char     bonjour_name[128];
     CFMachPortRef input_tap;
     CFRunLoopSourceRef input_tap_source;
+    /* External keyboard: a HID-level tap sees Command+Space, Command+Tab and
+     * other system shortcuts before this Mac acts on them. */
+    CFMachPortRef keyboard_tap;
+    CFRunLoopSourceRef keyboard_tap_source;
+    int      keyboard_tap_forwarding;
+    uint64_t last_keyboard_access_check_ms;
     int      input_tap_consumes_events;
 
     SDL_AudioDeviceID audio_device;
@@ -1933,14 +1940,184 @@ static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip)
            strcmp(host, thunderbolt_ip) == 0;
 }
 
+static void tb_receiver_send_keyboard_packet(struct app *a, uint8_t action,
+                                             uint16_t key, uint8_t modifiers) {
+    if (a->client_fd < 0 || a->close_requested) return;
+    const uint8_t packet[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action,
+                               (uint8_t)key, modifiers };
+    if (send_all(a->client_fd, packet, sizeof(packet)) < 0) a->close_requested = 1;
+}
+
+static uint8_t tb_receiver_keyboard_modifiers(CGEventFlags flags) {
+    return ((flags & kCGEventFlagMaskShift) ? 1 : 0) |
+           ((flags & kCGEventFlagMaskControl) ? 2 : 0) |
+           ((flags & kCGEventFlagMaskAlternate) ? 4 : 0) |
+           ((flags & kCGEventFlagMaskCommand) ? 8 : 0) |
+           ((flags & kCGEventFlagMaskAlphaShift) ? 16 : 0);
+}
+
+/* The device-dependent bit for each side's modifier key, so releasing the
+ * right Command key while the left one is still held reads as a release. */
+static CGEventFlags tb_receiver_modifier_device_mask(uint16_t key) {
+    switch (key) {
+    case 0x37: return NX_DEVICELCMDKEYMASK;
+    case 0x36: return NX_DEVICERCMDKEYMASK;
+    case 0x38: return NX_DEVICELSHIFTKEYMASK;
+    case 0x3C: return NX_DEVICERSHIFTKEYMASK;
+    case 0x3A: return NX_DEVICELALTKEYMASK;
+    case 0x3D: return NX_DEVICERALTKEYMASK;
+    case 0x3B: return NX_DEVICELCTLKEYMASK;
+    case 0x3E: return NX_DEVICERCTLKEYMASK;
+    default: return 0;
+    }
+}
+
+/* Keys go to the sender only while the user looks at the shared screen: the
+ * receiver is the frontmost app and its window is on the visible Space.
+ * Clicking another app with the mouse hands the keyboard back to this Mac. */
+static int tb_receiver_keyboard_tap_should_forward(struct app *a) {
+    return a->keyboard_capture_active && tb_receiver_app_is_active() &&
+           tb_disp_window_on_active_space(a->disp);
+}
+
+static void tb_receiver_keyboard_release_all(struct app *a) {
+    if (!a->keyboard_tap_forwarding) return;
+    a->keyboard_tap_forwarding = 0;
+    tb_receiver_send_keyboard_packet(a, 3, 0, 0);
+}
+
+static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
+                                                    CGEventType type,
+                                                    CGEventRef event,
+                                                    void *user_info) {
+    (void)proxy;
+    struct app *a = (struct app *)user_info;
+    if (!a) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (a->keyboard_tap) CGEventTapEnable(a->keyboard_tap, true);
+        return event;
+    }
+    if (!tb_receiver_keyboard_tap_should_forward(a)) {
+        tb_receiver_keyboard_release_all(a);
+        return event;
+    }
+    a->keyboard_tap_forwarding = 1;
+
+    const uint16_t key = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    const CGEventFlags flags = CGEventGetFlags(event);
+    const uint8_t modifiers = tb_receiver_keyboard_modifiers(flags);
+
+    switch (type) {
+    case kCGEventKeyDown: {
+        const int repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+        tb_receiver_send_keyboard_packet(a, repeat ? 2 : 1, key, modifiers);
+        break;
+    }
+    case kCGEventKeyUp:
+        tb_receiver_send_keyboard_packet(a, 0, key, modifiers);
+        break;
+    case kCGEventFlagsChanged:
+        if (key == 0x39) {
+            /* Caps Lock reports its lock state, not the key; replay a press. */
+            tb_receiver_send_keyboard_packet(a, 1, key, modifiers);
+            tb_receiver_send_keyboard_packet(a, 0, key, modifiers);
+        } else {
+            const CGEventFlags mask = tb_receiver_modifier_device_mask(key);
+            if (mask) {
+                tb_receiver_send_keyboard_packet(a, (flags & mask) ? 1 : 0, key, modifiers);
+            }
+        }
+        break;
+    default:
+        return event;
+    }
+    /* Swallow the key so this Mac does not run the shortcut as well. */
+    return NULL;
+}
+
+static void tb_receiver_stop_keyboard_tap(struct app *a) {
+    if (a->keyboard_tap_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), a->keyboard_tap_source, kCFRunLoopCommonModes);
+        CFRelease(a->keyboard_tap_source);
+        a->keyboard_tap_source = NULL;
+    }
+    if (a->keyboard_tap) {
+        CFMachPortInvalidate(a->keyboard_tap);
+        CFRelease(a->keyboard_tap);
+        a->keyboard_tap = NULL;
+    }
+    a->keyboard_tap_forwarding = 0;
+}
+
+/* Swallowing events needs Accessibility. Without it the SDL window still
+ * forwards ordinary keys, but this Mac keeps its own system shortcuts. */
+static void tb_receiver_start_keyboard_tap(struct app *a) {
+    if (a->keyboard_tap) return;
+    if (!tb_receiver_accessibility_trusted()) {
+        static int asked = 0;
+        if (!asked) {
+            asked = 1;
+            const void *keys[] = { kAXTrustedCheckOptionPrompt };
+            const void *values[] = { kCFBooleanTrue };
+            CFDictionaryRef options = CFDictionaryCreate(
+                NULL, keys, values, 1,
+                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            (void)AXIsProcessTrustedWithOptions(options);
+            CFRelease(options);
+            fprintf(stderr, "[input] external keyboard shortcuts need Accessibility access\n");
+        }
+        return;
+    }
+    const CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) |
+                             CGEventMaskBit(kCGEventKeyUp) |
+                             CGEventMaskBit(kCGEventFlagsChanged);
+    a->keyboard_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
+                                       kCGEventTapOptionDefault, mask,
+                                       tb_receiver_keyboard_tap_callback, a);
+    if (!a->keyboard_tap) {
+        fprintf(stderr, "[input] keyboard event tap unavailable; using the window's key events\n");
+        return;
+    }
+    a->keyboard_tap_source = CFMachPortCreateRunLoopSource(NULL, a->keyboard_tap, 0);
+    if (!a->keyboard_tap_source) {
+        tb_receiver_stop_keyboard_tap(a);
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), a->keyboard_tap_source, kCFRunLoopCommonModes);
+    CGEventTapEnable(a->keyboard_tap, true);
+    fprintf(stderr, "[input] external keyboard tap enabled; system shortcuts go to the sender\n");
+}
+
 static void tb_receiver_update_keyboard_capture(struct app *a) {
     const int active = !a->monitor_only && a->client_on_thunderbolt && a->have_video_frame &&
                        a->client_fd >= 0 && strcmp(a->input_control_mode, "keyboardOnly") == 0 &&
                        tb_status_menu_shares_keyboard();
-    if (active == a->keyboard_capture_active) return;
+    if (active == a->keyboard_capture_active) {
+        if (!active) return;
+        /* Pick up an Accessibility grant made while sharing was on. */
+        const uint64_t now = now_ms();
+        if (!a->keyboard_tap && now - a->last_keyboard_access_check_ms >= 1000) {
+            a->last_keyboard_access_check_ms = now;
+            tb_receiver_start_keyboard_tap(a);
+            if (a->keyboard_tap) tb_disp_set_keyboard_capture_active(a->disp, 0);
+        }
+        /* Release held keys when the user clicks away from the shared screen. */
+        if (a->keyboard_tap_forwarding && !tb_receiver_keyboard_tap_should_forward(a)) {
+            tb_receiver_keyboard_release_all(a);
+        }
+        return;
+    }
     a->keyboard_capture_active = active;
-    tb_disp_set_keyboard_capture_active(a->disp, active);
-    fprintf(stderr, "[input] Thunderbolt keyboard sharing %s\n", active ? "enabled" : "disabled");
+    if (active) {
+        tb_receiver_start_keyboard_tap(a);
+    } else {
+        tb_receiver_stop_keyboard_tap(a);
+    }
+    /* The window's own key events are the fallback when the tap is missing. */
+    tb_disp_set_keyboard_capture_active(a->disp, active && !a->keyboard_tap);
+    fprintf(stderr, "[input] external keyboard sharing %s (%s)\n",
+            active ? "enabled" : "disabled",
+            a->keyboard_tap ? "event tap" : "window keys");
     if (!active && a->client_fd >= 0) {
         const uint8_t release[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, 3, 0, 0 };
         (void)send_all(a->client_fd, release, sizeof(release));
@@ -2498,6 +2675,7 @@ int main(int argc, char **argv) {
 
     if (a.client_fd >= 0) close(a.client_fd);
     tb_receiver_stop_input_tap(&a);
+    tb_receiver_stop_keyboard_tap(&a);
     if (a.server_fd >= 0) close(a.server_fd);
     bonjour_deinit(&a);
     tb_parser_free(&a.parser);

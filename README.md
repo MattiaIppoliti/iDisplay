@@ -285,11 +285,15 @@ To play sound through the Mac running Receiver, select **iDisplay Speakers**
 in macOS Sound settings on the sender. **Send Audio to Mac Receiver** in the
 iDisplay menu is on by default and can pause audio while video continues.
 
-With the two Macs connected directly by Thunderbolt, enable **Share Keyboard
-over Thunderbolt** in the iMac's Receiver menu and **Use iMac Keyboard over
-Thunderbolt** in the sender's iDisplay menu. Grant iDisplay Accessibility on
-the sender if prompted. The keyboard is shared while the Receiver window has
-focus.
+To type on the sender with the keyboard plugged into the iMac, connect the
+two Macs directly by cable, enable **Share External Keyboard** in the iMac's
+Receiver menu and **Use External Keyboard** in the sender's iDisplay menu.
+Grant iDisplay Accessibility on the sender, and iDisplay Receiver
+Accessibility on the iMac. The keyboard types on the sender while the Receiver
+window is in front. System shortcuts such as Command-Space, Command-Tab and
+Command-C then act on the sender too; without Accessibility on the iMac,
+ordinary keys still work but the iMac keeps its own system shortcuts. Click
+another app on the iMac to take the keyboard back.
 
 To build the standalone sender from a checkout for the build Mac’s
 architecture, use `make -C apps/device-installer-macos verify-app`. The app

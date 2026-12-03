@@ -60,7 +60,7 @@ void tb_status_menu_start(void) {
     statusMenu.item.menu = [NSMenu new];
     [statusMenu addItemWithTitle:@"Show Receiver" action:TB_STATUS_SHOW];
     [statusMenu addItemWithTitle:@"Hide Receiver" action:TB_STATUS_HIDE];
-    NSMenuItem *keyboard = [[NSMenuItem alloc] initWithTitle:@"Share Keyboard over Thunderbolt"
+    NSMenuItem *keyboard = [[NSMenuItem alloc] initWithTitle:@"Share External Keyboard"
                                                      action:@selector(toggleKeyboardSharing:)
                                               keyEquivalent:@""];
     keyboard.target = statusMenu;

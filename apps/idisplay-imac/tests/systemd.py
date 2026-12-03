@@ -33,6 +33,12 @@ def run(daemon):
             stub = root / binary
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
+        # The control server reads the panel backlight at startup; CI runners
+        # have no /sys/class/backlight, so give the daemon a sysfs-shaped one.
+        backlight = root / "backlight"
+        backlight.mkdir()
+        (backlight / "max_brightness").write_text("100\n")
+        (backlight / "brightness").write_text("50\n")
         worker = root / "worker"
         worker.write_text(f"""#!{sys.executable}
 import os, signal, time
@@ -60,7 +66,10 @@ while True:
         original = (Path(__file__).resolve().parent.parent / "systemd/idisplayd.service").read_text()
         replacements = {
             "User": None, "Group": None,
-            "ExecStart": f'{daemon} --interface m0-no-such-link --drm-sysfs-root {root}/drm --video-worker {worker}',
+            "ExecStart": (
+                f'{daemon} --interface m0-no-such-link --drm-sysfs-root {root}/drm '
+                f'--backlight-root {backlight} --video-worker {worker}'
+            ),
             "Environment": f'PATH={root}:/usr/bin:/bin',
             "StandardOutput": f'append:{log}',
             "StandardError": f'append:{log}',
