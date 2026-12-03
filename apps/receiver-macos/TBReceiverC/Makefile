@@ -65,7 +65,7 @@ $(BIN): $(OBJ) $(CONFIG)
 	$(CC) $(CFLAGS) -MMD -MP -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_video_backpressure
+	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker test_video_backpressure
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -102,6 +102,9 @@ src/main.o: src/stop_reason.h
 test_sender_messages: tests/test_sender_messages.c src/sender_messages.c src/sender_messages.h src/proto.h
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_sender_messages.c src/sender_messages.c -o $@
 
+test_speaker: tests/test_speaker.c src/speaker.h ../../shared-c/playout.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_speaker.c -o $@
+
 test_return_link: tests/test_return_link.c src/return_link.c src/return_link.h src/return_outbox.h src/proto.h
 	$(CC) $(TEST_CFLAGS) -pthread -Isrc tests/test_return_link.c src/return_link.c -o $@
 
@@ -118,7 +121,7 @@ test-video-backpressure: test_video_backpressure
 	./test_video_backpressure
 endif
 
-test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages
+test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker
 	./$(TEST_BIN)
 	./$(TEST_INPUT_QUEUE_BIN)
 	./$(TEST_IDLE_WATCHDOG_BIN)
@@ -128,6 +131,7 @@ test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEI
 	./test_realtime
 	./test_return_link
 	./test_sender_messages
+	./test_speaker
 
 # AppKit lifecycle coverage requires a logged-in macOS GUI session.
 test_monitor_shield: tests/test_monitor_shield.m src/tb_gesture_bridge.m src/tb_gesture_bridge.h

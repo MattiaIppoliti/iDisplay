@@ -21,7 +21,7 @@
 #include "video_pipeline.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
-#include "../../../shared-c/playout.h"
+#include "speaker.h"
 #include "decoder.h"
 #include "display.h"
 #include "idle_watchdog.h"
@@ -75,8 +75,7 @@ struct app {
     struct tb_display *disp;
     struct tb_video *video;
     struct tb_reader *reader;
-    int invalid_slice, reader_probes, have_audio_sequence;
-    uint32_t audio_sequence;
+    int invalid_slice, reader_probes;
     int reader_can_request_keyframe;
     uint64_t last_keyframe_request_ms;
     pthread_mutex_t speaker_lock;
@@ -84,8 +83,7 @@ struct app {
     struct tb_parser video_slices;
 
     int64_t video_stamp;
-    uint32_t next_cursor_stamp, cursor_stamp, next_audio_stamp, audio_stamp;
-    uint64_t audio_written, audio_sample;
+    uint32_t next_cursor_stamp, cursor_stamp, next_audio_stamp;
     int probes_enabled;
     struct ids_latency keyboard_latency;
     uint64_t decoded_frames;
@@ -156,7 +154,7 @@ struct app {
     uint64_t audio_retry_after_ms;
 
     uint8_t audio_buf[AUDIO_BUF_CAP];
-    struct ids_playout speaker;
+    struct tb_speaker speaker;
 
     /* The capture callback enqueues PCM on the session writer. */
     int     mic_requested;
@@ -721,13 +719,10 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
     struct app *a = userdata;
     pthread_mutex_lock(&a->speaker_lock);
-    size_t n = ids_playout_read(&a->speaker, stream, (size_t)len / 4, 480);
-    uint64_t end = a->audio_written - a->speaker.count;
-    if (a->audio_stamp && a->audio_sample < end) {
-        if (a->audio_sample >= end - n) acknowledge(a, TB_PKT_AUDIO_FRAME, a->audio_stamp);
-        a->audio_stamp = 0;
-    }
+    uint32_t heard = tb_speaker_read(&a->speaker, stream, (size_t)len / 4);
     pthread_mutex_unlock(&a->speaker_lock);
+    /* Outside the lock: the return link has its own. */
+    acknowledge(a, TB_PKT_AUDIO_FRAME, heard);
 }
 
 /* Keep the output device closed while Receiver is waiting for a Sender.  On
@@ -784,7 +779,7 @@ static void tb_audio_close_for_idle(struct app *a) {
         fprintf(stderr, "[main] SDL audio device closed for idle Receiver\n");
     }
 
-    a->speaker = ids_playout_init(a->audio_buf, AUDIO_BUF_CAP / 4, 4);
+    tb_speaker_init(&a->speaker, a->audio_buf, AUDIO_BUF_CAP / 4);
     a->audio_retry_after_ms = 0;
 }
 
@@ -1099,24 +1094,10 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
             if (valid < 0) return -1;
             if (!valid) return 1;
             pthread_mutex_lock(&a->speaker_lock);
-            if (pcm.sequenced) {
-                if (a->have_audio_sequence && pcm.sequence != a->audio_sequence + 1u) {
-                    a->speaker.discarded += a->speaker.count;
-                    ids_playout_drop(&a->speaker, a->speaker.count);
-                    a->speaker.primed = false;
-                    a->audio_stamp = 0;
-                }
-                a->audio_sequence = pcm.sequence;
-                a->have_audio_sequence = 1;
-            }
-            if (a->next_audio_stamp) {
-                a->audio_sample = a->audio_written;
-                a->audio_stamp = a->next_audio_stamp;
-                a->next_audio_stamp = 0;
-            }
-            a->audio_written += pcm.frame_count;
-            ids_playout_write(&a->speaker, pcm.frames, pcm.frame_count);
+            if (pcm.sequenced) tb_speaker_sequence(&a->speaker, pcm.sequence);
+            tb_speaker_write(&a->speaker, pcm.frames, pcm.frame_count, a->next_audio_stamp);
             pthread_mutex_unlock(&a->speaker_lock);
+            a->next_audio_stamp = 0;
             atomic_store(&a->speaker_requested, true);
         }
         return 1;
@@ -1408,14 +1389,13 @@ static void send_receiver_info(struct app *a) {
 static void close_client(struct app *a) {
     tb_reader_stop(a->reader);
     a->reader = NULL;
-    a->invalid_slice = a->reader_probes = a->have_audio_sequence = 0;
+    a->invalid_slice = a->reader_probes = 0;
     a->last_keyframe_request_ms = 0;
     a->reader_can_request_keyframe = 0;
     atomic_store(&a->speaker_requested, false);
     tb_mic_close(a);
     tb_audio_close_for_idle(a);
-    a->audio_written = a->audio_sample = 0;
-    a->video_stamp = a->next_cursor_stamp = a->cursor_stamp = a->next_audio_stamp = a->audio_stamp = 0;
+    a->video_stamp = a->next_cursor_stamp = a->cursor_stamp = a->next_audio_stamp = 0;
     a->keyboard_latency = (struct ids_latency){0};
     a->probes_enabled = 0;
     tb_status_menu_set_camera_available(0);
@@ -1533,7 +1513,7 @@ int main(int argc, char **argv) {
 
     struct app a;
     memset(&a, 0, sizeof(a));
-    a.speaker = ids_playout_init(a.audio_buf, AUDIO_BUF_CAP / 4, 4);
+    tb_speaker_init(&a.speaker, a.audio_buf, AUDIO_BUF_CAP / 4);
     a.monitor_only = monitor_only;
     a.server_fd = -1;
     a.client_fd = -1;
