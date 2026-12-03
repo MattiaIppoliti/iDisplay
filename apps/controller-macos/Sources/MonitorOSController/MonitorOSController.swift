@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import MonitorOSShared
 import ServiceManagement
 
 private let controllerBundleID = "com.monitorOS.controller"
@@ -134,6 +135,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     private var requestedPermission = false
     private var showedPermissionHelp = false
     private var terminating = false
+    private var statusMenu: ControllerStatusMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -151,6 +153,20 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
 
         log("controller started")
+
+        statusMenu = ControllerStatusMenu(
+            store: MonitorOSSharedStore(supportDirectory: paths.supportDirectory),
+            logDirectory: paths.logDirectory,
+            helperRunning: { [weak self] in
+                self?.helperProcess?.isRunning ?? false
+            },
+            restartHelper: { [weak self] in
+                self?.restartHelper()
+            },
+            log: { [weak self] message in
+                self?.log(message)
+            }
+        )
 
         do {
             try performManagementAction(.register)
@@ -456,6 +472,17 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
             log("helper launch failed: \(error)")
             scheduleHelperRestart(after: helperRestartDelay)
         }
+    }
+
+    /// SIGTERM lets the helper send TEARDOWN first; the termination handler
+    /// then starts a fresh helper after `helperRestartDelay`.
+    private func restartHelper() {
+        guard let process = helperProcess, process.isRunning else {
+            startHelperIfNeeded()
+            return
+        }
+        log("restarting helper pid=\(process.processIdentifier)")
+        process.terminate()
     }
 
     private func scheduleHelperRestart(after delay: TimeInterval) {

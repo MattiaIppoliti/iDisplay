@@ -71,7 +71,11 @@ public struct MonitorOSVirtualDisplayConfiguration: Sendable {
                 height: width * logicalHeight / logicalWidth
             )
         }
-        sizes.append((width: 7680, height: 4320))
+        let ceilingWidth = max(7680, physicalWidth)
+        sizes.append((width: ceilingWidth, height: ceilingWidth * logicalHeight / logicalWidth))
+        if !sizes.contains(where: { $0.width == physicalWidth && $0.height == physicalHeight }) {
+            sizes.append((width: physicalWidth, height: physicalHeight))
+        }
         return sizes
     }
 
@@ -585,18 +589,30 @@ struct MonitorOSTransportEndpoint: Equatable {
     }
 }
 
+public enum MonitorOSStreamStopReason: UInt8, Sendable {
+    case asleep = 1
+    case stopped
+    case quit
+    case captureFailed
+    case restarting
+}
+
 private final class TcpFrameSender: @unchecked Sendable {
     private static let magic = Array("MOS5K002".utf8)
     private static let headerSize = 64
     private static let rectDescriptorSize = 16
 
     private var socketFD: Int32
+    private let capabilities: UInt8?
+    var supportsCursor: Bool { capabilities == 1 }
     private let yuv422Converter: YUV422Converter
     private let deltaStorage: UnsafeMutableRawPointer
 
     init(target: String) throws {
         yuv422Converter = try YUV422Converter()
-        socketFD = try Self.connectSocket(to: target)
+        let socket = try Self.connectSocket(to: target)
+        socketFD = socket
+        capabilities = Self.readCapabilities(socket)
 
         var sendBufferBytes: Int32 = 0
         var sendBufferLength = socklen_t(MemoryLayout<Int32>.size)
@@ -623,6 +639,38 @@ private final class TcpFrameSender: @unchecked Sendable {
             byteCount: YUV422Converter.byteCount,
             alignment: 64
         )
+    }
+
+    // Older receivers send nothing. They continue to receive ordinary frames.
+    private static func readCapabilities(_ fd: Int32) -> UInt8? {
+        var timeout = timeval(tv_sec: 0, tv_usec: 750_000)
+        let size = socklen_t(MemoryLayout<timeval>.size)
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return nil }
+        var greeting = [UInt8](repeating: 0, count: 9)
+        let received = greeting.withUnsafeMutableBytes {
+            recv(fd, $0.baseAddress, $0.count, MSG_WAITALL)
+        }
+        guard received == greeting.count,
+              greeting.prefix(8).elementsEqual("MOSCAP01".utf8),
+              let flags = greeting.last, flags == 48 || flags == 49 else { return nil }
+        return flags - 48
+    }
+
+    func sendCursor(x: UInt32, y: UInt32, visible: Bool) throws {
+        var header = [UInt8](repeating: 0, count: Self.headerSize)
+        header.replaceSubrange(0..<8, with: "MOSCUR01".utf8)
+        putUInt32(x, into: &header, at: 8)
+        putUInt32(y, into: &header, at: 12)
+        header[16] = visible ? 1 : 0
+        try sendHeader(header)
+    }
+
+    func sendStop(_ reason: MonitorOSStreamStopReason) throws {
+        guard capabilities != nil else { return }
+        var header = [UInt8](repeating: 0, count: Self.headerSize)
+        header.replaceSubrange(0..<8, with: "MOSEND01".utf8)
+        header[8] = reason.rawValue
+        try sendHeader(header)
     }
 
     private static func connectSocket(to target: String) throws -> Int32 {
@@ -1156,6 +1204,42 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
     )
     private let lock = NSLock()
 
+    private var pendingCursor: (x: UInt32, y: UInt32, visible: Bool)?
+    private var cursorWriteScheduled = false
+    public var supportsCursor: Bool { sender.supportsCursor }
+
+    public func submitCursor(x: UInt32, y: UInt32, visible: Bool) {
+        guard supportsCursor else { return }
+        lock.lock()
+        let needsWrite = !cursorWriteScheduled
+        cursorWriteScheduled = true
+        pendingCursor = (x, y, visible)
+        lock.unlock()
+        guard needsWrite else { return }
+        worker.async { [self] in
+            lock.lock()
+            cursorWriteScheduled = false
+            lock.unlock()
+            sendPendingCursor()
+        }
+    }
+
+    private func sendPendingCursor() {
+        lock.lock()
+        let cursor = pendingCursor
+        pendingCursor = nil
+        let failed = transportError != nil
+        lock.unlock()
+        guard let cursor, !failed else { return }
+        do {
+            try sender.sendCursor(x: cursor.x, y: cursor.y, visible: cursor.visible)
+        } catch {
+            lock.lock()
+            transportError = String(describing: error)
+            lock.unlock()
+        }
+    }
+
     private var pendingFrame: PendingTransportFrame?
     private var workerScheduled = false
     private var nextFrameID: UInt64 = 0
@@ -1249,8 +1333,10 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
         }
     }
 
-    public func finish() -> MonitorOSTransportSnapshot {
-        worker.sync {}
+    public func finish(reason: MonitorOSStreamStopReason? = nil) -> MonitorOSTransportSnapshot {
+        worker.sync {
+            if let reason, error == nil { try? sender.sendStop(reason) }
+        }
         return snapshot()
     }
 
@@ -1275,6 +1361,7 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
 
     private func drain() {
         while true {
+            sendPendingCursor()
             lock.lock()
             guard let frame = pendingFrame, transportError == nil else {
                 pendingFrame = nil

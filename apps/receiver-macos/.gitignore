@@ -1,0 +1,7 @@
+# Build outputs of the vendored receiver
+/TBReceiverC/tbreceiver
+/TBReceiverC/test_*
+*.dSYM/
+
+TBReceiverC/src/*.d
+TBReceiverC/.build-config

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>monitorOS Receiver</string>
+    <key>CFBundleExecutable</key>
+    <string>tbreceiver</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.monitorOS.receiver</string>
+    <key>CFBundleIconFile</key>
+    <string>monitorOS.icns</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>monitorOS Receiver</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>10.15</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_targetbridge._tcp</string>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>monitorOS Receiver advertises itself on the local network and over Thunderbolt so the Mac sending the display can find it.</string>
+</dict>
+</plist>

@@ -7,9 +7,8 @@ import Foundation
 import Network
 import ScreenCaptureKit
 import MonitorOSCapture
+import MonitorOSShared
 
-private let helperDisplayVendorID: UInt32 = 0x0610
-private let helperDisplayProductID: UInt32 = 0xAE11
 private let reconnectFallbackDelay: TimeInterval = 0.5
 private let eventFallbackDelay: TimeInterval = 5
 
@@ -313,7 +312,7 @@ private final class HelperVideoOutput:
 
 }
 
-private final class HelperStreamDelegate:
+final class HelperStreamDelegate:
     NSObject,
     SCStreamDelegate,
     @unchecked Sendable
@@ -337,20 +336,21 @@ private final class HelperStreamDelegate:
     }
 }
 
-private func helperDisplayConfiguration() -> MonitorOSVirtualDisplayConfiguration {
+func helperDisplayConfiguration() -> MonitorOSVirtualDisplayConfiguration {
     MonitorOSVirtualDisplayConfiguration(
         name: "iMac 5K",
         pixelsPerInch: 245,
-        vendorID: helperDisplayVendorID,
-        productID: helperDisplayProductID,
+        vendorID: MonitorOSDisplayIdentity.vendorID,
+        productID: MonitorOSDisplayIdentity.applianceProductID,
         serialNumber: 1
     )
 }
 
 
 @MainActor
-private final class HelperDisplayController {
+final class HelperDisplayController {
     private var display: MonitorOSVirtualDisplay?
+    private var configuration: MonitorOSVirtualDisplayConfiguration?
 
     var retainedDisplayIsSleepingOrInactive: Bool {
         guard let display else {
@@ -374,9 +374,20 @@ private final class HelperDisplayController {
             "id=\(display.displayID): \(reason)"
         )
         self.display = nil
+        configuration = nil
     }
 
-    func displayForSession() async throws -> MonitorOSVirtualDisplay {
+    func displayForSession(
+        configuration wanted: MonitorOSVirtualDisplayConfiguration = helperDisplayConfiguration()
+    ) async throws -> MonitorOSVirtualDisplay {
+        // A different receiver needs a display with its own size and
+        // identity; reusing the last one would show the wrong shape.
+        if display != nil,
+           let configuration,
+           !Self.sameIdentity(configuration, wanted) {
+            releaseRetainedDisplay(reason: "receiver changed to \(wanted.name)")
+        }
+
         if let display {
             if CGDisplayIsOnline(display.displayID) == 1 {
                 if CGDisplayIsActive(display.displayID) == 1,
@@ -413,11 +424,12 @@ private final class HelperDisplayController {
                     "id=\(display.displayID) did not return; recreating"
                 )
                 self.display = nil
+                configuration = nil
             }
         }
 
         let display = try MonitorOSVirtualDisplay(
-            configuration: helperDisplayConfiguration()
+            configuration: wanted
         )
         print("monitorOS Helper: virtual display id=\(display.displayID)")
         try await display.waitUntilReady(
@@ -433,20 +445,58 @@ private final class HelperDisplayController {
             "\(Int(bounds.height.rounded())) logical"
         )
         self.display = display
+        configuration = wanted
         return display
+    }
+
+    private static func sameIdentity(
+        _ lhs: MonitorOSVirtualDisplayConfiguration,
+        _ rhs: MonitorOSVirtualDisplayConfiguration
+    ) -> Bool {
+        lhs.name == rhs.name
+            && lhs.logicalWidth == rhs.logicalWidth
+            && lhs.logicalHeight == rhs.logicalHeight
+            && lhs.vendorID == rhs.vendorID
+            && lhs.productID == rhs.productID
+            && lhs.serialNumber == rhs.serialNumber
     }
 }
 
 @MainActor
 private func runSession(
     target: String,
-    displayController: HelperDisplayController
+    settings initialSettings: MonitorOSSettings,
+    store: MonitorOSSharedStore,
+    displayController: HelperDisplayController,
+    status: HelperStatusReporter,
+    sleepWatch: HelperSleepWatch
 ) async throws {
-    let display = try await displayController.displayForSession()
-
+    var settings = initialSettings
+    // Mirror mode: the Mac's own screen mirrors the 5K virtual display, so
+    // the desktop becomes 16:9 and reaches the iMac without bands.
+    status.update(MonitorOSSessionStatus(
+        state: .connecting,
+        message: "Connecting to the iMac",
+        receiverKind: .linuxAppliance,
+        receiverName: "iMac 5K",
+        link: .thunderbolt
+    ))
     print("monitorOS Helper: connecting to \(target)")
-    let transport = try MonitorOSAsyncFrameTransport(target: target)
+    let transport = try await Task.detached {
+        try MonitorOSAsyncFrameTransport(target: target)
+    }.value
     print("monitorOS Helper: transport connected")
+
+    var stopReason = MonitorOSStreamStopReason.captureFailed
+    var transportFinished = false
+    defer {
+        if !transportFinished { _ = transport.finish(reason: stopReason) }
+    }
+    let display = try await displayController.displayForSession()
+    let captureDisplayID = display.displayID
+    let displaySession = try HelperDisplaySession(displayID: captureDisplayID, width: 2560, height: 1440, settings: settings)
+    defer { displaySession.finish() }
+
 
     let audioRelay: MonitorOSAudioRelay?
     do {
@@ -465,7 +515,7 @@ private func runSession(
     let brightnessHotkeys: MonitorOSBrightnessHotkeys?
     do {
         brightnessHotkeys = try MonitorOSBrightnessHotkeys(
-            displayID: display.displayID,
+            displayID: captureDisplayID,
             videoTarget: target
         )
     } catch {
@@ -480,7 +530,7 @@ private func runSession(
     }
 
     let scDisplay = try await monitorOSFindScreenCaptureDisplay(
-        displayID: display.displayID
+        displayID: captureDisplayID
     )
     print(
         "monitorOS Helper: ScreenCaptureKit display " +
@@ -498,7 +548,7 @@ private func runSession(
     configuration.pixelFormat = kCVPixelFormatType_32BGRA
     configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
     configuration.queueDepth = 3
-    configuration.showsCursor = true
+    configuration.showsCursor = !transport.supportsCursor
     configuration.capturesAudio = false
 
     let output = HelperVideoOutput(transport: transport)
@@ -519,19 +569,64 @@ private func runSession(
     )
 
     try await stream.startCapture()
-    print(
-        "monitorOS Helper: streaming packed 4:2:2/yuvf with cursor enabled"
-    )
+    print("monitorOS Helper: streaming packed 4:2:2/yuvf")
 
+    let cursorRelay = HelperCursorRelay(displayID: captureDisplayID) { state in
+        let x = UInt32(max(0, state.x) * 5120 / state.width)
+        let y = UInt32(max(0, state.y) * 2880 / state.height)
+        transport.submitCursor(x: x, y: y, visible: state.visible)
+    }
+    if transport.supportsCursor { cursorRelay.start() }
+    defer { cursorRelay.stop() }
+
+    displaySession.apply(settings)
+
+    var sampler = HelperRateSampler()
+    var lastReport = Date.distantPast
+    var lastSettingsCheck = Date()
     var sessionEndReason: String?
     while transport.error == nil {
-        if let streamError = streamDelegate.error {
-            sessionEndReason = "ScreenCaptureKit stopped: \(streamError)"
+        if let (reason, message) = displaySession.interruption(
+            streamError: streamDelegate.error, isSleeping: sleepWatch.isSleeping
+        ) {
+            stopReason = reason
+            sessionEndReason = message
             break
         }
-        if CGDisplayIsOnline(display.displayID) != 1 {
-            sessionEndReason = "virtual display terminated by WindowServer"
-            break
+        if Date().timeIntervalSince(lastSettingsCheck) >= 1 {
+            lastSettingsCheck = Date()
+            let latest = store.loadSettings()
+            if !latest.streamingEnabled {
+                stopReason = .stopped
+                sessionEndReason = "stopped from the menu bar"
+                break
+            }
+            if latest.displayMode != settings.displayMode {
+                stopReason = .restarting
+                sessionEndReason = "display mode changed; restarting session"
+                break
+            }
+            displaySession.apply(latest, previous: settings)
+            settings = latest
+        }
+        if Date().timeIntervalSince(lastReport) >= 1 {
+            lastReport = Date()
+            let snapshot = transport.snapshot()
+            let rates = sampler.sample(
+                frames: UInt64(snapshot.sentFrames),
+                bytes: 0
+            )
+            status.update(MonitorOSSessionStatus(
+                state: .streaming,
+                message: "Streaming to the iMac",
+                receiverKind: .linuxAppliance,
+                receiverName: "iMac 5K",
+                link: .thunderbolt,
+                codec: "4:2:2",
+                width: 5120,
+                height: 2880,
+                framesPerSecond: rates.fps
+            ))
         }
         try await Task.sleep(for: .milliseconds(250))
     }
@@ -549,7 +644,9 @@ private func runSession(
         )
     }
 
-    let snapshot = transport.finish()
+    cursorRelay.stop()
+    let snapshot = transport.finish(reason: stopReason)
+    transportFinished = true
     print(
         "monitorOS Helper: session ended; submitted=\(snapshot.submittedFrames) " +
         "sent=\(snapshot.sentFrames) replaced=\(snapshot.replacedFrames) " +
@@ -601,23 +698,29 @@ private func usage() {
         """
         monitoros-helper
 
-          default              discover _monitoros._tcp over Bonjour
+          default              discover _monitoros._tcp (iMac 5K appliance) and
+                               _targetbridge._tcp (monitorOS Receiver) over Bonjour
           --self-test          validate helper invariants without capture
         """
     )
 }
 
+@MainActor
 private func selfTest(_ options: Options) -> Bool {
     let displayConfiguration = helperDisplayConfiguration()
     guard reconnectFallbackDelay == 0.5,
           eventFallbackDelay == 5,
-          displayConfiguration.vendorID == helperDisplayVendorID,
-          displayConfiguration.productID == helperDisplayProductID,
+          displayConfiguration.vendorID == MonitorOSDisplayIdentity.vendorID,
+          displayConfiguration.productID == MonitorOSDisplayIdentity.applianceProductID,
           displayConfiguration.logicalWidth == 2560,
           displayConfiguration.logicalHeight == 1440,
           MonitorOSBrightnessHotkeys.selfTest(),
           MonitorOSDisplayColorProfile.selfTest(),
           MonitorOSAudioRelay.selfTest(),
+          MacReceiverDiscovery.selfTest(),
+          MacReceiverStreamPlan.selfTest(),
+          HelperDisplayArrangement.selfTest(),
+          MacReceiverQualityLadder.selfTest(),
           options.selfTest
     else {
         return false
@@ -725,6 +828,24 @@ struct MonitorOSHelper {
 
         let lifecycleChanges = LifecycleChangeMonitor()
         let displayController = HelperDisplayController()
+        let store = MonitorOSSharedStore.currentUser()
+        let status = HelperStatusReporter(store: store)
+        let sleepWatch = HelperSleepWatch {
+            lifecycleChanges.signal()
+        }
+        HelperQuit.shared.install {
+            lifecycleChanges.signal()
+        }
+        let settingsObserver = DistributedNotificationCenter.default().addObserver(
+            forName: MonitorOSSharedStore.settingsChangedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            lifecycleChanges.signal()
+        }
+        defer {
+            DistributedNotificationCenter.default().removeObserver(settingsObserver)
+        }
         let discovery: MonitorOSSinkDiscovery
         do {
             discovery = try MonitorOSSinkDiscovery(
@@ -743,90 +864,155 @@ struct MonitorOSHelper {
             )
             exit(3)
         }
+        let macDiscovery = MacReceiverDiscovery {
+            lifecycleChanges.signal()
+        }
+        print("monitorOS Helper: browsing Bonjour \(macReceiverServiceType)")
+
+        func waitForChange(after generation: UInt64, timeout: TimeInterval) async -> Bool {
+            await Task.detached {
+                lifecycleChanges.waitForChange(after: generation, timeout: timeout)
+            }.value
+        }
 
         while true {
-            var snapshot = discovery.snapshot()
-            while snapshot.target == nil {
-                let observedLifecycle = lifecycleChanges.snapshot()
-                snapshot = discovery.snapshot()
-                if snapshot.target != nil {
-                    break
-                }
-
-                displayController.releaseRetainedDisplay(
-                    reason: "monitorOS sink unavailable"
-                )
-
-                if let error = snapshot.error {
-                    fputs(
-                        "monitorOS Helper: discovery: \(error)\n",
-                        stderr
-                    )
-                }
-
-                let changed = await Task.detached {
-                    lifecycleChanges.waitForChange(
-                        after: observedLifecycle,
-                        timeout: eventFallbackDelay
-                    )
-                }.value
-                snapshot = discovery.snapshot()
-                if !changed,
-                   snapshot.target == nil {
-                    discovery.retryResolution()
-                }
+            if HelperQuit.shared.isRequested {
+                try? store.saveStatus(MonitorOSSessionStatus(state: .stopped, message: "Stopped"))
+                exit(0)
             }
+            let observedLifecycle = lifecycleChanges.snapshot()
+            let settings = store.loadSettings()
 
-            let target = snapshot.target!
-            print("monitorOS Helper: discovered sink \(target)")
-
-            let displayWaitGeneration = lifecycleChanges.snapshot()
-            if displayController.retainedDisplayIsSleepingOrInactive {
-                print(
-                    "monitorOS Helper: retained virtual display is asleep; " +
-                    "waiting for lifecycle change"
+            if !settings.streamingEnabled {
+                displayController.releaseRetainedDisplay(
+                    reason: "streaming stopped from the menu bar"
                 )
-                await Task.detached {
-                    _ = lifecycleChanges.waitForChange(
-                        after: displayWaitGeneration,
-                        timeout: eventFallbackDelay
-                    )
-                }.value
+                status.update(MonitorOSSessionStatus(
+                    state: .stopped,
+                    message: "Stopped"
+                ))
+                _ = await waitForChange(after: observedLifecycle, timeout: eventFallbackDelay)
                 continue
             }
 
-            let sessionGeneration = lifecycleChanges.snapshot()
-            do {
-                try await runSession(
-                    target: target,
-                    displayController: displayController
-                )
-            } catch {
-                fputs(
-                    "monitorOS Helper: session failed: \(error)\n",
-                    stderr
-                )
+            if sleepWatch.isSleeping {
+                status.update(MonitorOSSessionStatus(
+                    state: .waiting,
+                    message: "Waiting for the Mac to wake"
+                ))
+                _ = await waitForChange(after: observedLifecycle, timeout: eventFallbackDelay)
+                continue
+            }
+
+            // The 5K Linux appliance wins when both kinds of receiver are
+            // present: it is the uncompressed path.
+            let snapshot = discovery.snapshot()
+            if let target = snapshot.target {
+                print("monitorOS Helper: discovered sink \(target)")
 
                 if displayController.retainedDisplayIsSleepingOrInactive {
                     print(
                         "monitorOS Helper: retained virtual display is asleep; " +
                         "waiting for lifecycle change"
                     )
+                    status.update(MonitorOSSessionStatus(
+                        state: .waiting,
+                        message: "Display asleep",
+                        receiverKind: .linuxAppliance,
+                        receiverName: "iMac 5K"
+                    ))
+                    _ = await waitForChange(after: observedLifecycle, timeout: eventFallbackDelay)
                     continue
                 }
 
-                print(
-                    "monitorOS Helper: waiting for lifecycle change " +
-                    "(\(Int(reconnectFallbackDelay * 1000))ms fallback)"
-                )
-                await Task.detached {
-                    _ = lifecycleChanges.waitForChange(
-                        after: sessionGeneration,
-                        timeout: reconnectFallbackDelay
+                let sessionGeneration = lifecycleChanges.snapshot()
+                do {
+                    try await runSession(
+                        target: target,
+                        settings: settings,
+                        store: store,
+                        displayController: displayController,
+                        status: status,
+                        sleepWatch: sleepWatch
                     )
-                }.value
+                } catch {
+                    fputs(
+                        "monitorOS Helper: session failed: \(error)\n",
+                        stderr
+                    )
+                    status.update(MonitorOSSessionStatus(
+                        state: .waiting,
+                        message: String(describing: error),
+                        receiverKind: .linuxAppliance,
+                        receiverName: "iMac 5K"
+                    ))
+
+                    if displayController.retainedDisplayIsSleepingOrInactive {
+                        print(
+                            "monitorOS Helper: retained virtual display is asleep; " +
+                            "waiting for lifecycle change"
+                        )
+                        continue
+                    }
+
+                    print(
+                        "monitorOS Helper: waiting for lifecycle change " +
+                        "(\(Int(reconnectFallbackDelay * 1000))ms fallback)"
+                    )
+                    _ = await waitForChange(after: sessionGeneration, timeout: reconnectFallbackDelay)
+                }
+                continue
+            }
+
+            if let receiver = macDiscovery.bestReceiver(allowWiFi: settings.allowWiFi) {
+                print("monitorOS Helper: discovered Mac receiver \(receiver.name)")
+                let sessionGeneration = lifecycleChanges.snapshot()
+                do {
+                    try await runMacReceiverSession(
+                        receiver: receiver,
+                        settings: settings,
+                        store: store,
+                        displayController: displayController,
+                        status: status,
+                        sleepWatch: sleepWatch
+                    )
+                } catch {
+                    fputs(
+                        "monitorOS Helper: Mac receiver session ended: \(error)\n",
+                        stderr
+                    )
+                    status.update(MonitorOSSessionStatus(
+                        state: .waiting,
+                        message: String(describing: error),
+                        receiverKind: .macReceiver,
+                        receiverName: receiver.name
+                    ))
+                    // Connection failures retry on the slower fallback so a
+                    // receiver that refuses us is not hammered.
+                    _ = await waitForChange(after: sessionGeneration, timeout: 2)
+                }
+                continue
+            }
+
+            displayController.releaseRetainedDisplay(
+                reason: "no receiver available"
+            )
+            status.update(MonitorOSSessionStatus(
+                state: .searching,
+                message: settings.allowWiFi
+                    ? "Looking for a receiver"
+                    : "Looking for a receiver on a cable"
+            ))
+            if let error = snapshot.error {
+                fputs(
+                    "monitorOS Helper: discovery: \(error)\n",
+                    stderr
+                )
+            }
+            let changed = await waitForChange(after: observedLifecycle, timeout: eventFallbackDelay)
+            if !changed, discovery.snapshot().target == nil {
+                discovery.retryResolution()
             }
         }
-
     }
 }

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 
 pub const DEFAULT_CONTROL_BIND: &str = "[::]:5203";
 pub const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight/acpi_video0";
+pub const BACKLIGHT_CLASS_ROOT: &str = "/sys/class/backlight";
 
 const MESSAGE_MAGIC: &[u8; 8] = b"MOSBRT01";
 const MESSAGE_SET_MAGIC: &[u8; 8] = b"MOSBRS01";
@@ -76,25 +77,18 @@ impl ControlServer {
             ));
         }
 
-        let initial_unit =
-            raw_to_logical_unit(raw_brightness, max_brightness) as u8;
+        let initial_unit = raw_to_logical_unit(raw_brightness, max_brightness) as u8;
         let current_unit = Arc::new(Mutex::new(initial_unit));
 
         let mut pipe_fds = [-1_i32; 2];
-        let pipe_result = unsafe {
-            libc::pipe2(
-                pipe_fds.as_mut_ptr(),
-                libc::O_CLOEXEC | libc::O_NONBLOCK,
-            )
-        };
+        let pipe_result =
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
         if pipe_result != 0 {
             return Err(io::Error::last_os_error());
         }
 
-        let brightness_read =
-            unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let brightness_write =
-            Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
+        let brightness_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let brightness_write = Arc::new(unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) });
 
         publish_output(brightness_write.as_raw_fd(), initial_unit)?;
 
@@ -168,10 +162,7 @@ impl ControlServer {
             return Err(error);
         }
 
-        publish_output(
-            self.brightness_write.as_raw_fd(),
-            *current_unit,
-        )
+        publish_output(self.brightness_write.as_raw_fd(), *current_unit)
     }
 }
 
@@ -198,15 +189,11 @@ fn serve(
                             &client_current,
                             client_write.as_raw_fd(),
                         ) {
-                            eprintln!(
-                                "monitorosd: control client ended with error: {error}"
-                            );
+                            eprintln!("monitorosd: control client ended with error: {error}");
                         }
                     })
                 {
-                    eprintln!(
-                        "monitorosd: control client thread failed: {error}"
-                    );
+                    eprintln!("monitorosd: control client thread failed: {error}");
                 }
             }
             Err(error) => {
@@ -240,43 +227,32 @@ fn handle_client(
 
         match parse_message(&message)? {
             ControlRequest::BrightnessStep(step) => {
-                let mut current = current_unit.lock().map_err(|_| {
-                    io::Error::other("brightness state lock poisoned")
-                })?;
+                let mut current = current_unit
+                    .lock()
+                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
                 let old_unit = u32::from(*current);
-                let target_unit =
-                    stepped_logical_brightness(old_unit, step);
-                apply_unit(
-                    backlight_root,
-                    max_brightness,
-                    old_unit,
-                    target_unit,
-                )?;
+                let target_unit = stepped_logical_brightness(old_unit, step);
+                apply_unit(backlight_root, max_brightness, old_unit, target_unit)?;
                 *current = target_unit as u8;
                 publish_output(brightness_output_fd, target_unit as u8)?;
                 drop(current);
                 write_response(&mut stream, RESPONSE_MAGIC, target_unit as u8)?;
             }
             ControlRequest::SetBrightnessFineUnit(target_unit) => {
-                let mut current = current_unit.lock().map_err(|_| {
-                    io::Error::other("brightness state lock poisoned")
-                })?;
+                let mut current = current_unit
+                    .lock()
+                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
                 let old_unit = u32::from(*current);
-                apply_unit(
-                    backlight_root,
-                    max_brightness,
-                    old_unit,
-                    target_unit,
-                )?;
+                apply_unit(backlight_root, max_brightness, old_unit, target_unit)?;
                 *current = target_unit as u8;
                 publish_output(brightness_output_fd, target_unit as u8)?;
                 drop(current);
                 write_response(&mut stream, RESPONSE_MAGIC, target_unit as u8)?;
             }
             ControlRequest::QueryBrightness => {
-                let current = current_unit.lock().map_err(|_| {
-                    io::Error::other("brightness state lock poisoned")
-                })?;
+                let current = current_unit
+                    .lock()
+                    .map_err(|_| io::Error::other("brightness state lock poisoned"))?;
                 let unit = *current;
                 drop(current);
                 write_response(&mut stream, RESPONSE_MAGIC, unit)?;
@@ -287,19 +263,13 @@ fn handle_client(
             }
             ControlRequest::SetMute(muted) => {
                 apply_mute(muted)?;
-                write_response(
-                    &mut stream,
-                    MUTE_RESPONSE_MAGIC,
-                    u8::from(muted),
-                )?;
+                write_response(&mut stream, MUTE_RESPONSE_MAGIC, u8::from(muted))?;
             }
         }
     }
 }
 
-fn parse_message(
-    message: &[u8; MESSAGE_SIZE],
-) -> io::Result<ControlRequest> {
+fn parse_message(message: &[u8; MESSAGE_SIZE]) -> io::Result<ControlRequest> {
     if &message[..MESSAGE_MAGIC.len()] == MESSAGE_MAGIC {
         let step = match message[MESSAGE_MAGIC.len()] {
             COMMAND_BRIGHTNESS_DOWN => BrightnessStep::Down,
@@ -321,9 +291,7 @@ fn parse_message(
         if fine_unit > BRIGHTNESS_FINE_STEPS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "brightness fine unit {fine_unit} exceeds {BRIGHTNESS_FINE_STEPS}"
-                ),
+                format!("brightness fine unit {fine_unit} exceeds {BRIGHTNESS_FINE_STEPS}"),
             ));
         }
         return Ok(ControlRequest::SetBrightnessFineUnit(fine_unit));
@@ -368,9 +336,7 @@ fn apply_unit(
     if target_unit > BRIGHTNESS_FINE_STEPS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "brightness fine unit {target_unit} exceeds {BRIGHTNESS_FINE_STEPS}"
-            ),
+            format!("brightness fine unit {target_unit} exceeds {BRIGHTNESS_FINE_STEPS}"),
         ));
     }
 
@@ -379,9 +345,7 @@ fn apply_unit(
     if current_raw > max_brightness {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "current brightness {current_raw} exceeds max_brightness {max_brightness}"
-            ),
+            format!("current brightness {current_raw} exceeds max_brightness {max_brightness}"),
         ));
     }
 
@@ -398,26 +362,17 @@ fn apply_unit(
     Ok(())
 }
 
-fn stepped_logical_brightness(
-    current_unit: u32,
-    step: BrightnessStep,
-) -> u32 {
+fn stepped_logical_brightness(current_unit: u32, step: BrightnessStep) -> u32 {
     let delta = match step {
-        BrightnessStep::Down | BrightnessStep::Up => {
-            BRIGHTNESS_COARSE_UNITS
-        }
+        BrightnessStep::Down | BrightnessStep::Up => BRIGHTNESS_COARSE_UNITS,
         BrightnessStep::FineDown | BrightnessStep::FineUp => 1,
     };
 
     match step {
-        BrightnessStep::Down | BrightnessStep::FineDown => {
-            current_unit.saturating_sub(delta)
-        }
-        BrightnessStep::Up | BrightnessStep::FineUp => {
-            current_unit
-                .saturating_add(delta)
-                .min(BRIGHTNESS_FINE_STEPS)
-        }
+        BrightnessStep::Down | BrightnessStep::FineDown => current_unit.saturating_sub(delta),
+        BrightnessStep::Up | BrightnessStep::FineUp => current_unit
+            .saturating_add(delta)
+            .min(BRIGHTNESS_FINE_STEPS),
     }
 }
 
@@ -426,11 +381,9 @@ fn raw_to_logical_unit(raw: u32, max_brightness: u32) -> u32 {
         return SOFTWARE_DIM_FLOOR_UNIT;
     }
 
-    let physical_units =
-        BRIGHTNESS_FINE_STEPS - SOFTWARE_DIM_FLOOR_UNIT;
+    let physical_units = BRIGHTNESS_FINE_STEPS - SOFTWARE_DIM_FLOOR_UNIT;
     SOFTWARE_DIM_FLOOR_UNIT
-        + ((u64::from(raw) * u64::from(physical_units)
-            + u64::from(max_brightness) / 2)
+        + ((u64::from(raw) * u64::from(physical_units) + u64::from(max_brightness) / 2)
             / u64::from(max_brightness)) as u32
 }
 
@@ -439,10 +392,8 @@ fn logical_unit_to_raw(unit: u32, max_brightness: u32) -> u32 {
         return 0;
     }
 
-    let physical_units =
-        BRIGHTNESS_FINE_STEPS - SOFTWARE_DIM_FLOOR_UNIT;
-    ((u64::from(unit - SOFTWARE_DIM_FLOOR_UNIT)
-        * u64::from(max_brightness)
+    let physical_units = BRIGHTNESS_FINE_STEPS - SOFTWARE_DIM_FLOOR_UNIT;
+    ((u64::from(unit - SOFTWARE_DIM_FLOOR_UNIT) * u64::from(max_brightness)
         + u64::from(physical_units) / 2)
         / u64::from(physical_units)) as u32
 }
@@ -457,13 +408,7 @@ fn software_scale_for_unit(unit: u32) -> f64 {
 
 fn publish_output(fd: RawFd, fine_unit: u8) -> io::Result<()> {
     let byte = [fine_unit];
-    let written = unsafe {
-        libc::write(
-            fd,
-            byte.as_ptr().cast(),
-            byte.len(),
-        )
-    };
+    let written = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
     if written == 1 {
         return Ok(());
     }
@@ -484,11 +429,7 @@ fn publish_output(fd: RawFd, fine_unit: u8) -> io::Result<()> {
     ))
 }
 
-fn write_response(
-    stream: &mut impl Write,
-    magic: &[u8; 8],
-    value: u8,
-) -> io::Result<()> {
+fn write_response(stream: &mut impl Write, magic: &[u8; 8], value: u8) -> io::Result<()> {
     let mut response = [0_u8; RESPONSE_SIZE];
     response[..magic.len()].copy_from_slice(magic);
     response[magic.len()] = value;
@@ -497,14 +438,8 @@ fn write_response(
 
 fn apply_volume_unit(unit: u8) -> io::Result<()> {
     let scalar = volume_scalar(unit);
-    run_wpctl(&[
-        "set-volume",
-        "@DEFAULT_AUDIO_SINK@",
-        scalar.as_str(),
-    ])?;
-    println!(
-        "monitorosd: speaker volume {unit}/255 ({scalar})"
-    );
+    run_wpctl(&["set-volume", "@DEFAULT_AUDIO_SINK@", scalar.as_str()])?;
+    println!("monitorosd: speaker volume {unit}/255 ({scalar})");
     Ok(())
 }
 
@@ -534,6 +469,53 @@ fn run_wpctl(args: &[&str]) -> io::Result<()> {
     )))
 }
 
+/// The backlight the control server drives.
+///
+/// The iMac18,3 exposes the panel as `acpi_video0`, which stays the default.
+/// Another iMac (the iMac19,1, or a firmware that enumerates ACPI video
+/// differently) can name it otherwise, and a missing default would otherwise
+/// stop monitorosd before video starts. So when the default path has no
+/// `max_brightness`, pick the best candidate in the backlight class: any
+/// `acpi_video*` first, then the firmware, platform and raw kernel types.
+/// An explicit `--backlight-root` other than the default is always kept.
+pub fn resolve_backlight_root(requested: &Path, class_root: &Path) -> PathBuf {
+    if requested != Path::new(DEFAULT_BACKLIGHT_ROOT) || requested.join("max_brightness").is_file()
+    {
+        return requested.to_path_buf();
+    }
+
+    let Ok(entries) = fs::read_dir(class_root) else {
+        return requested.to_path_buf();
+    };
+    let mut candidates: Vec<(u8, String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let path = class_root.join(&name);
+            if !path.join("max_brightness").is_file() {
+                return None;
+            }
+            let kind = fs::read_to_string(path.join("type")).unwrap_or_default();
+            let rank = if name.starts_with("acpi_video") {
+                0
+            } else {
+                match kind.trim() {
+                    "firmware" => 1,
+                    "platform" => 2,
+                    "raw" => 3,
+                    _ => 4,
+                }
+            };
+            Some((rank, name, path))
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .map_or_else(|| requested.to_path_buf(), |(_, _, path)| path)
+}
+
 fn read_value(path: &Path) -> io::Result<u32> {
     let value = fs::read_to_string(path)?;
     value.trim().parse::<u32>().map_err(|error| {
@@ -554,19 +536,13 @@ fn write_value(path: &Path, value: u32) -> io::Result<()> {
     })
 }
 
-fn write_sysfs_value(
-    writer: &mut impl Write,
-    value: u32,
-) -> io::Result<()> {
+fn write_sysfs_value(writer: &mut impl Write, value: u32) -> io::Result<()> {
     let text = value.to_string();
     let written = writer.write(text.as_bytes())?;
     if written != text.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
-            format!(
-                "short sysfs write: wrote {written} of {} bytes",
-                text.len()
-            ),
+            format!("short sysfs write: wrote {written} of {} bytes", text.len()),
         ));
     }
     Ok(())
@@ -575,6 +551,62 @@ fn write_sysfs_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct BacklightClass(PathBuf);
+
+    impl BacklightClass {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "monitoros-backlight-test-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn device(&self, name: &str, kind: &str) {
+            let device = self.0.join(name);
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("max_brightness"), "100\n").unwrap();
+            fs::write(device.join("type"), format!("{kind}\n")).unwrap();
+        }
+
+        fn resolve(&self) -> PathBuf {
+            resolve_backlight_root(Path::new(DEFAULT_BACKLIGHT_ROOT), &self.0)
+        }
+    }
+
+    impl Drop for BacklightClass {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn backlight_falls_back_when_default_is_missing() {
+        let class = BacklightClass::new("fallback");
+        class.device("amdgpu_bl1", "raw");
+        class.device("acpi_video1", "firmware");
+        class.device("apple-panel-bl", "platform");
+        assert_eq!(class.resolve(), class.0.join("acpi_video1"));
+
+        let class = BacklightClass::new("ranked");
+        class.device("amdgpu_bl0", "raw");
+        class.device("gmux_backlight", "platform");
+        assert_eq!(class.resolve(), class.0.join("gmux_backlight"));
+    }
+
+    #[test]
+    fn backlight_keeps_requested_path_without_candidates() {
+        let class = BacklightClass::new("empty");
+        fs::create_dir_all(class.0.join("incomplete")).unwrap();
+        assert_eq!(class.resolve(), Path::new(DEFAULT_BACKLIGHT_ROOT));
+
+        let explicit = Path::new("/nonexistent/monitoros-backlight");
+        class.device("acpi_video0", "firmware");
+        assert_eq!(resolve_backlight_root(explicit, &class.0), explicit);
+    }
 
     #[test]
     fn protocol_accepts_steps_and_absolute_brightness() {
@@ -624,10 +656,7 @@ mod tests {
     fn hybrid_mapping_uses_all_physical_levels_above_floor() {
         assert_eq!(logical_unit_to_raw(0, 79), 0);
         assert_eq!(logical_unit_to_raw(12, 79), 0);
-        assert_eq!(
-            logical_unit_to_raw(SOFTWARE_DIM_FLOOR_UNIT, 79),
-            0
-        );
+        assert_eq!(logical_unit_to_raw(SOFTWARE_DIM_FLOOR_UNIT, 79), 0);
         assert_eq!(logical_unit_to_raw(64, 79), 79);
 
         for raw in 1..=79 {
@@ -639,40 +668,19 @@ mod tests {
 
     #[test]
     fn native_steps_continue_through_software_range() {
-        assert_eq!(
-            stepped_logical_brightness(64, BrightnessStep::Down),
-            60
-        );
-        assert_eq!(
-            stepped_logical_brightness(13, BrightnessStep::Down),
-            9
-        );
-        assert_eq!(
-            stepped_logical_brightness(1, BrightnessStep::FineDown),
-            0
-        );
-        assert_eq!(
-            stepped_logical_brightness(0, BrightnessStep::FineUp),
-            1
-        );
-        assert_eq!(
-            stepped_logical_brightness(64, BrightnessStep::Up),
-            64
-        );
+        assert_eq!(stepped_logical_brightness(64, BrightnessStep::Down), 60);
+        assert_eq!(stepped_logical_brightness(13, BrightnessStep::Down), 9);
+        assert_eq!(stepped_logical_brightness(1, BrightnessStep::FineDown), 0);
+        assert_eq!(stepped_logical_brightness(0, BrightnessStep::FineUp), 1);
+        assert_eq!(stepped_logical_brightness(64, BrightnessStep::Up), 64);
     }
 
     #[test]
     fn software_scale_is_identity_at_floor_and_zero_at_zero() {
         assert_eq!(software_scale_for_unit(0), 0.0);
+        assert!((software_scale_for_unit(SOFTWARE_DIM_FLOOR_UNIT) - 1.0).abs() < f64::EPSILON);
         assert!(
-            (software_scale_for_unit(SOFTWARE_DIM_FLOOR_UNIT) - 1.0)
-                .abs()
-                < f64::EPSILON
-        );
-        assert!(
-            (software_scale_for_unit(6)
-                - 6.0 / f64::from(SOFTWARE_DIM_FLOOR_UNIT))
-                .abs()
+            (software_scale_for_unit(6) - 6.0 / f64::from(SOFTWARE_DIM_FLOOR_UNIT)).abs()
                 < f64::EPSILON
         );
     }
@@ -698,10 +706,7 @@ mod tests {
         assert_eq!(volume_scalar(255), "1.000000");
 
         let mute = *b"MOSMTS01\x01";
-        assert_eq!(
-            parse_message(&mute).unwrap(),
-            ControlRequest::SetMute(true)
-        );
+        assert_eq!(parse_message(&mute).unwrap(), ControlRequest::SetMute(true));
         let unmute = *b"MOSMTS01\x00";
         assert_eq!(
             parse_message(&unmute).unwrap(),

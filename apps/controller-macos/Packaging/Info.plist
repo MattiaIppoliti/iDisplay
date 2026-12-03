@@ -24,6 +24,13 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_monitoros._tcp</string>
+        <string>_targetbridge._tcp</string>
+    </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>monitorOS finds your iMac or monitorOS Receiver over Thunderbolt, USB or the local network and streams your display to it.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

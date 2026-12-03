@@ -57,9 +57,20 @@ private struct MonitorOSAudioEndpoint: Equatable {
     }
 }
 
+/// Where the relay sends speaker audio when the receiver is not the Linux
+/// appliance. The PCM is interleaved S16LE stereo at 48 kHz.
+protocol MonitorOSAudioDestination: AnyObject, Sendable {
+    func sendAudio(pcm: [UInt8], frameCount: Int, ptsNanos: UInt64)
+    func setVolume(_ scalar: Float)
+    func setMute(_ muted: Bool)
+}
+
 final class MonitorOSAudioRelay: @unchecked Sendable {
-    private let endpoint: MonitorOSAudioEndpoint
-    private let controlSender: MonitorOSControlSender
+    // Linux appliance route: PCM over TCP 5204, volume over the control port.
+    private let endpoint: MonitorOSAudioEndpoint?
+    private let controlSender: MonitorOSControlSender?
+    // Mac receiver route: the session's TargetBridge connection.
+    private let destination: MonitorOSAudioDestination?
     private let queue = DispatchQueue(
         label: "org.monitoros.helper.audio",
         qos: .userInteractive
@@ -73,6 +84,7 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
     init(videoTarget: String) throws {
         endpoint = try MonitorOSAudioEndpoint(videoTarget: videoTarget)
         controlSender = try MonitorOSControlSender(videoTarget: videoTarget)
+        destination = nil
         localSocketFD = try Self.makeLocalSocket()
         let localFD = localSocketFD
         queue.async { [weak self] in
@@ -80,6 +92,21 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
         }
         print(
             "monitorOS Helper: iMac Speakers relay ready on " +
+            monitorOSAudioSocketPath
+        )
+    }
+
+    init(destination: MonitorOSAudioDestination) throws {
+        endpoint = nil
+        controlSender = nil
+        self.destination = destination
+        localSocketFD = try Self.makeLocalSocket()
+        let localFD = localSocketFD
+        queue.async { [weak self] in
+            self?.receiveLoop(fd: localFD)
+        }
+        print(
+            "monitorOS Helper: speaker relay to Mac receiver ready on " +
             monitorOSAudioSocketPath
         )
     }
@@ -144,6 +171,16 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
             let packet = Array(buffer[..<received])
             do {
                 switch try Self.decodeLocalMessage(packet) {
+                case .audio(let block) where destination != nil:
+                    destination?.sendAudio(
+                        pcm: block.pcm,
+                        frameCount: block.frameCount,
+                        ptsNanos: block.ptsNanos
+                    )
+                case .volume(let scalar) where destination != nil:
+                    destination?.setVolume(scalar)
+                case .mute(let muted) where destination != nil:
+                    destination?.setMute(muted)
                 case .audio(let block):
                     do {
                         try sendBlock(block)
@@ -156,9 +193,9 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
                         )
                     }
                 case .volume(let scalar):
-                    controlSender.setVolume(scalar)
+                    controlSender?.setVolume(scalar)
                 case .mute(let muted):
-                    controlSender.setMute(muted)
+                    controlSender?.setMute(muted)
                 }
             } catch {
                 fputs(
@@ -244,7 +281,7 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
             stateLock.unlock()
             print(
                 "monitorOS Helper: iMac Speakers connected to " +
-                "\(endpoint.host):\(endpoint.port)"
+                "\(endpoint?.host ?? "?"):\(endpoint?.port ?? "?")"
             )
             return fd
         }
@@ -270,6 +307,9 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
     }
 
     private func connectSocket() throws -> Int32 {
+        guard let endpoint else {
+            throw MonitorOSCaptureError("speaker relay has no network endpoint")
+        }
         var hints = addrinfo()
         hints.ai_family = AF_INET6
         hints.ai_socktype = SOCK_STREAM
@@ -794,7 +834,7 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
             )
             guard block.ptsNanos == 123_456_789,
                   block.frameCount == 1,
-                  block.pcm == [0x00, 0x20, 0x00, 0xe0],
+                  block.pcm == [0xff, 0x7f, 0x01, 0x80],
                   header.count == monitorOSAudioNetworkHeaderSize,
                   Array(header[..<8]) == monitorOSAudioMagic else {
                 return false

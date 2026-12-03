@@ -33,6 +33,60 @@ apps/audio-driver-macos/LICENSE.apple-null-audio.txt
 monitorOS-specific changes to this component are distributed under the same
 MIT terms.
 
+## TargetBridge receiver
+
+Location:
+
+```text
+apps/receiver-macos/
+```
+
+The monitorOS Receiver is a vendored copy of the TargetBridge pure-C receiver
+(`TBReceiverC/`) and its language files, from:
+
+```text
+https://github.com/swellweb/targetBridge
+```
+
+at revision:
+
+```text
+7008853f5f177025d4296fe0334314f60cc1df38
+```
+
+Upstream copyright:
+
+```text
+Copyright (c) 2026 Marco Caciotti
+```
+
+License: MIT. The complete upstream license notice is preserved in:
+
+```text
+apps/receiver-macos/LICENSE.targetbridge.txt
+```
+
+monitorOS changes: the product name and Bonjour instance prefix are build
+settings (`TB_PRODUCT_NAME`, `TB_BONJOUR_PREFIX`), the language files name the
+app "monitorOS", TEARDOWN packets may carry a stop reason that the idle
+screen shows (`src/stop_reason.h`), and the app bundle is assembled by
+`apps/receiver-macos/Makefile`. The wire protocol, TCP port 54321 and the
+`_targetbridge._tcp` service type are unchanged, so the receiver still works
+with TargetBridge senders. These changes are distributed under the same MIT
+terms.
+
+The receiver links FFmpeg (libavcodec, libavutil, libswscale) and SDL2. They
+are not vendored. `make -C apps/receiver-macos app` copies the Homebrew builds
+of those libraries, and everything they link, into the app bundle. Homebrew's
+FFmpeg is configured with `--enable-gpl` and pulls in x264 and x265, so a
+bundle built that way is a GPL-covered binary distribution. Anyone who
+redistributes it must meet the GPL and LGPL terms of the bundled libraries, or
+build FFmpeg without GPL components first.
+
+The Intel Catalina build uses FFmpeg n7.1.2 with GPL components disabled
+and SDL 2.32.10. Their source revisions and build flags are in
+`apps/receiver-macos/Packaging/build-catalina`.
+
 ## Qualified iMac hardware-support checkout used by the installer
 
 `install-imac` downloads a pinned checkout of:

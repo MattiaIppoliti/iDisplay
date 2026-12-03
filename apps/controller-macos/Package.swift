@@ -12,9 +12,15 @@ let package = Package(
             targets: ["MonitorOSController"]
         )
     ],
+    dependencies: [
+        .package(path: "../shared-macos")
+    ],
     targets: [
         .executableTarget(
             name: "MonitorOSController",
+            dependencies: [
+                .product(name: "MonitorOSShared", package: "shared-macos")
+            ],
             path: "Sources/MonitorOSController",
             linkerSettings: [
                 .linkedFramework("AppKit"),

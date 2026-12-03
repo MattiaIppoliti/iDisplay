@@ -12,6 +12,9 @@ let package = Package(
             targets: ["MonitorOSHelper"]
         )
     ],
+    dependencies: [
+        .package(path: "../shared-macos")
+    ],
     targets: [
         .target(
             name: "CGVirtualDisplayPrivate",
@@ -36,7 +39,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "MonitorOSHelper",
-            dependencies: ["MonitorOSCapture"],
+            dependencies: [
+                "MonitorOSCapture",
+                .product(name: "MonitorOSShared", package: "shared-macos")
+            ],
             path: "Sources/MonitorOSHelper",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -45,9 +51,12 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
-                .linkedFramework("SwiftUI")
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("VideoToolbox")
             ]
         ),
         .testTarget(

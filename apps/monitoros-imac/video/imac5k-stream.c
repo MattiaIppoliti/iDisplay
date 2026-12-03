@@ -26,6 +26,7 @@
 
 #include "imac5k-audio.h"
 #include "imac5k-kms.h"
+#include "imac5k-overlay.h"
 
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D7
@@ -38,6 +39,8 @@
 #define DEFAULT_BIND "[::]:5202"
 #define FRAME_HEADER_SIZE 64u
 #define FRAME_MAGIC_V2 "MOS5K002"
+#define CURSOR_MAGIC "MOSCUR01"
+#define STOP_MAGIC "MOSEND01"
 #define FRAME_FOURCC_YUVF 0x79757666u
 #define FRAME_YUV422_STRIDE 10240u
 #define FRAME_YUV422_BYTES 29491200u
@@ -146,6 +149,13 @@ struct frame_mailbox {
     bool closed;
     bool failed;
     int client_fd;
+    struct monitoros_overlay *cursor;
+    uint32_t crtc_id;
+    const char *stop_message;
+    bool cursor_ready;
+    bool cursor_visible;
+    uint32_t cursor_x;
+    uint32_t cursor_y;
 };
 
 struct renderer {
@@ -656,6 +666,115 @@ static int parse_frame_rects(const uint8_t *bytes,
     return 0;
 }
 
+/*
+ * Damage of one presented update, in panel pixels with a top-left origin. A
+ * full update (rect_count == 0 on the wire) invalidates the whole panel.
+ */
+static void damage_set_from_slot(const struct frame_slot *slot,
+                                 struct damage_set *damage)
+{
+    memset(damage, 0, sizeof(*damage));
+    if (slot->header.rect_count == 0u ||
+        slot->header.rect_count > FRAME_MAX_RECTS) {
+        damage->full = true;
+        return;
+    }
+
+    damage->rect_count = slot->header.rect_count;
+    memcpy(damage->rects, slot->rects,
+           (size_t)slot->header.rect_count * sizeof(slot->rects[0]));
+}
+
+/* Remember what each swap changed, newest last, for EGL buffer-age repair. */
+static void damage_history_push(struct renderer *renderer,
+                                const struct damage_set *damage)
+{
+    renderer->damage_history[renderer->damage_history_next] = *damage;
+    renderer->damage_history_next =
+        (renderer->damage_history_next + 1u) % DAMAGE_HISTORY_SLOTS;
+    if (renderer->damage_history_count < DAMAGE_HISTORY_SLOTS) {
+        renderer->damage_history_count += 1u;
+    }
+}
+
+/* back == 0 is the most recently pushed update. */
+static const struct damage_set *damage_history_get(
+    const struct renderer *renderer,
+    size_t back)
+{
+    if (back >= renderer->damage_history_count) {
+        return NULL;
+    }
+    const size_t index =
+        (renderer->damage_history_next + DAMAGE_HISTORY_SLOTS - 1u - back) %
+        DAMAGE_HISTORY_SLOTS;
+    return &renderer->damage_history[index];
+}
+
+static bool append_redraw_rects(const struct damage_set *damage,
+                                struct frame_rect *rects,
+                                size_t capacity,
+                                size_t *count)
+{
+    if (damage->full || damage->rect_count > capacity - *count) {
+        return false;
+    }
+    memcpy(rects + *count, damage->rects,
+           (size_t)damage->rect_count * sizeof(damage->rects[0]));
+    *count += damage->rect_count;
+    return true;
+}
+
+/*
+ * EGL_EXT_buffer_age: a back buffer of age N still holds the image presented
+ * N swaps ago, so it needs this update's damage plus the damage of the N - 1
+ * updates presented since. Age 0 (undefined contents), any full update in that
+ * window, missing history, or more rects than the scissor budget all fall
+ * back to a full redraw, which the caller reports by a false return.
+ */
+static bool build_partial_redraw_rects(const struct renderer *renderer,
+                                       const struct damage_set *current,
+                                       EGLint buffer_age,
+                                       struct frame_rect *rects,
+                                       size_t capacity,
+                                       size_t *count)
+{
+    *count = 0u;
+    if (current->full || current->rect_count == 0u || buffer_age <= 0) {
+        return false;
+    }
+
+    const size_t history_needed = (size_t)buffer_age - 1u;
+    if (history_needed > renderer->damage_history_count) {
+        return false;
+    }
+
+    if (!append_redraw_rects(current, rects, capacity, count)) {
+        *count = 0u;
+        return false;
+    }
+    for (size_t back = 0u; back < history_needed; ++back) {
+        const struct damage_set *previous = damage_history_get(renderer, back);
+        if (previous == NULL ||
+            !append_redraw_rects(previous, rects, capacity, count)) {
+            *count = 0u;
+            return false;
+        }
+    }
+    return *count > 0u;
+}
+
+/* Panel rects use a top-left origin; glScissor uses bottom-left. */
+static void frame_rect_to_gl_scissor(const struct frame_rect *rect,
+                                     GLint *x, GLint *y,
+                                     GLsizei *width, GLsizei *height)
+{
+    *x = (GLint)rect->x;
+    *y = (GLint)(MONITOROS_HEIGHT - rect->y - rect->height);
+    *width = (GLsizei)rect->width;
+    *height = (GLsizei)rect->height;
+}
+
 static int frame_mailbox_init(struct frame_mailbox *mailbox, int client_fd)
 {
     memset(mailbox, 0, sizeof(*mailbox));
@@ -879,6 +998,43 @@ static void frame_mailbox_release_display(struct frame_mailbox *mailbox,
     pthread_mutex_unlock(&mailbox->mutex);
 }
 
+static const char *stop_message(uint8_t reason)
+{
+    switch (reason) {
+    case 1: return "Your Mac is asleep";
+    case 2: return "Streaming stopped";
+    case 3: return "monitorOS was quit";
+    case 4: return "Screen capture failed";
+    case 5: return "Reconnecting";
+    default: return "Connection lost";
+    }
+}
+
+static void present_cursor(struct frame_mailbox *mailbox)
+{
+    if (mailbox->cursor_visible) {
+        monitoros_cursor_show(mailbox->cursor, mailbox->crtc_id,
+                              (int)mailbox->cursor_x, (int)mailbox->cursor_y);
+    } else {
+        monitoros_cursor_hide(mailbox->cursor, mailbox->crtc_id);
+    }
+}
+
+static void receive_cursor(struct frame_mailbox *mailbox, const uint8_t *header)
+{
+    uint32_t x, y;
+    memcpy(&x, header + 8, sizeof(x));
+    memcpy(&y, header + 12, sizeof(y));
+    pthread_mutex_lock(&mailbox->mutex);
+    mailbox->cursor_x = ntohl(x);
+    mailbox->cursor_y = ntohl(y);
+    mailbox->cursor_visible = header[16]
+        && mailbox->cursor_x < MONITOROS_WIDTH
+        && mailbox->cursor_y < MONITOROS_HEIGHT;
+    if (mailbox->cursor_ready) present_cursor(mailbox);
+    pthread_mutex_unlock(&mailbox->mutex);
+}
+
 static void *receiver_thread_main(void *data)
 {
     struct frame_mailbox *mailbox = data;
@@ -925,6 +1081,18 @@ static void *receiver_thread_main(void *data)
             frame_mailbox_cancel_receive(mailbox, slot);
             frame_mailbox_close(mailbox, true);
             return NULL;
+        }
+
+        if (memcmp(raw_header, STOP_MAGIC, 8) == 0) {
+            mailbox->stop_message = stop_message(raw_header[8]);
+            frame_mailbox_cancel_receive(mailbox, slot);
+            frame_mailbox_close(mailbox, false);
+            return NULL;
+        }
+        if (memcmp(raw_header, CURSOR_MAGIC, 8) == 0) {
+            receive_cursor(mailbox, raw_header);
+            frame_mailbox_cancel_receive(mailbox, slot);
+            continue;
         }
 
         if (parse_frame_header(raw_header, &slot->header) != 0) {
@@ -1222,6 +1390,26 @@ static struct drm_fb *framebuffer_for_bo(struct gbm_bo *bo)
 
     gbm_bo_set_user_data(bo, framebuffer, drm_fb_destroy_callback);
     return framebuffer;
+}
+
+/* Whole-token match in a space-separated EGL/GL extension string. */
+static bool extension_list_contains(const char *list, const char *name)
+{
+    if (list == NULL || name == NULL || name[0] == '\0') {
+        return false;
+    }
+
+    const size_t name_length = strlen(name);
+    const char *cursor = list;
+    while ((cursor = strstr(cursor, name)) != NULL) {
+        const bool starts = cursor == list || cursor[-1] == ' ';
+        const char end = cursor[name_length];
+        if (starts && (end == '\0' || end == ' ')) {
+            return true;
+        }
+        cursor += name_length;
+    }
+    return false;
 }
 
 static int renderer_init(struct renderer *renderer, int drm_fd,
@@ -1810,6 +1998,228 @@ static void print_metrics(const struct stream_metrics *metrics,
            timing_mean(&metrics->total), metrics->total.max_ms);
 }
 
+static void encode_test_header(uint8_t bytes[FRAME_HEADER_SIZE],
+                               uint64_t frame_id,
+                               uint32_t size_y,
+                               uint32_t rect_count)
+{
+    memset(bytes, 0, FRAME_HEADER_SIZE);
+    memcpy(bytes, FRAME_MAGIC_V2, 8);
+    write_be32(bytes + 8, FRAME_HEADER_SIZE);
+    write_be64(bytes + 12, frame_id);
+    write_be64(bytes + 20, 1000000000ULL + frame_id);
+    write_be32(bytes + 28, MONITOROS_WIDTH);
+    write_be32(bytes + 32, MONITOROS_HEIGHT);
+    write_be32(bytes + 36, FRAME_FOURCC_YUVF);
+    write_be32(bytes + 40, 1u);
+    write_be32(bytes + 44, FRAME_YUV422_STRIDE);
+    write_be32(bytes + 48, 0u);
+    write_be32(bytes + 52, size_y);
+    write_be32(bytes + 56, 0u);
+    write_be32(bytes + 60, rect_count);
+}
+
+static void encode_test_rect(uint8_t *bytes, uint32_t x, uint32_t y,
+                             uint32_t width, uint32_t height)
+{
+    write_be32(bytes, x);
+    write_be32(bytes + 4, y);
+    write_be32(bytes + 8, width);
+    write_be32(bytes + 12, height);
+}
+
+static struct damage_set test_damage(uint32_t x, uint32_t y,
+                                     uint32_t width, uint32_t height)
+{
+    struct damage_set damage = {0};
+    damage.rect_count = 1u;
+    damage.rects[0] = (struct frame_rect){x, y, width, height};
+    return damage;
+}
+
+#define SELF_TEST_CHECK(condition)                                        \
+    do {                                                                  \
+        if (!(condition)) {                                               \
+            fprintf(stderr, "self-test failed at line %d: %s\n",          \
+                    __LINE__, #condition);                                \
+            return 1;                                                     \
+        }                                                                 \
+    } while (0)
+
+/*
+ * Hardware-free checks of the transport parser and the buffer-age damage
+ * history. Rejection cases print the same diagnostics the live path would.
+ */
+static int self_test(void)
+{
+    uint8_t raw[FRAME_HEADER_SIZE];
+    struct frame_header header;
+
+    SELF_TEST_CHECK(strcmp(stop_message(1), "Your Mac is asleep") == 0);
+    SELF_TEST_CHECK(strcmp(stop_message(4), "Screen capture failed") == 0);
+    SELF_TEST_CHECK(strcmp(stop_message(255), "Connection lost") == 0);
+    encode_test_header(raw, 7u, FRAME_YUV422_BYTES, 0u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) == 0);
+    SELF_TEST_CHECK(header.frame_id == 7u);
+    SELF_TEST_CHECK(header.pts_nanos == 1000000007ULL);
+    SELF_TEST_CHECK(header.size_y == FRAME_YUV422_BYTES);
+    SELF_TEST_CHECK(header.rect_count == 0u);
+
+    puts("self-test: the next rejections are expected");
+    raw[0] = 'X';
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
+    encode_test_header(raw, 0u, FRAME_YUV422_BYTES, 0u);
+    write_be32(raw + 28, 2560u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
+    encode_test_header(raw, 0u, FRAME_YUV422_BYTES - 2u, 0u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
+    encode_test_header(raw, 0u, FRAME_YUV422_BYTES, 1u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
+    encode_test_header(raw, 0u, 64u, FRAME_MAX_RECTS + 1u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &header) != 0);
+
+    struct frame_slot slot;
+    memset(&slot, 0, sizeof(slot));
+    uint8_t rects[2u * FRAME_RECT_DESCRIPTOR_SIZE];
+    encode_test_rect(rects, 0u, 0u, 16u, 8u);
+    encode_test_rect(rects + FRAME_RECT_DESCRIPTOR_SIZE,
+                     MONITOROS_WIDTH - 4u, MONITOROS_HEIGHT - 2u, 4u, 2u);
+    encode_test_header(raw, 1u, 16u * 8u * 2u + 4u * 2u * 2u, 2u);
+    SELF_TEST_CHECK(parse_frame_header(raw, &slot.header) == 0);
+    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) == 0);
+    SELF_TEST_CHECK(slot.rects[1].x == MONITOROS_WIDTH - 4u);
+
+    slot.header.size_y += 2u;
+    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
+    slot.header.size_y -= 2u;
+    encode_test_rect(rects, 1u, 0u, 16u, 8u);
+    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
+    encode_test_rect(rects, MONITOROS_WIDTH - 8u, 0u, 16u, 8u);
+    SELF_TEST_CHECK(parse_frame_rects(rects, &slot) != 0);
+    puts("self-test: end of expected rejections");
+
+    SELF_TEST_CHECK(extension_list_contains(
+        "EGL_KHR_image EGL_EXT_buffer_age EGL_MESA_x", "EGL_EXT_buffer_age"));
+    SELF_TEST_CHECK(extension_list_contains("EGL_EXT_buffer_age",
+                                            "EGL_EXT_buffer_age"));
+    SELF_TEST_CHECK(!extension_list_contains("EGL_EXT_buffer_age_v2",
+                                             "EGL_EXT_buffer_age"));
+    SELF_TEST_CHECK(!extension_list_contains("XEGL_EXT_buffer_age",
+                                             "EGL_EXT_buffer_age"));
+    SELF_TEST_CHECK(!extension_list_contains(NULL, "EGL_EXT_buffer_age"));
+
+    struct damage_set from_slot;
+    damage_set_from_slot(&slot, &from_slot);
+    SELF_TEST_CHECK(!from_slot.full && from_slot.rect_count == 2u);
+    slot.header.rect_count = 0u;
+    damage_set_from_slot(&slot, &from_slot);
+    SELF_TEST_CHECK(from_slot.full);
+
+    struct renderer renderer;
+    memset(&renderer, 0, sizeof(renderer));
+    struct frame_rect redraw[REDRAW_MAX_RECTS];
+    size_t redraw_count = 0u;
+    const struct damage_set a = test_damage(0u, 0u, 2u, 2u);
+    const struct damage_set b = test_damage(10u, 10u, 2u, 2u);
+    const struct damage_set c = test_damage(20u, 20u, 2u, 2u);
+    struct damage_set full = {0};
+    full.full = true;
+
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, 2, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    damage_history_push(&renderer, &a);
+    damage_history_push(&renderer, &b);
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, 0, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(build_partial_redraw_rects(
+        &renderer, &c, 1, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(redraw_count == 1u && redraw[0].x == 20u);
+    SELF_TEST_CHECK(build_partial_redraw_rects(
+        &renderer, &c, 3, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(redraw_count == 3u && redraw[1].x == 10u &&
+                    redraw[2].x == 0u);
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, 4, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &full, 1, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    damage_history_push(&renderer, &full);
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, 2, redraw, REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, 2, redraw, 1u, &redraw_count));
+
+    for (size_t i = 0u; i < DAMAGE_HISTORY_SLOTS + 3u; ++i) {
+        damage_history_push(&renderer, &b);
+    }
+    damage_history_push(&renderer, &a);
+    SELF_TEST_CHECK(renderer.damage_history_count == DAMAGE_HISTORY_SLOTS);
+    SELF_TEST_CHECK(damage_history_get(&renderer, 0u)->rects[0].x == 0u);
+    SELF_TEST_CHECK(damage_history_get(&renderer, 1u)->rects[0].x == 10u);
+    SELF_TEST_CHECK(damage_history_get(&renderer, DAMAGE_HISTORY_SLOTS) ==
+                    NULL);
+    SELF_TEST_CHECK(build_partial_redraw_rects(
+        &renderer, &c, (EGLint)DAMAGE_HISTORY_SLOTS + 1, redraw,
+        REDRAW_MAX_RECTS, &redraw_count));
+    SELF_TEST_CHECK(redraw_count == DAMAGE_HISTORY_SLOTS + 1u);
+    SELF_TEST_CHECK(!build_partial_redraw_rects(
+        &renderer, &c, (EGLint)DAMAGE_HISTORY_SLOTS + 2, redraw,
+        REDRAW_MAX_RECTS, &redraw_count));
+
+    GLint x = 0;
+    GLint y = 0;
+    GLsizei width = 0;
+    GLsizei height = 0;
+    const struct frame_rect top_left = {0u, 0u, 100u, 50u};
+    frame_rect_to_gl_scissor(&top_left, &x, &y, &width, &height);
+    SELF_TEST_CHECK(x == 0 && y == (GLint)MONITOROS_HEIGHT - 50 &&
+                    width == 100 && height == 50);
+    const struct frame_rect bottom = {
+        MONITOROS_WIDTH - 2u, MONITOROS_HEIGHT - 4u, 2u, 4u};
+    frame_rect_to_gl_scissor(&bottom, &x, &y, &width, &height);
+    SELF_TEST_CHECK(x == (GLint)MONITOROS_WIDTH - 2 && y == 0);
+
+    SELF_TEST_CHECK(brightness_software_scale(0u) == 0.0);
+    SELF_TEST_CHECK(brightness_software_scale(
+                        BRIGHTNESS_SOFTWARE_FLOOR_UNIT) == 1.0);
+    SELF_TEST_CHECK(brightness_software_scale(BRIGHTNESS_FINE_STEPS) == 1.0);
+
+    char host[64];
+    char service[16];
+    SELF_TEST_CHECK(split_bind_target("[fe80::1%thunderbolt0]:5202",
+                                      host, sizeof(host),
+                                      service, sizeof(service)) == 0);
+    SELF_TEST_CHECK(strcmp(host, "fe80::1%thunderbolt0") == 0 &&
+                    strcmp(service, "5202") == 0);
+    SELF_TEST_CHECK(split_bind_target("127.0.0.1:5202", host, sizeof(host),
+                                      service, sizeof(service)) != 0);
+
+    int sockets[2];
+    struct frame_mailbox mailbox;
+    SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
+    memset(raw, 0, sizeof(raw));
+    memcpy(raw, CURSOR_MAGIC, 8);
+    write_be32(raw + 8, 320u);
+    write_be32(raw + 12, 240u);
+    raw[16] = 1u;
+    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
+
+    memset(raw, 0, sizeof(raw));
+    memcpy(raw, STOP_MAGIC, 8);
+    raw[8] = 2u;
+    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
+    receiver_thread_main(&mailbox);
+    SELF_TEST_CHECK(mailbox.closed && !mailbox.failed && mailbox.ready_count == 0);
+    SELF_TEST_CHECK(mailbox.cursor_visible && mailbox.cursor_x == 320u && mailbox.cursor_y == 240u);
+    SELF_TEST_CHECK(mailbox.stop_message && strcmp(mailbox.stop_message, "Streaming stopped") == 0);
+    frame_mailbox_destroy(&mailbox);
+    close(sockets[0]);
+    close(sockets[1]);
+
+    puts("imac5k-stream self-test passed");
+    return 0;
+}
+
 static void usage(const char *program)
 {
     printf("usage: %s [--device /dev/dri/cardN] [--bind TARGET] "
@@ -1894,6 +2304,8 @@ int main(int argc, char **argv)
     pthread_t receiver_thread;
     bool receiver_started = false;
     struct renderer renderer = {0};
+    struct monitoros_overlay cursor = {0};
+    struct monitoros_overlay startup = {0};
     struct monitoros_scanout_target target = {0};
     struct stream_metrics metrics = {0};
     struct monitoros_audio_sink *audio_sink = NULL;
@@ -1979,6 +2391,13 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     frame_mailbox_initialized = true;
+    frame_mailbox.cursor = &cursor;
+    frame_mailbox.crtc_id = target.crtc_id;
+    char capabilities[] = "MOSCAP010";
+    if (monitoros_overlay_present(&startup, drm_fd, &target, NULL)
+        && monitoros_cursor_init(&cursor, drm_fd, target.crtc_id)) capabilities[8] = '1';
+    (void)send(client_fd, capabilities, sizeof(capabilities) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+
 
     const int thread_result =
         pthread_create(&receiver_thread, NULL, receiver_thread_main,
@@ -2093,6 +2512,11 @@ int main(int argc, char **argv)
             render_ms, flip_ms, total_ms);
 
         if (metrics.frames == 1u) {
+            monitoros_overlay_destroy(&startup);
+            pthread_mutex_lock(&frame_mailbox.mutex);
+            frame_mailbox.cursor_ready = true;
+            present_cursor(&frame_mailbox);
+            pthread_mutex_unlock(&frame_mailbox.mutex);
             printf("first frame visible: id=%llu pts=%llu\n",
                    (unsigned long long)slot->header.frame_id,
                    (unsigned long long)slot->header.pts_nanos);
@@ -2140,6 +2564,15 @@ cleanup:
             fprintf(stderr, "failed to complete final KMS page flip\n");
             result = 1;
         }
+    }
+
+    monitoros_overlay_destroy(&startup);
+    monitoros_cursor_hide(&cursor, target.crtc_id);
+    monitoros_overlay_destroy(&cursor);
+    if (!stop_requested && frame_mailbox_initialized) {
+        const char *message = frame_mailbox.stop_message ? frame_mailbox.stop_message : stop_message(0);
+        printf("receiver session ended: %s\n", message);
+        monitoros_show_stop_message(drm_fd, &target, message, &stop_requested);
     }
 
     if (drm_fd >= 0 && target.crtc_id != 0) {

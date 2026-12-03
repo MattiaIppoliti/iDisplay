@@ -35,7 +35,11 @@ impl Daemon {
         ));
         fs::create_dir(&root).unwrap();
         let control_port = 30_000 + (instance % 20_000) as u16;
-        let control_bind = format!("127.0.0.1:{control_port}");
+        let control_bind = format!("[::1]:{control_port}");
+        let backlight = root.join("backlight");
+        fs::create_dir(&backlight).unwrap();
+        fs::write(backlight.join("max_brightness"), "100\n").unwrap();
+        fs::write(backlight.join("brightness"), "50\n").unwrap();
         for name in if stub_ip {
             &["ip", "modprobe"][..]
         } else {
@@ -47,6 +51,7 @@ impl Daemon {
         let log = fs::File::create(root.join("daemon.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_monitorosd"));
         command.arg("--drm-sysfs-root").arg(root.join("drm"));
+        command.arg("--backlight-root").arg(backlight);
         if !discover {
             command.args(["--device", "/dev/dri/test-override"]);
         }

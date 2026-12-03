@@ -154,12 +154,21 @@ macOS volume and mute controls are relayed to the iMac as well.
 
 > [!IMPORTANT]
 > monitorOS currently targets **iMac18,3** — the 2017 27-inch Retina 5K iMac.
+>
+> The **2019 27-inch Retina 5K iMac (`iMac19,1`)** is supported experimentally
+> with a Radeon Pro 570X, 575X or 580X. It uses the same 5K panel family, the
+> same CS8409 audio codec ID (`0x106b1000`) and, on those GPUs, the same
+> Polaris display engine as the iMac18,3. It has not been validated on real
+> hardware yet. The build-to-order **Radeon Pro Vega 48** is a different display
+> engine (DCE 12) that the qualified 5K kernel stack does not cover; the
+> installer stops there unless you explicitly accept an unvalidated GPU.
 
 ### What you need
 
 #### iMac
 
-- 2017 27-inch Retina 5K iMac (`iMac18,3`);
+- 2017 27-inch Retina 5K iMac (`iMac18,3`), or experimentally a 2019
+  27-inch Retina 5K iMac (`iMac19,1`) with a Radeon Pro 570X/575X/580X;
 - Omarchy with `linux-omarchy`;
 - Limine bootloader;
 - network access during installation;
@@ -204,7 +213,8 @@ curl -fsSL https://raw.githubusercontent.com/eriskhan/monitorOS/main/scripts/ins
 
 The installer:
 
-- verifies the supported iMac18,3 environment;
+- verifies the supported iMac18,3 or iMac19,1 environment (on an iMac19,1
+  it also checks the GPU and the CS8409 codec subsystem ID);
 - installs the required runtime dependencies;
 - verifies or installs the qualified native 5K display support;
 - verifies or installs the required iMac audio support;
@@ -250,6 +260,100 @@ From there:
 
 Connection and reconnection are automatic during normal operation.
 
+## Any Mac as a display: monitorOS Receiver
+
+The Linux appliance is the uncompressed, lowest-latency path, and it only runs
+on the 27-inch Retina 5K iMacs. For every other Mac, including iMacs and
+MacBooks from 2012 on, monitorOS ships a second receiver: **monitorOS
+Receiver**, a macOS app that shows the stream full screen on the receiving
+Mac's own display.
+
+It is the receiver from [TargetBridge](https://github.com/swellweb/targetBridge),
+vendored in [`apps/receiver-macos`](apps/receiver-macos). It keeps the
+TargetBridge wire protocol and Bonjour service type (`_targetbridge._tcp`), so
+it also accepts TargetBridge senders.
+
+| | iMac 5K Linux appliance | monitorOS Receiver |
+| --- | --- | --- |
+| Receiving Mac | iMac18,3, iMac19,1 (experimental) | Intel Mac on macOS 10.15 or newer with the Catalina build, or Apple silicon with a native build |
+| Software on the receiver | Omarchy, booted into monitorOS Appliance | an app on its normal macOS |
+| Video | uncompressed 4:2:2, 5120×2880 | HEVC or H.264, at the receiver's native resolution (H.264 caps at 4096 pixels wide) |
+| Links | Thunderbolt | Thunderbolt, USB, Ethernet, Wi-Fi (opt-in) |
+| Brightness keys | yes | no |
+| Speakers and volume keys | yes | yes |
+
+The Mac sending the display picks the receiver on its own: the 5K appliance
+when one is connected, otherwise the monitorOS Receiver on the fastest link
+(Thunderbolt, then USB, then Ethernet, then Wi-Fi when allowed).
+
+For a native build with Homebrew’s FFmpeg and SDL2, check the minimum macOS
+version printed by the build before launching on the receiving Mac:
+
+```sh
+brew install ffmpeg sdl2 pkgconf dylibbundler
+make -C apps/receiver-macos app
+open "apps/receiver-macos/dist/monitorOS Receiver.app"
+```
+
+For an Intel iMac, including on Catalina, build on macOS with Xcode or
+Command Line Tools, `pkgconf` and `dylibbundler` installed:
+
+```sh
+bash apps/receiver-macos/Packaging/build-catalina
+```
+
+The Intel bundle is written to `apps/receiver-macos/dist/intel`. The Catalina
+build compiles pinned FFmpeg and SDL2 sources with a 10.15
+deployment target. Each build derives the minimum supported macOS from the
+executable and every bundled library and checks their architecture. The
+Homebrew build can require a newer macOS than the Catalina build.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing
+either build.
+
+## Menu bar
+
+monitorOS adds a display icon to the menu bar. It shows the live link,
+resolution, frame rate, bitrate, round-trip time and codec, and lets you:
+
+- start and stop streaming;
+- choose **Extended Display** or **Mirror Main Display**;
+- place the extended display right, left, above or below the main display, or
+  keep the arrangement from System Settings;
+- choose the codec for Mac receivers (Automatic, HEVC, H.264);
+- allow Wi-Fi connections, which are off by default;
+- keep the Mac awake while streaming;
+- export a diagnostics zip (logs, settings, status, system summary) to the
+  Desktop;
+- **Repair Connection**, which restarts the streaming helper and rediscovers
+  every receiver;
+- **Use This Mac's Screen as Main**, shown when macOS has made the monitorOS
+  display the main one.
+
+Keep awake holds a display-sleep assertion while a session streams. Closing a
+MacBook's lid is a different case: macOS keeps a Mac awake lid-closed only on
+power and with an external display attached. Whether macOS treats the
+monitorOS virtual display as that external display has not been tested yet.
+To check it, stream to a receiver, connect power, close the lid and see
+whether the receiver keeps showing the desktop.
+
+On a monitorOS Receiver the pointer is drawn by the receiver itself from
+position updates sent 120 times a second, so it does not wait for video
+frames. When a session ends, the receiver says why: the Mac went to sleep,
+streaming was stopped, monitorOS was quit, the Mac could not share its screen,
+or the connection was lost. The Linux appliance briefly shows the reason
+before powering down the panel. It renders a hardware pointer when KMS accepts
+a cursor plane and otherwise captures the host pointer in the video.
+
+In mirror mode the Mac's own screen becomes a mirror of the receiver-shaped
+virtual display, so the desktop takes the receiver's exact shape: 16:9 on a 5K
+iMac, 16:10 on a MacBook. The receiver gets the full picture with no bands; the
+Mac's own screen shows it letterboxed while mirroring.
+
+On a monitorOS Receiver, quality is automatic. When the link drops frames the
+helper steps down to 75% and then 50% of the receiver's resolution, then to 30
+fps, and climbs back after 15 calm seconds. Wi-Fi sessions start at 75%.
+
 ## Created by
 
 monitorOS is created and maintained by
@@ -274,9 +378,11 @@ Special thanks to:
 | [mdns-sd](https://crates.io/crates/mdns-sd) | Bonjour / mDNS discovery |
 | [libc](https://crates.io/crates/libc) | Low-level Rust system interfaces |
 | Apple's NullAudio AudioServerPlugIn sample | Foundation of the monitorOS CoreAudio output device |
+| [TargetBridge](https://github.com/swellweb/targetBridge) | The monitorOS Receiver app for Macs other than the 5K iMacs |
+| [FFmpeg](https://ffmpeg.org/) and [SDL2](https://www.libsdl.org/) | Video decoding and presentation in the monitorOS Receiver |
 
 monitorOS also relies on macOS technologies including **CGVirtualDisplay,
-ScreenCaptureKit, Metal, ColorSync and CoreAudio**.
+ScreenCaptureKit, Metal, VideoToolbox, ColorSync and CoreAudio**.
 
 For exact provenance, pinned upstream revisions and license boundaries, see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -26,6 +26,7 @@ jobs:
             libgbm-dev \
             libegl-dev \
             libgles-dev \
+            libcairo2-dev \
             libasound2-dev \
             libsamplerate0-dev \
             pkg-config
@@ -62,6 +63,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test shared settings package
+        run: swift test --package-path apps/shared-macos
+
+      - name: Test monitorOS Receiver
+        run: make -C apps/receiver-macos test
+
+      - name: Build monitorOS Receiver
+        run: |
+          brew install ffmpeg sdl2 pkgconf dylibbundler
+          make -C apps/receiver-macos app
+
       - name: Test helper package
         run: swift test --package-path apps/helper-macos
 
@@ -78,3 +90,11 @@ jobs:
 
       - name: Build and verify macOS package
         run: make -C apps/device-installer-macos verify
+
+  receiver-intel:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install pkgconf dylibbundler
+      - run: make -C apps/receiver-macos test
+      - run: bash apps/receiver-macos/Packaging/build-catalina

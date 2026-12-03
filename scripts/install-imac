@@ -43,7 +43,109 @@ record_analytics_start() {
 [[ -f "$ROOT/Cargo.toml" ]] || die "run this command from a monitorOS checkout"
 
 product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
-[[ "$product" == "iMac18,3" ]] || die "only iMac18,3 is supported (detected: ${product:-unknown})"
+case "$product" in
+    iMac18,3|iMac19,1) ;;
+    *) die "only iMac18,3 (2017) and iMac19,1 (2019) 27-inch Retina 5K iMacs are supported (detected: ${product:-unknown})" ;;
+esac
+
+# The AMD GPU that drives the internal panel. Prints "<pci device id> <family>".
+# The pinned 5K stack is validated on Polaris (DCE 11.2), which covers the
+# iMac18,3 Radeon Pro 570/575/580 and the iMac19,1 Radeon Pro 570X/575X/580X.
+# The iMac19,1 build-to-order Radeon Pro Vega 48 is Vega 10 (DCE 12): the
+# iMacPro1,1 needed extra DCE 12 genlock/plane fixes that the pinned stack does
+# not carry, so treat it as unvalidated.
+radeon_family() {
+    local dev vendor class id connector evidence=panel
+    local -a internal=() amd=()
+    for dev in /sys/bus/pci/devices/*; do
+        vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
+        class="$(cat "$dev/class" 2>/dev/null || true)"
+        [[ "$vendor" == 0x1002 && "$class" == 0x03* ]] || continue
+        amd+=("$dev")
+        for connector in "$dev"/drm/card*/card*-eDP-* "$dev"/drm/card*/card*-LVDS-*; do
+            if [[ -f "$connector/status" ]]; then
+                internal+=("$dev")
+                break
+            fi
+        done
+    done
+
+    if (( ${#internal[@]} == 1 )); then
+        dev="${internal[0]}"
+    elif (( ${#internal[@]} == 0 && ${#amd[@]} == 1 )); then
+        # The stitched 5K connector may be absent until the kernel is patched.
+        dev="${amd[0]}"
+        evidence=unverified
+    else
+        return 1
+    fi
+
+    id="$(cat "$dev/device" 2>/dev/null || true)"
+    [[ "$id" =~ ^0x[0-9a-fA-F]{4}$ ]] || return 1
+    if (( id >= 0x6860 && id <= 0x687f )); then
+        printf '%s vega10 %s\n' "$id" "$evidence"
+    elif (( (id >= 0x67c0 && id <= 0x67ff) || id == 0x6fdf || (id >= 0x6980 && id <= 0x699f) )); then
+        printf '%s polaris %s\n' "$id" "$evidence"
+    else
+        printf '%s unknown %s\n' "$id" "$evidence"
+    fi
+}
+
+# The CS8409 driver selects the iMac path from the HDA codec subsystem ID, not
+# the DMI model. davidjo's driver lists the iMac19,1 under the same 0x106b1000
+# ID as the iMac18,3; refuse anything else instead of building a driver that
+# would leave the speakers silent.
+cs8409_subsystem() {
+    local codec chip
+    for codec in /sys/bus/hdaudio/devices/*; do
+        chip="$(cat "$codec/chip_name" 2>/dev/null || true)"
+        [[ "$chip" == CS8409* ]] || continue
+        cat "$codec/subsystem_id" 2>/dev/null || true
+        return 0
+    done
+    return 1
+}
+
+if [[ "$product" == "iMac19,1" ]]; then
+    warn "iMac19,1 support is experimental: monitorOS is validated on iMac18,3"
+
+    gpu="$(radeon_family || true)"
+    [[ -n "$gpu" ]] || die "could not identify a unique AMD GPU for the built-in panel"
+    read -r gpu_id gpu_family gpu_evidence <<< "$gpu"
+    if [[ "$gpu_evidence" == unverified ]]; then
+        confirm "No internal DRM connector was found. Is AMD device $gpu_id the built-in Radeon?" no ||
+            die "stopped: the built-in GPU could not be verified"
+    fi
+    case "$gpu_family" in
+        polaris)
+            say "GPU: Radeon Pro Polaris ($gpu_id), same display engine as the validated iMac18,3"
+            ;;
+        vega10)
+            warn "GPU: Radeon Pro Vega 48 ($gpu_id, Vega 10 / DCE 12)"
+            warn "the qualified native-5K kernel stack is validated on Polaris (DCE 11.2) only;"
+            warn "on DCE 12 the two panel tiles may fail to genlock (\"GSL: Timeout on reset trigger\")"
+            confirm "Continue with an unvalidated GPU anyway?" no ||
+                die "stopped: Radeon Pro Vega 48 is not yet supported"
+            ;;
+        *)
+            warn "GPU: unrecognized AMD device $gpu_id"
+            confirm "Continue with an unvalidated GPU anyway?" no ||
+                die "stopped: unrecognized GPU"
+            ;;
+    esac
+
+    audio_ssid="$(cs8409_subsystem || true)"
+    [[ -n "$audio_ssid" ]] ||
+        die "no CS8409 HDA codec found; the iMac speaker driver cannot be installed"
+    case "$audio_ssid" in
+        0x106b1000|0x106b0f00|0x106b0e00)
+            say "audio: CS8409 codec, subsystem $audio_ssid (iMac speaker path)"
+            ;;
+        *)
+            die "CS8409 codec subsystem $audio_ssid is not one the iMac speaker driver handles"
+            ;;
+    esac
+fi
 
 [[ -r /etc/os-release ]] || die "cannot identify the operating system"
 # shellcheck disable=SC1091
@@ -58,7 +160,7 @@ esac
 command -v pacman >/dev/null || die "pacman is required"
 pacman -Q linux-omarchy >/dev/null 2>&1 || die "linux-omarchy is required; update to the supported Omarchy kernel first"
 
-say "target: iMac18,3 on Omarchy"
+say "target: $product on Omarchy"
 
 collect_analytics=0
 printf '\n'
@@ -109,7 +211,7 @@ pacman -Si git >/dev/null 2>&1 ||
 
 say "installing build/runtime prerequisites"
 packages=(
-    base-devel git pkgconf libdrm mesa libglvnd iproute2 kmod
+    base-devel git pkgconf libdrm mesa libglvnd cairo iproute2 kmod
     dkms patch wget tar bc pahole flex bison zstd curl python
     alsa-utils alsa-lib libsamplerate
     pipewire pipewire-audio pipewire-alsa wireplumber
@@ -325,6 +427,31 @@ audio_detector_replacement = '''audio_installed_is_ours() {   # audio_installed_
 if audio_detector not in s:
     raise SystemExit("monitorOS: pinned imac-patcher audio detector changed; review the new upstream revision")
 s = s.replace(audio_detector, audio_detector_replacement, 1)
+
+# The iMac19,1 uses the same 27-inch 5K panel family (its panel IDs are in the
+# 5K quirk table), the same CS8409 subsystem ID, and, on the Polaris
+# configurations, the same DCE 11.2 display engine. install-imac has already
+# checked the GPU and codec, so let the patcher's model gate through.
+model_gate = 'if [[ "$product" != "iMac18,3" && " $* " != *" --force "* ]]; then'
+model_gate_replacement = 'if [[ "$product" != "iMac18,3" && "$product" != "iMac19,1" && " $* " != *" --force "* ]]; then'
+if model_gate not in s:
+    raise SystemExit("monitorOS: pinned imac-patcher hardware gate changed; review the new upstream revision")
+s = s.replace(model_gate, model_gate_replacement, 1)
+
+# jackdanyell's install-imac18-3.sh refuses any other DMI model before it runs
+# the DKMS install. The driver itself keys on the codec subsystem ID, so widen
+# only that one check, and only on an iMac19,1.
+audio_install = '    ( cd "$AUDIO_SRC" && sudo ./install-imac18-3.sh ) ||'
+audio_install_replacement = r'''    if [[ $product == iMac19,1 ]]; then
+        sed -i 's/^if \[ "\$MODEL" != "iMac18,3" \]; then$/if [ "$MODEL" != "iMac18,3" ] \&\& [ "$MODEL" != "iMac19,1" ]; then/' \
+            "$AUDIO_SRC/install-imac18-3.sh"
+        grep -q '"\$MODEL" != "iMac19,1"' "$AUDIO_SRC/install-imac18-3.sh" ||
+            { warn "monitorOS: could not widen the audio installer model check for iMac19,1"; return 1; }
+    fi
+    ( cd "$AUDIO_SRC" && sudo ./install-imac18-3.sh ) ||'''
+if audio_install not in s:
+    raise SystemExit("monitorOS: pinned imac-patcher audio installer call changed; review the new upstream revision")
+s = s.replace(audio_install, audio_install_replacement, 1)
 
 p.write_text(s)
 PY_PATCHER
