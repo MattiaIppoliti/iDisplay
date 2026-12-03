@@ -454,11 +454,9 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         for sampleIndex in 0..<sampleCount {
             let offset = iDisplayAudioLocalHeaderSize + sampleIndex * 4
             let bits = readUInt32LE(packet, offset: offset)
-            let sample = Float(bitPattern: bits)
-            let finite = sample.isFinite ? sample : 0
-            let clamped = min(1, max(-1, finite))
-            let quantized = Int16(
-                (clamped * iDisplayAudioSafeGain * 32_767).rounded()
+            let quantized = IDisplayPCM.int16(
+                fromFloat: Float(bitPattern: bits),
+                gain: iDisplayAudioSafeGain
             )
             let value = UInt16(bitPattern: quantized)
             pcm[sampleIndex * 2] = UInt8(truncatingIfNeeded: value)

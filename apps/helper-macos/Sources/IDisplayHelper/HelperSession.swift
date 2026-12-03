@@ -227,9 +227,11 @@ private final class MacReceiverVideoOutput: NSObject, SCStreamOutput, @unchecked
     }
 }
 
-private func stableSerial(_ text: String) -> UInt32 {
+func stableSerial(_ text: String) -> UInt32 {
     // FNV-1a: the same receiver gets the same serial on every connection, so
-    // macOS restores its arrangement and resolution.
+    // macOS restores its arrangement and resolution. Changing what this
+    // returns for a given name makes every user's receiver a new display;
+    // StableSerialTests pins it.
     var hash: UInt32 = 0x811C_9DC5
     for byte in text.utf8 {
         hash ^= UInt32(byte)

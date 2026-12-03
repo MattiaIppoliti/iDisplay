@@ -8,10 +8,36 @@ import IDisplayCapture
 final class IDisplayMicrophoneRelay {
     static let socketPath = "/tmp/idisplay-audio-mic.sock"
 
-    private struct Client {
-        let fd: Int32
+    /// Whether one driver connection wants the microphone right now. The
+    /// driver writes a 1 while a client reads the iDisplay input; times are
+    /// seconds of system uptime.
+    struct Demand: Equatable {
+        /// A driver that stops signalling counts as idle after this long.
+        static let holdTime: TimeInterval = 1.5
+        /// How long a driver that never signals gets before it is treated
+        /// as an older one.
+        static let legacyGrace: TimeInterval = 0.25
+
         let connectedAt: TimeInterval
         var lastDemand: TimeInterval?
+
+        /// Records what one read from the driver's socket returned.
+        mutating func note(received bytes: ArraySlice<UInt8>, now: TimeInterval) {
+            if bytes.contains(1) { lastDemand = now }
+        }
+
+        func isRequested(now: TimeInterval, allowLegacyDriver: Bool) -> Bool {
+            if let lastDemand {
+                return now - lastDemand < Self.holdTime
+            }
+            // Older drivers connect without sending demand. Keep their default-input behavior.
+            return allowLegacyDriver && now - connectedAt >= Self.legacyGrace
+        }
+    }
+
+    private struct Client {
+        let fd: Int32
+        var demand: Demand
     }
 
     private let driverUID = getpwnam("_coreaudiod")?.pointee.pw_uid
@@ -94,7 +120,7 @@ final class IDisplayMicrophoneRelay {
             var buffer: Int32 = 8 * 1024 // about 21 ms of float stereo
             setsockopt(client, SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout<Int32>.size))
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
-            clients.append(Client(fd: client, connectedAt: ProcessInfo.processInfo.systemUptime))
+            clients.append(Client(fd: client, demand: Demand(connectedAt: ProcessInfo.processInfo.systemUptime)))
             print("iDisplay Helper: microphone driver connected")
         }
     }
@@ -112,15 +138,10 @@ final class IDisplayMicrophoneRelay {
                 Darwin.close(client.fd)
                 continue
             }
-            if count > 0 && demand.prefix(count).contains(1) {
-                client.lastDemand = now
+            if count > 0 {
+                client.demand.note(received: demand.prefix(count), now: now)
             }
-            if let lastDemand = client.lastDemand {
-                requested = requested || now - lastDemand < 1.5
-            } else if allowLegacyDriver && now - client.connectedAt >= 0.25 {
-                // Older drivers connect without sending demand. Keep their default-input behavior.
-                requested = true
-            }
+            requested = requested || client.demand.isRequested(now: now, allowLegacyDriver: allowLegacyDriver)
             active.append(client)
         }
         clients = active
@@ -129,15 +150,7 @@ final class IDisplayMicrophoneRelay {
 
     /// `pcm` is interleaved stereo Int16, little-endian.
     func write(s16 pcm: Data) {
-        let samples = pcm.count / 2
-        guard samples > 0, pcm.count % 4 == 0 else { return }
-        var floats = [Float32](repeating: 0, count: samples)
-        pcm.withUnsafeBytes { raw in
-            for index in 0..<samples {
-                let value = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
-                floats[index] = Float32(value) / 32768
-            }
-        }
+        guard let floats = IDisplayPCM.floats(fromS16LE: pcm) else { return }
         lock.lock()
         defer { lock.unlock() }
         clients.removeAll { client in
