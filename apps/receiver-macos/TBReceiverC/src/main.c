@@ -3,7 +3,7 @@
  * Single-threaded event loop:
  *   - SDL_PollEvent (non-blocking)  → quit detection
  *   - non-blocking socket read     → packet parser → decoder → renderer
- *   - 1ms sleep when idle           → CPU yield
+ *   - bounded socket wait when idle → CPU yield
  *
  * No ObjC. No Cocoa NSApplication. No autoreleasepool.
  * Crashes from objc_release/__CFAutoreleasePoolPop cannot happen here:
@@ -23,6 +23,7 @@
 #include "tb_gesture_bridge.h"
 #include "tb_display_tweaks.h"
 #include "tb_i18n.h"
+#include "tb_status_menu.h"
 
 #include <SDL.h>
 #include <ApplicationServices/ApplicationServices.h>
@@ -31,6 +32,8 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreVideo/CoreVideo.h>
+#include <poll.h>
+#include <arpa/inet.h>
 
 /* kAudioObjectPropertyElementMain is the macOS 12+ SDK spelling; older SDKs
  * only define kAudioObjectPropertyElementMaster (both are numerically 0). */
@@ -114,6 +117,9 @@ struct app {
     char     permissions_text[160];
     char     sender_ui_language[8];
     char     input_control_mode[32];
+    int      monitor_only;
+    int      client_on_thunderbolt;
+    int      keyboard_capture_active;
     int      last_input_monitoring_trusted;
     int      last_accessibility_trusted;
     uint64_t last_permissions_poll_ms;
@@ -329,6 +335,10 @@ static void tb_receiver_refresh_language_text(struct app *a) {
 
 static void tb_receiver_refresh_permissions_text(struct app *a) {
     if (!a) return;
+    if (a->monitor_only) {
+        a->permissions_text[0] = '\0';
+        return;
+    }
 
     const int input_monitoring = (a->last_input_monitoring_trusted >= 0)
         ? a->last_input_monitoring_trusted
@@ -1100,7 +1110,9 @@ static int tb_audio_open_for_frame(struct app *a) {
 
     SDL_AudioSpec obtained;
     SDL_zero(obtained);
-    a->audio_device = SDL_OpenAudioDevice(NULL, 0, &spec, &obtained, 0);
+    if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+        a->audio_device = SDL_OpenAudioDevice(NULL, 0, &spec, &obtained, 0);
+    }
     if (a->audio_device == 0) {
         /* Audio packets arrive frequently.  Avoid retrying (and logging) for
          * every packet if the output device is temporarily unavailable. */
@@ -1126,6 +1138,7 @@ static void tb_audio_close_for_idle(struct app *a) {
         a->audio_device = 0;
         fprintf(stderr, "[main] SDL audio device closed for idle Receiver\n");
     }
+    if (SDL_WasInit(SDL_INIT_AUDIO)) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 
     a->audio_buf_head = 0;
     a->audio_buf_tail = 0;
@@ -1184,6 +1197,17 @@ static void tb_set_system_volume(double level) {
 
 static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud) {
     struct app *a = (struct app *)ud;
+    if (a->monitor_only) {
+        switch (type) {
+        case TB_PKT_AUDIO_FRAME:
+        case TB_PKT_VOLUME:
+        case TB_PKT_CLIPBOARD:
+        case TB_PKT_INPUT_CONTROL:
+        case TB_PKT_INPUT_EVENT:
+        case TB_PKT_DISPLAY_TWEAKS:
+            return;
+        }
+    }
     switch (type) {
     case TB_PKT_UI_LANGUAGE:
         {
@@ -1875,7 +1899,7 @@ static void tb_receiver_start_input_tap(struct app *a) {
 }
 
 static void tb_receiver_refresh_input_capture(struct app *a) {
-    if (!a) return;
+    if (!a || a->monitor_only) return;
     if (strcmp(a->input_control_mode, "receiverMaster") == 0 && a->client_fd >= 0) {
         const int wants_global_tap = tb_receiver_input_monitoring_trusted() ? 1 : 0;
         const int wants_consume = tb_receiver_accessibility_trusted() ? 1 : 0;
@@ -1897,6 +1921,51 @@ static void tb_receiver_refresh_input_capture(struct app *a) {
     }
 }
 
+static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip) {
+    struct sockaddr_in local, peer;
+    socklen_t local_size = sizeof(local), peer_size = sizeof(peer);
+    char host[INET_ADDRSTRLEN];
+    return getsockname(fd, (struct sockaddr *)&local, &local_size) == 0 &&
+           getpeername(fd, (struct sockaddr *)&peer, &peer_size) == 0 &&
+           local.sin_family == AF_INET && peer.sin_family == AF_INET &&
+           IN_LINKLOCAL(ntohl(peer.sin_addr.s_addr)) &&
+           inet_ntop(AF_INET, &local.sin_addr, host, sizeof(host)) &&
+           strcmp(host, thunderbolt_ip) == 0;
+}
+
+static void tb_receiver_update_keyboard_capture(struct app *a) {
+    const int active = !a->monitor_only && a->client_on_thunderbolt && a->have_video_frame &&
+                       a->client_fd >= 0 && strcmp(a->input_control_mode, "keyboardOnly") == 0 &&
+                       tb_status_menu_shares_keyboard();
+    if (active == a->keyboard_capture_active) return;
+    a->keyboard_capture_active = active;
+    tb_disp_set_keyboard_capture_active(a->disp, active);
+    fprintf(stderr, "[input] Thunderbolt keyboard sharing %s\n", active ? "enabled" : "disabled");
+    if (!active && a->client_fd >= 0) {
+        const uint8_t release[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, 3, 0, 0 };
+        (void)send_all(a->client_fd, release, sizeof(release));
+    }
+}
+
+static void tb_receiver_flush_keyboard(struct app *a) {
+    if (!a->keyboard_capture_active || a->close_requested) return;
+    struct tb_input_event input;
+    while (tb_disp_pop_input_event(a->disp, &input)) {
+        uint8_t action;
+        switch (input.kind) {
+        case TB_INPUT_EVENT_KEY_UP: action = 0; break;
+        case TB_INPUT_EVENT_KEY_DOWN: action = input.key_repeat ? 2 : 1; break;
+        case TB_INPUT_EVENT_DEACTIVATE_CONTROL: action = 3; break;
+        default: continue;
+        }
+        uint8_t packet[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action,
+                             (uint8_t)input.key_code, input.key_modifiers };
+        if (send_all(a->client_fd, packet, sizeof(packet)) < 0) {
+            a->close_requested = 1;
+            break;
+        }
+    }
+}
 
 /* Report Night Shift / True Tone back to the sender when they change, so its
  * menu reflects the panel's real state rather than only what it last asked for. */
@@ -1955,8 +2024,8 @@ static void send_receiver_info(struct app *a) {
         "{\"receiverName\":\"%s\",\"panelWidth\":%u,\"panelHeight\":%u,"
         "\"modeWidth\":%u,\"modeHeight\":%u,\"refreshRate\":60,"
         "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
-        "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
-        "\"supportsNightShift\":%s,\"supportsTrueTone\":%s}",
+        "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsAudio\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
+        "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s}",
         escaped_name,
         profile.panel_w,
         profile.panel_h,
@@ -1967,10 +2036,12 @@ static void send_receiver_info(struct app *a) {
         profile.capture_h,
         tb_dec_supports_hevc_hwdecode() ? "true" : "false",
         tb_dec_supports_hevc_softwaredecode() ? "true" : "false",
-        tb_receiver_input_monitoring_trusted() ? "true" : "false",
-        tb_receiver_accessibility_trusted() ? "true" : "false",
-        tb_night_shift_supported() ? "true" : "false",
-        tb_true_tone_supported() ? "true" : "false");
+        a->monitor_only ? "false" : "true",
+        !a->monitor_only && tb_receiver_input_monitoring_trusted() ? "true" : "false",
+        !a->monitor_only && tb_receiver_accessibility_trusted() ? "true" : "false",
+        !a->monitor_only && tb_night_shift_supported() ? "true" : "false",
+        !a->monitor_only && tb_true_tone_supported() ? "true" : "false",
+        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false");
     if (json_len <= 0 || (size_t)json_len >= sizeof(json)) return;
 
     const size_t packet_len = 4 + 1 + (size_t)json_len;
@@ -1993,6 +2064,8 @@ static void send_receiver_info(struct app *a) {
 static void close_client(struct app *a) {
     if (a->client_fd >= 0) close(a->client_fd);
     a->client_fd = -1;
+    a->client_on_thunderbolt = 0;
+    tb_receiver_update_keyboard_capture(a);
     a->session_active = 0;
     a->close_requested = 0;
     a->have_video_frame = 0;
@@ -2047,6 +2120,7 @@ static void build_display_host(char *buf, size_t bufsz, const char *ip_fallback,
 
 int main(int argc, char **argv) {
     int fullscreen = 1;
+    int monitor_only = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--permission-status") == 0) {
             printf(
@@ -2057,6 +2131,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (strcmp(argv[i], "--windowed") == 0) fullscreen = 0;
+        if (strcmp(argv[i], "--monitor-only") == 0) monitor_only = 1;
     }
 
     char startup_language_pref[8];
@@ -2100,6 +2175,7 @@ int main(int argc, char **argv) {
 
     struct app a;
     memset(&a, 0, sizeof(a));
+    a.monitor_only = monitor_only;
     a.server_fd = -1;
     a.client_fd = -1;
     if (tb_receiver_load_or_create_id(a.receiver_id, sizeof(a.receiver_id),
@@ -2132,8 +2208,10 @@ int main(int argc, char **argv) {
     build_display_host(a.display_host, sizeof(a.display_host), a.ip_text,
                        tb_ip[0] || usb_ip[0] || net_ip[0]);
     tb_receiver_apply_language_preference(&a);
-    tb_gesture_bridge_install(tb_receiver_space_switch_callback, &a);
-    tb_gesture_bridge_set_active(0);
+    if (!a.monitor_only) {
+        tb_gesture_bridge_install(tb_receiver_space_switch_callback, &a);
+        tb_gesture_bridge_set_active(0);
+    }
 
     a.disp = tb_disp_create(fullscreen);
     if (!a.disp) { fprintf(stderr, "tb_disp_create failed\n"); return 1; }
@@ -2167,6 +2245,9 @@ int main(int argc, char **argv) {
 
     while (!g_term) {
         unsigned int disp_actions = tb_disp_poll_actions(a.disp);
+        /* Send sampled keys before decoding or presenting another video frame. */
+        tb_receiver_update_keyboard_capture(&a);
+        tb_receiver_flush_keyboard(&a);
         int socket_activity = 0;
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
         if (disp_actions & TB_DISP_ACTION_QUIT) break;
@@ -2176,7 +2257,7 @@ int main(int argc, char **argv) {
 
         uint64_t t = now_ms();
 
-        if (t - a.last_ip_check_ms >= 1000) {
+        if ((!a.monitor_only || a.client_fd < 0) && t - a.last_ip_check_ms >= 1000) {
             char refreshed_tb_ip[64] = {0};
             char refreshed_usb_ip[64] = {0};
             char refreshed_net_ip[64] = {0};
@@ -2232,6 +2313,7 @@ int main(int argc, char **argv) {
             int c = tb_net_accept(a.server_fd);
             if (c >= 0) {
                 a.client_fd = c;
+                a.client_on_thunderbolt = tb_receiver_client_on_thunderbolt(c, a.tb_ip_text);
                 a.have_video_frame = 0;
                 a.session_active = 0;
                 a.reported_night_shift = -1;   /* force one report per session */
@@ -2292,13 +2374,13 @@ int main(int argc, char **argv) {
             drop_pending_frame(&a);
         }
 
-        if (t - a.last_permissions_poll_ms >= 250) {
+        if (!a.monitor_only && t - a.last_permissions_poll_ms >= 250) {
             a.last_permissions_poll_ms = t;
             tb_receiver_poll_permissions(&a);
         }
 
         /* Cheap enough to poll: two private-framework getters, twice a second. */
-        if (t - a.last_tweak_poll_ms >= 500) {
+        if (!a.monitor_only && t - a.last_tweak_poll_ms >= 500) {
             a.last_tweak_poll_ms = t;
             tb_receiver_send_display_tweaks_if_changed(&a);
         }
@@ -2312,6 +2394,7 @@ int main(int argc, char **argv) {
             tb_disp_render_connecting(a.disp);
         }
 
+        tb_receiver_update_keyboard_capture(&a);
         if (strcmp(a.input_control_mode, "receiverMaster") == 0 && a.client_fd >= 0) {
             if (t - a.last_clipboard_poll_ms >= 100) {
                 a.last_clipboard_poll_ms = t;
@@ -2399,10 +2482,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Yield when idle or when a nonblocking active socket had no data,
-         * otherwise the receiver can busy-spin between incoming frame packets. */
-        if (a.client_fd < 0 || !a.have_video_frame || socket_activity == 0) {
-            SDL_Delay(1);
+        /* Network activity wakes immediately. Bound the wait because SDL and
+         * the main run loop also need servicing on this thread. */
+        if (socket_activity == 0) {
+            struct pollfd ready = {
+                .fd = a.client_fd >= 0 ? a.client_fd : a.server_fd,
+                .events = POLLIN
+            };
+            const int input_active = a.keyboard_capture_active ||
+                strcmp(a.input_control_mode, "receiverMaster") == 0;
+            const int timeout_ms = a.client_fd >= 0 ? (input_active ? 1 : 8) : 16;
+            (void)poll(&ready, 1, timeout_ms);
         }
     }
 

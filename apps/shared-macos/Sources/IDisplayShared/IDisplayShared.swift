@@ -51,6 +51,8 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
     /// always preferred when both are available.
     public var allowWiFi: Bool
     public var codec: IDisplayCodecPreference
+    public var macReceiverSpeakerAudioEnabled: Bool
+    public var macReceiverKeyboardEnabled: Bool
     /// Keep the Mac from idle-sleeping while a session streams.
     public var keepAwake: Bool
 
@@ -60,7 +62,9 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         position: IDisplayDisplayPosition = .system,
         allowWiFi: Bool = false,
         codec: IDisplayCodecPreference = .automatic,
-        keepAwake: Bool = true
+        keepAwake: Bool = true,
+        macReceiverSpeakerAudioEnabled: Bool = true,
+        macReceiverKeyboardEnabled: Bool = false
     ) {
         self.streamingEnabled = streamingEnabled
         self.displayMode = displayMode
@@ -68,6 +72,8 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         self.allowWiFi = allowWiFi
         self.codec = codec
         self.keepAwake = keepAwake
+        self.macReceiverSpeakerAudioEnabled = macReceiverSpeakerAudioEnabled
+        self.macReceiverKeyboardEnabled = macReceiverKeyboardEnabled
     }
 
     // Decode field by field so a settings file written by an older or newer
@@ -87,6 +93,12 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
             ?? defaults.codec
         keepAwake = (try? container.decode(Bool.self, forKey: .keepAwake))
             ?? defaults.keepAwake
+        macReceiverSpeakerAudioEnabled = (try? container.decode(
+            Bool.self, forKey: .macReceiverSpeakerAudioEnabled
+        )) ?? defaults.macReceiverSpeakerAudioEnabled
+        macReceiverKeyboardEnabled = (try? container.decode(
+            Bool.self, forKey: .macReceiverKeyboardEnabled
+        )) ?? defaults.macReceiverKeyboardEnabled
     }
 }
 

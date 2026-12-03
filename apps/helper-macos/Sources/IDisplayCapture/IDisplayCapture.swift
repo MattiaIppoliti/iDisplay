@@ -606,7 +606,8 @@ private final class TcpFrameSender: @unchecked Sendable {
     private let capabilities: UInt8?
     var supportsCursor: Bool { capabilities == 1 }
     private let yuv422Converter: YUV422Converter
-    private let deltaStorage: UnsafeMutableRawPointer
+    private var deltaStorage: UnsafeMutableRawPointer?
+    private var deltaCapacity = 0
 
     init(target: String) throws {
         yuv422Converter = try YUV422Converter()
@@ -634,11 +635,6 @@ private final class TcpFrameSender: @unchecked Sendable {
                 stderr
             )
         }
-
-        deltaStorage = UnsafeMutableRawPointer.allocate(
-            byteCount: YUV422Converter.byteCount,
-            alignment: 64
-        )
     }
 
     // Older receivers send nothing. They continue to receive ordinary frames.
@@ -857,7 +853,7 @@ private final class TcpFrameSender: @unchecked Sendable {
     }
 
     deinit {
-        deltaStorage.deallocate()
+        free(deltaStorage)
         if socketFD >= 0 {
             Darwin.close(socketFD)
         }
@@ -972,11 +968,20 @@ private final class TcpFrameSender: @unchecked Sendable {
             )
 
         case let .regions(regions):
+            let payloadBytes = regions.reduce(0) { $0 + $1.pixelCount * 2 }
+            if payloadBytes > deltaCapacity {
+                free(deltaStorage)
+                deltaStorage = malloc(payloadBytes)
+                deltaCapacity = deltaStorage == nil ? 0 : payloadBytes
+            }
+            guard let deltaStorage else {
+                throw IDisplayCaptureError("failed to allocate packed delta buffer")
+            }
             var descriptors = [UInt8](
                 repeating: 0,
                 count: regions.count * Self.rectDescriptorSize
             )
-            var payloadBytes = 0
+            var payloadOffset = 0
             let packingStart = DispatchTime.now().uptimeNanoseconds
 
             for (index, region) in regions.enumerated() {
@@ -1008,12 +1013,12 @@ private final class TcpFrameSender: @unchecked Sendable {
                         (region.y + row) * YUV422Converter.stride
                         + region.x * 2
                     deltaStorage
-                        .advanced(by: payloadBytes)
+                        .advanced(by: payloadOffset)
                         .copyMemory(
                             from: converted.base.advanced(by: sourceOffset),
                             byteCount: rowBytes
                         )
-                    payloadBytes += rowBytes
+                    payloadOffset += rowBytes
                 }
             }
 

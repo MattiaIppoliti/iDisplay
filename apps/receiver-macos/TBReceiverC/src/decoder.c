@@ -157,6 +157,9 @@ void tb_dec_reset(struct tb_decoder *d) {
     d->extradata      = NULL;
     d->extradata_size = 0;
     d->opened         = 0;
+    av_frame_unref(d->nv12_frame);
+    sws_freeContext(d->sws);
+    d->sws = NULL;
     /* hw_dev, hw_frame, sw_frame, pkt stay allocated for reuse. */
 }
 
@@ -261,6 +264,7 @@ static int open_decoder(struct tb_decoder *d) {
     }
 
     if (d->ctx) avcodec_free_context(&d->ctx);
+    av_frame_unref(d->nv12_frame);
     d->ctx = avcodec_alloc_context3(d->codec);
     if (!d->ctx) return -1;
 
@@ -431,22 +435,24 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
                                           out->width, out->height, (enum AVPixelFormat)out->format,
                                           out->width, out->height, AV_PIX_FMT_NV12,
                                           SWS_BILINEAR, NULL, NULL, NULL);
-            av_frame_unref(d->nv12_frame);
-            d->nv12_frame->format = AV_PIX_FMT_NV12;
-            d->nv12_frame->width = out->width;
-            d->nv12_frame->height = out->height;
-            if (!d->sws || av_frame_get_buffer(d->nv12_frame, 32) < 0) {
+            AVFrame *nv12 = d->nv12_frame;
+            if (nv12->width != out->width || nv12->height != out->height) {
+                av_frame_unref(nv12);
+                nv12->format = AV_PIX_FMT_NV12;
+                nv12->width = out->width;
+                nv12->height = out->height;
+            }
+            if (!d->sws || (!nv12->buf[0] && av_frame_get_buffer(nv12, 32) < 0)) {
                 fprintf(stderr, "[dec] could not allocate NV12 software frame\n");
             } else if (sws_scale(d->sws, (const uint8_t * const *)out->data, out->linesize,
-                                 0, out->height, d->nv12_frame->data, d->nv12_frame->linesize) <= 0) {
+                                 0, out->height, nv12->data, nv12->linesize) <= 0) {
                 fprintf(stderr, "[dec] software frame conversion failed\n");
             } else {
-                d->cb(d->nv12_frame->data[0], d->nv12_frame->linesize[0],
-                      d->nv12_frame->data[1], d->nv12_frame->linesize[1],
-                      d->nv12_frame->width, d->nv12_frame->height, d->ud);
+                d->cb(nv12->data[0], nv12->linesize[0],
+                      nv12->data[1], nv12->linesize[1],
+                      nv12->width, nv12->height, d->ud);
             }
         }
-        av_frame_unref(d->nv12_frame);
         av_frame_unref(d->sw_frame);
         av_frame_unref(d->hw_frame);
     }

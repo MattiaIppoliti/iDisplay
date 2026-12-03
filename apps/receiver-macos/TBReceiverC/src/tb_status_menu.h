@@ -11,5 +11,6 @@ enum tb_status_action {
 void tb_status_menu_start(void);
 void tb_status_menu_stop(void);
 enum tb_status_action tb_status_menu_action(void);
+int tb_status_menu_shares_keyboard(void);
 
 #endif

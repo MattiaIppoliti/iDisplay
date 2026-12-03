@@ -42,6 +42,7 @@ struct tb_display {
     int           is_connected;
     int           is_connecting;
     int           input_capture_active;
+    int           keyboard_capture_active;
     int           input_intercept_active;
     struct tb_input_queue input_queue;
     uint32_t      last_target_switch_tick;
@@ -56,7 +57,7 @@ struct tb_display {
     int           cursor_dirty;
     int           system_cursor_hidden;
 
-    char          last_ip[64];
+    char          last_ip[128];
     char          last_status[128];
     char          last_sender[128];
     char          last_panel[128];
@@ -66,6 +67,8 @@ struct tb_display {
     int           last_drawable_w;
     int           last_drawable_h;
     int           status_is_connecting;
+    int           status_dirty;
+    int           spinner_phase;
 };
 
 static uint16_t tb_disp_mac_keycode_for_sdl_scancode(SDL_Scancode scancode) {
@@ -348,7 +351,7 @@ static void tb_disp_draw_brand_icon(CGContextRef ctx, CGFloat x, CGFloat y, CGFl
     CGContextStrokePath(ctx);
 }
 
-static void tb_disp_draw_connecting_spinner(struct tb_display *d, int drawable_w, int drawable_h) {
+static void tb_disp_draw_connecting_spinner(struct tb_display *d, int drawable_w, int drawable_h, int phase) {
     if (!d || !d->ren) return;
 
     static const int vectors[12][2] = {
@@ -361,7 +364,6 @@ static void tb_disp_draw_connecting_spinner(struct tb_display *d, int drawable_w
     const int segment = min_side / 42;
     const int center_x = drawable_w / 2;
     const int center_y = drawable_h / 2 + min_side / 5;
-    const int phase = (int)((SDL_GetTicks() / 90u) % 12u);
 
     SDL_BlendMode old_blend = SDL_BLENDMODE_NONE;
     SDL_GetRenderDrawBlendMode(d->ren, &old_blend);
@@ -534,6 +536,7 @@ static void tb_disp_rebuild_status_texture(struct tb_display *d,
 
 static void tb_disp_refresh_window_mode(struct tb_display *d) {
     if (!d || !d->win) return;
+    d->status_dirty = 1;
 
     const int monitor_shield_active =
         (d->is_connected || d->is_connecting) && d->preferred_fullscreen;
@@ -603,7 +606,7 @@ struct tb_display *tb_disp_create(int fullscreen) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "best");
     SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
+    if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         fprintf(stderr, "[disp] SDL_Init: %s\n", SDL_GetError());
         return NULL;
     }
@@ -1216,6 +1219,36 @@ unsigned int tb_disp_poll_actions(struct tb_display *d) {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_QUIT) d->quit = 1;
+        else if (ev.type == SDL_WINDOWEVENT &&
+                 (ev.window.event == SDL_WINDOWEVENT_EXPOSED ||
+                  ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                  ev.window.event == SDL_WINDOWEVENT_RESTORED)) {
+            d->status_dirty = 1;
+            d->cursor_dirty = 1;
+        }
+        else if (d->keyboard_capture_active && ev.type == SDL_WINDOWEVENT &&
+                 ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST &&
+                 ev.window.windowID == SDL_GetWindowID(d->win)) {
+            const struct tb_input_event reset = { .kind = TB_INPUT_EVENT_DEACTIVATE_CONTROL };
+            tb_disp_queue_input_event(d, &reset);
+        }
+        else if (d->keyboard_capture_active && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)) {
+            if (ev.key.windowID != SDL_GetWindowID(d->win) || !tb_disp_window_on_active_space(d)) continue;
+            const uint16_t key = tb_disp_mac_keycode_for_sdl_scancode(ev.key.keysym.scancode);
+            if (key == 0xFFFF) continue;
+            const SDL_Keymod mod = ev.key.keysym.mod;
+            const struct tb_input_event input = {
+                .kind = ev.type == SDL_KEYDOWN ? TB_INPUT_EVENT_KEY_DOWN : TB_INPUT_EVENT_KEY_UP,
+                .key_code = key,
+                .key_repeat = ev.key.repeat,
+                .key_modifiers = ((mod & KMOD_SHIFT) ? 1 : 0) |
+                                 ((mod & KMOD_CTRL) ? 2 : 0) |
+                                 ((mod & KMOD_ALT) ? 4 : 0) |
+                                 ((mod & KMOD_GUI) ? 8 : 0) |
+                                 ((mod & KMOD_CAPS) ? 16 : 0),
+            };
+            tb_disp_queue_input_event(d, &input);
+        }
         else if (!d->input_capture_active &&
                  !d->input_intercept_active &&
                  ev.type == SDL_KEYDOWN &&
@@ -1427,6 +1460,12 @@ static void tb_disp_set_stream_state(struct tb_display *d, int connected, int co
     if (d->is_connected == connected && d->is_connecting == connecting) return;
     d->is_connected = connected;
     d->is_connecting = connecting;
+    if (connected) {
+        tb_disp_destroy_status_texture(d);
+    } else if (d->tex) {
+        SDL_DestroyTexture(d->tex);
+        d->tex = NULL;
+    }
     tb_disp_refresh_window_mode(d);
 }
 
@@ -1442,6 +1481,12 @@ void tb_disp_set_input_capture_active(struct tb_display *d, int active) {
     if (!d) return;
     d->input_capture_active = active ? 1 : 0;
     tb_disp_refresh_window_mode(d);
+}
+
+void tb_disp_set_keyboard_capture_active(struct tb_display *d, int active) {
+    if (!d || d->keyboard_capture_active == active) return;
+    d->keyboard_capture_active = active;
+    memset(&d->input_queue, 0, sizeof(d->input_queue));
 }
 
 void tb_disp_set_input_intercept_active(struct tb_display *d, int active) {
@@ -1516,12 +1561,14 @@ void tb_disp_render_status(struct tb_display *d,
         d->status_is_connecting = 0;
         tb_disp_rebuild_status_texture(d, ip, status, sender, panel, mode, language, permissions,
                                        drawable_w, drawable_h, 0);
+        char title[256];
+        snprintf(title, sizeof(title), "TBDisplayReceiverC %s — %s — %s", TB_RECEIVER_VERSION, ip, status);
+        SDL_SetWindowTitle(d->win, title);
+        d->status_dirty = 1;
     }
 
-    char title[256];
-    snprintf(title, sizeof(title), "TBDisplayReceiverC %s — %s — %s", TB_RECEIVER_VERSION, ip, status);
-    SDL_SetWindowTitle(d->win, title);
-
+    if (!d->status_dirty) return;
+    d->status_dirty = 0;
     SDL_RenderClear(d->ren);
     if (d->status_tex) SDL_RenderCopy(d->ren, d->status_tex, NULL, NULL);
     SDL_RenderPresent(d->ren);
@@ -1549,12 +1596,17 @@ void tb_disp_render_connecting(struct tb_display *d) {
         d->status_is_connecting = 1;
         tb_disp_rebuild_status_texture(d, "", "", "", "", "", "", "",
                                        drawable_w, drawable_h, 1);
+        SDL_SetWindowTitle(d->win, TB_PRODUCT_NAME " — Connecting");
+        d->status_dirty = 1;
     }
 
-    SDL_SetWindowTitle(d->win, TB_PRODUCT_NAME " — Connecting");
+    const int phase = (int)((SDL_GetTicks() / 90u) % 12u);
+    if (!d->status_dirty && d->spinner_phase == phase) return;
+    d->status_dirty = 0;
+    d->spinner_phase = phase;
     SDL_RenderClear(d->ren);
     if (d->status_tex) SDL_RenderCopy(d->ren, d->status_tex, NULL, NULL);
-    tb_disp_draw_connecting_spinner(d, drawable_w, drawable_h);
+    tb_disp_draw_connecting_spinner(d, drawable_w, drawable_h, phase);
     SDL_RenderPresent(d->ren);
 }
 

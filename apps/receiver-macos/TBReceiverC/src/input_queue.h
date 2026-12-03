@@ -36,6 +36,8 @@ struct tb_input_event {
     int scroll_y;
     uint16_t key_code;
     int click_count;
+    uint8_t key_modifiers;
+    uint8_t key_repeat;
 };
 
 struct tb_input_queue {

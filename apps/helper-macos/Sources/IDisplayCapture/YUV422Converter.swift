@@ -564,12 +564,6 @@ final class YUV422Converter: @unchecked Sendable {
             )
         }
 
-        memset(
-            tileMetricsBuffer.contents(),
-            0,
-            Self.tileCount * 4 * MemoryLayout<UInt32>.stride
-        )
-
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw IDisplayCaptureError(
@@ -577,7 +571,7 @@ final class YUV422Converter: @unchecked Sendable {
             )
         }
 
-        var shaderRegions = candidateRegions.map {
+        let shaderRegions = candidateRegions.map {
             ShaderRegion(
                 x: UInt32($0.x),
                 y: UInt32($0.y),
@@ -762,12 +756,32 @@ final class YUV422Converter: @unchecked Sendable {
     func commitReference(
         damage: IDisplayPendingDamage
     ) throws {
-        let regions = try damageRegions(damage)
-
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             throw IDisplayCaptureError(
-                "failed to create Metal reference-update command buffer/encoder"
+                "failed to create Metal reference-update command buffer"
+            )
+        }
+        if case .full = damage {
+            guard let encoder = commandBuffer.makeBlitCommandEncoder() else {
+                throw IDisplayCaptureError(
+                    "failed to create Metal reference-update blit encoder"
+                )
+            }
+            encoder.copy(
+                from: outputBuffer, sourceOffset: 0,
+                to: referenceBuffer, destinationOffset: 0,
+                size: Self.byteCount
+            )
+            encoder.endEncoding()
+            commandBuffer.commit()
+            referenceReady = true
+            return
+        }
+
+        let regions = try damageRegions(damage)
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            throw IDisplayCaptureError(
+                "failed to create Metal reference-update compute encoder"
             )
         }
 

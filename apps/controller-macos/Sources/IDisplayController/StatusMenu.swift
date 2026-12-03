@@ -1,83 +1,73 @@
 import AppKit
-import CoreGraphics
+import Combine
 import Foundation
 import IDisplayShared
 
-/// The iDisplay menu bar item. It edits settings.json, which the helper
-/// reads, and shows the status.json the helper writes about once a second.
+/// The iDisplay menu bar item. A click opens the glass panel; a right-click
+/// or Control-click opens the classic menu. Settings and actions live in
+/// ControllerModel, which the main window shares.
+@MainActor
 final class ControllerStatusMenu: NSObject, NSMenuDelegate {
-    private let store: IDisplaySharedStore
-    private let logDirectory: URL
-    private let helperRunning: () -> Bool
-    private let restartHelper: () -> Void
-    private let log: (String) -> Void
+    private let model: ControllerModel
+    private let openWindow: () -> Void
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
-    private var refreshTimer: Timer?
+    private let panel: StatusPanelController
+    private var statusSubscription: AnyCancellable?
 
-    init(
-        store: IDisplaySharedStore,
-        logDirectory: URL,
-        helperRunning: @escaping () -> Bool,
-        restartHelper: @escaping () -> Void,
-        log: @escaping (String) -> Void
-    ) {
-        self.store = store
-        self.logDirectory = logDirectory
-        self.helperRunning = helperRunning
-        self.restartHelper = restartHelper
-        self.log = log
+    init(model: ControllerModel, openWindow: @escaping () -> Void) {
+        self.model = model
+        self.openWindow = openWindow
+        panel = StatusPanelController(model: model, openWindow: openWindow)
         super.init()
 
         menu.delegate = self
         menu.autoenablesItems = false
-        statusItem.menu = menu
         if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.image = NSImage(
                 systemSymbolName: "display",
                 accessibilityDescription: "iDisplay"
             )
             button.image?.isTemplate = true
         }
-        refreshIcon()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.refreshIcon()
+        statusSubscription = model.$status.sink { [weak self] status in
+            self?.refreshIcon(status)
         }
     }
 
-    deinit {
-        refreshTimer?.invalidate()
-    }
-
-    // MARK: Status
-
-    private func currentStatus() -> IDisplaySessionStatus? {
-        guard helperRunning(), let status = store.loadStatus() else {
-            return nil
-        }
-        // A streaming status that stopped updating means the helper is
-        // stuck or gone; do not show its last numbers as live.
-        if status.state == .streaming, Date().timeIntervalSince(status.updatedAt) > 5 {
-            return nil
-        }
-        return status
-    }
-
-    private func refreshIcon() {
-        let status = currentStatus()
+    private func refreshIcon(_ status: IDisplaySessionStatus?) {
         statusItem.button?.appearsDisabled = status?.state != .streaming
         statusItem.button?.toolTip = status.map { "iDisplay: \($0.message)" } ?? "iDisplay"
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        guard wantsMenu else {
+            panel.toggle(relativeTo: sender)
+            return
+        }
+        panel.close()
+        // Attach the menu only for this click so a left click keeps opening
+        // the panel.
+        statusItem.menu = menu
+        sender.performClick(nil)
+        statusItem.menu = nil
     }
 
     // MARK: NSMenuDelegate
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        model.refresh()
         menu.removeAllItems()
-        let settings = store.loadSettings()
-        let status = currentStatus()
+        let settings = model.settings
+        let status = model.status
 
         let headline: String
-        if !helperRunning() {
+        if !model.helperIsRunning {
             headline = "iDisplay helper is not running"
         } else if let status {
             headline = status.message
@@ -90,6 +80,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        menu.addItem(actionItem("Open iDisplay…", #selector(openMainWindow)))
         menu.addItem(actionItem(
             settings.streamingEnabled ? "Stop Streaming" : "Start Streaming",
             #selector(toggleStreaming)
@@ -118,6 +109,16 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         ], selected: settings.codec, action: #selector(chooseCodec(_:))))
 
         menu.addItem(checkItem(
+            "Send Audio to Mac Receiver",
+            on: settings.macReceiverSpeakerAudioEnabled,
+            #selector(toggleMacReceiverSpeakerAudio)
+        ))
+        menu.addItem(checkItem(
+            "Use iMac Keyboard over Thunderbolt",
+            on: settings.macReceiverKeyboardEnabled,
+            #selector(toggleMacReceiverKeyboard)
+        ))
+        menu.addItem(checkItem(
             "Allow Wi-Fi Connections",
             on: settings.allowWiFi,
             #selector(toggleWiFi)
@@ -129,7 +130,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         ))
         menu.addItem(.separator())
 
-        if IDisplayDisplayIdentity.matches(CGMainDisplayID()) {
+        if model.iDisplayIsMain {
             menu.addItem(actionItem("Use This Mac's Screen as Main", #selector(useMacScreenAsMain)))
         }
         menu.addItem(actionItem("Repair Connection", #selector(repairConnection)))
@@ -141,190 +142,72 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
+    @objc private func openMainWindow() {
+        openWindow()
+    }
+
     @objc private func toggleStreaming() {
-        update { $0.streamingEnabled.toggle() }
+        model.toggleStreaming()
     }
 
     @objc private func chooseMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let mode = IDisplayDisplayMode(rawValue: raw) else { return }
-        update { $0.displayMode = mode }
+        model.update { $0.displayMode = mode }
     }
 
     @objc private func choosePosition(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let position = IDisplayDisplayPosition(rawValue: raw) else { return }
-        update { $0.position = position }
+        model.update { $0.position = position }
     }
 
     @objc private func chooseCodec(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let codec = IDisplayCodecPreference(rawValue: raw) else { return }
-        update { $0.codec = codec }
+        model.update { $0.codec = codec }
     }
 
     @objc private func toggleWiFi() {
-        update { $0.allowWiFi.toggle() }
+        model.update { $0.allowWiFi.toggle() }
+    }
+
+    @objc private func toggleMacReceiverSpeakerAudio() {
+        model.update { $0.macReceiverSpeakerAudioEnabled.toggle() }
+    }
+
+    @objc private func toggleMacReceiverKeyboard() {
+        model.update { $0.macReceiverKeyboardEnabled.toggle() }
+        if model.settings.macReceiverKeyboardEnabled && !CGPreflightPostEventAccess() {
+            CGRequestPostEventAccess()
+        }
     }
 
     @objc private func toggleKeepAwake() {
-        update { $0.keepAwake.toggle() }
+        model.update { $0.keepAwake.toggle() }
     }
 
-    /// Restarts the helper: it ends the session (the receiver is told why),
-    /// drops the virtual display and rediscovers every receiver from scratch.
     @objc private func repairConnection() {
-        log("repair connection requested from the menu bar")
-        restartHelper()
+        model.repairConnection()
     }
 
-    /// Moves the menu bar back to a real display when macOS made the iDisplay
-    /// display the main one. The main display is the one at origin (0, 0), so
-    /// every online display shifts by the chosen display's current origin.
     @objc private func useMacScreenAsMain() {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else {
-            return
-        }
-        let online = Array(ids.prefix(Int(count)))
-        let main = CGMainDisplayID()
-        let candidates = online.filter {
-            let mirrored = CGDisplayMirrorsDisplay($0)
-            return !IDisplayDisplayIdentity.matches($0) && (mirrored == kCGNullDirectDisplay || mirrored == main)
-        }
-        guard let target = candidates.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? candidates.first else {
-            log("no physical display to make main")
-            return
-        }
-        let shift = CGDisplayBounds(target).origin
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            return
-        }
-        let unmirroring = CGDisplayMirrorsDisplay(target) == main
-        if unmirroring,
-           CGConfigureDisplayMirrorOfDisplay(config, target, kCGNullDirectDisplay) != .success {
-            CGCancelDisplayConfiguration(config)
-            return
-        }
-        let active = online.filter { $0 != target && CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
-        let rightEdge = online.filter { !IDisplayDisplayIdentity.matches($0) }
-            .map { CGDisplayBounds($0).maxX }.max() ?? CGDisplayBounds(target).maxX
-        for id in active + [target] {
-            var origin = CGDisplayBounds(id).origin
-            if unmirroring, id == main { origin.x = rightEdge }
-            guard CGConfigureDisplayOrigin(config, id, Int32(origin.x - shift.x), Int32(origin.y - shift.y)) == .success else {
-                CGCancelDisplayConfiguration(config)
-                return
-            }
-        }
-        let result = CGCompleteDisplayConfiguration(config, .permanently)
-        guard result == .success, CGMainDisplayID() == target else {
-            log("could not make display \(target) main (\(result.rawValue))")
-            return
-        }
-        if unmirroring { update { $0.displayMode = .extended } }
-        log("made display \(target) main")
+        model.useMacScreenAsMain()
     }
 
     @objc private func openLogs() {
-        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(logDirectory)
+        model.openLogs()
+    }
+
+    @objc private func exportDiagnostics() {
+        model.exportDiagnostics()
     }
 
     @objc private func quit() {
         NSApp.terminate(nil)
     }
 
-    /// Zips the logs, settings, live status and a short system summary to
-    /// the Desktop so a user can attach one file to a bug report.
-    @objc private func exportDiagnostics() {
-        let fm = FileManager.default
-        let stamp = ISO8601DateFormatter.string(
-            from: Date(),
-            timeZone: .current,
-            formatOptions: [.withFullDate, .withTime]
-        )
-        let name = "iDisplay-diagnostics-\(stamp)"
-        let staging = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
-        let destination = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Desktop", isDirectory: true)
-            .appendingPathComponent(name + ".zip")
-
-        do {
-            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: staging) }
-
-            if fm.fileExists(atPath: logDirectory.path) {
-                try fm.copyItem(at: logDirectory, to: staging.appendingPathComponent("Logs"))
-            }
-            for url in [store.settingsURL, store.statusURL] where fm.fileExists(atPath: url.path) {
-                try fm.copyItem(at: url, to: staging.appendingPathComponent(url.lastPathComponent))
-            }
-            try systemSummary().write(
-                to: staging.appendingPathComponent("system.txt"),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            let ditto = Process()
-            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            ditto.arguments = ["-c", "-k", "--keepParent", staging.path, destination.path]
-            try ditto.run()
-            ditto.waitUntilExit()
-            guard ditto.terminationStatus == 0 else {
-                throw NSError(
-                    domain: "iDisplay",
-                    code: Int(ditto.terminationStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "ditto exited with \(ditto.terminationStatus)"]
-                )
-            }
-            log("diagnostics exported to \(destination.path)")
-            NSWorkspace.shared.activateFileViewerSelecting([destination])
-        } catch {
-            log("diagnostics export failed: \(error)")
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "Could not export diagnostics"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
-        }
-    }
-
     // MARK: Helpers
-
-    private func update(_ change: (inout IDisplaySettings) -> Void) {
-        var settings = store.loadSettings()
-        change(&settings)
-        do {
-            try store.saveSettings(settings)
-            DistributedNotificationCenter.default().postNotificationName(
-                IDisplaySharedStore.settingsChangedNotification,
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-        } catch {
-            log("could not save settings: \(error)")
-        }
-    }
-
-    private func systemSummary() -> String {
-        var model = [CChar](repeating: 0, count: 256)
-        var size = model.count
-        sysctlbyname("hw.model", &model, &size, nil, 0)
-        let info = ProcessInfo.processInfo
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return """
-        iDisplay \(version ?? "development build")
-        macOS \(info.operatingSystemVersionString)
-        Model \(String(cString: model))
-        Memory \(info.physicalMemory / 1_073_741_824) GB
-        Helper running \(helperRunning())
-
-        """
-    }
 
     private func disabledItem(_ title: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")

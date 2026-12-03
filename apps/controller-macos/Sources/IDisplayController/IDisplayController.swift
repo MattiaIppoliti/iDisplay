@@ -135,7 +135,24 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     private var requestedPermission = false
     private var showedPermissionHelp = false
     private var terminating = false
+    private var model: ControllerModel?
     private var statusMenu: ControllerStatusMenu?
+    private var mainWindow: MainWindowController?
+    private var launchedAsLoginItem = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // The launch event says whether macOS opened iDisplay at login. Only
+        // a launch the user started opens the main window.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        launchedAsLoginItem = event?.eventID == AEEventID(kAEOpenApplication) &&
+            event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue ==
+            OSType(keyAELaunchedAsLogInItem)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        mainWindow?.show()
+        return false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -154,7 +171,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
 
         log("controller started")
 
-        statusMenu = ControllerStatusMenu(
+        let model = ControllerModel(
             store: IDisplaySharedStore(supportDirectory: paths.supportDirectory),
             logDirectory: paths.logDirectory,
             helperRunning: { [weak self] in
@@ -167,6 +184,12 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
                 self?.log(message)
             }
         )
+        let mainWindow = MainWindowController(model: model)
+        self.model = model
+        self.mainWindow = mainWindow
+        statusMenu = ControllerStatusMenu(model: model) { [weak mainWindow] in
+            mainWindow?.show()
+        }
 
         do {
             try performManagementAction(.register)
@@ -175,6 +198,10 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
 
         evaluateScreenRecordingPermission()
+
+        if !launchedAsLoginItem {
+            mainWindow.show()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

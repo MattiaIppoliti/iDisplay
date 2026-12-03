@@ -332,6 +332,7 @@ final class HelperCursorRelay {
     }
 
     private let displayID: CGDirectDisplayID
+    private let sendsAppearance: Bool
     private let send: (State) -> Void
     private var timer: Timer?
     private var last: State?
@@ -352,17 +353,21 @@ final class HelperCursorRelay {
         cursor.image.tiffRepresentation.map { ($0, type) }
     }
 
-    init(displayID: CGDirectDisplayID, send: @escaping (State) -> Void) {
+    init(displayID: CGDirectDisplayID, sendsAppearance: Bool = true, send: @escaping (State) -> Void) {
         self.displayID = displayID
+        self.sendsAppearance = sendsAppearance
         self.send = send
     }
 
     func start() {
+        // 120 Hz: the receiver draws the pointer from these packets, so the
+        // poll rate is pointer latency. Unchanged positions send nothing.
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.tick()
             }
         }
+        timer.tolerance = 0.001
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -380,7 +385,9 @@ final class HelperCursorRelay {
         guard bounds.width > 0, bounds.height > 0 else {
             return
         }
-        if Date().timeIntervalSince(largeCheckedAt) > 2 {
+        let visible = bounds.contains(location)
+        if !visible, last?.visible == false { return }
+        if visible, sendsAppearance, Date().timeIntervalSince(largeCheckedAt) > 2 {
             largeCheckedAt = Date()
             let size = CFPreferencesCopyAppValue(
                 "mouseDriverCursorSize" as CFString,
@@ -394,16 +401,11 @@ final class HelperCursorRelay {
             y: Int((location.y - bounds.minY).rounded()),
             width: Int(bounds.width.rounded()),
             height: Int(bounds.height.rounded()),
-            visible: bounds.contains(location),
-            type: currentType(),
-            large: large
+            visible: visible,
+            type: visible && sendsAppearance ? currentType() : 0,
+            large: visible && sendsAppearance && large
         )
         guard state != last else {
-            return
-        }
-        // Off-screen moves only matter once: to hide the cursor.
-        if let last, !last.visible, !state.visible {
-            self.last = state
             return
         }
         last = state
@@ -610,12 +612,18 @@ func runMacReceiverSession(
         encoderSlot.replace(with: nil)?.finish()
     }
 
+    connection.setSpeakerAudioEnabled(settings.macReceiverSpeakerAudioEnabled)
+    connection.setKeyboardEnabled(profile.supportsKeyboard == true && settings.macReceiverKeyboardEnabled)
     let audioRelay: IDisplayAudioRelay?
-    do {
-        audioRelay = try IDisplayAudioRelay(destination: connection)
-    } catch {
+    if profile.supportsAudio == false {
         audioRelay = nil
-        fputs("iDisplay Helper: speaker relay unavailable: \(error)\n", stderr)
+    } else {
+        do {
+            audioRelay = try IDisplayAudioRelay(destination: connection)
+        } catch {
+            audioRelay = nil
+            fputs("iDisplay Helper: speaker relay unavailable: \(error)\n", stderr)
+        }
     }
     defer {
         audioRelay?.stop()
@@ -709,6 +717,8 @@ func runMacReceiverSession(
                         || latest.allowWiFi != settings.allowWiFi {
                 endReason = "settings changed; restarting session"
             } else {
+                connection.setSpeakerAudioEnabled(latest.macReceiverSpeakerAudioEnabled)
+                connection.setKeyboardEnabled(profile.supportsKeyboard == true && latest.macReceiverKeyboardEnabled)
                 displaySession.apply(latest, previous: settings)
                 settings = latest
             }

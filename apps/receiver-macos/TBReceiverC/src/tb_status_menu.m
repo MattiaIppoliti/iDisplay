@@ -5,9 +5,15 @@
 @interface TBStatusMenu : NSObject
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic) enum tb_status_action pendingAction;
+@property(nonatomic) BOOL sharesKeyboard;
 @end
 
 @implementation TBStatusMenu
+
+- (void)toggleKeyboardSharing:(NSMenuItem *)sender {
+    self.sharesKeyboard = !self.sharesKeyboard;
+    sender.state = self.sharesKeyboard ? NSControlStateValueOn : NSControlStateValueOff;
+}
 
 - (void)selectAction:(NSMenuItem *)sender {
     self.pendingAction = (enum tb_status_action)sender.tag;
@@ -43,11 +49,22 @@ void tb_status_menu_start(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     statusMenu = [TBStatusMenu new];
     statusMenu.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    statusMenu.item.button.image = [NSImage imageNamed:NSImageNameComputer];
+    NSImage *icon = nil;
+    if (@available(macOS 11.0, *)) {
+        icon = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:@"iDisplay Receiver"];
+    }
+    if (!icon) icon = [[NSImage imageNamed:NSImageNameComputer] copy];
+    icon.template = YES;
+    statusMenu.item.button.image = icon;
     statusMenu.item.button.toolTip = @"iDisplay Receiver";
     statusMenu.item.menu = [NSMenu new];
     [statusMenu addItemWithTitle:@"Show Receiver" action:TB_STATUS_SHOW];
     [statusMenu addItemWithTitle:@"Hide Receiver" action:TB_STATUS_HIDE];
+    NSMenuItem *keyboard = [[NSMenuItem alloc] initWithTitle:@"Share Keyboard over Thunderbolt"
+                                                     action:@selector(toggleKeyboardSharing:)
+                                              keyEquivalent:@""];
+    keyboard.target = statusMenu;
+    [statusMenu.item.menu addItem:keyboard];
     [statusMenu.item.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About iDisplay Receiver"
                                                   action:@selector(showAbout:)
@@ -66,4 +83,8 @@ enum tb_status_action tb_status_menu_action(void) {
     enum tb_status_action action = statusMenu.pendingAction;
     statusMenu.pendingAction = TB_STATUS_NONE;
     return action;
+}
+
+int tb_status_menu_shares_keyboard(void) {
+    return statusMenu.sharesKeyboard;
 }

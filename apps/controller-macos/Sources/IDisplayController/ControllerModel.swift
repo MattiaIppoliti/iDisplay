@@ -1,0 +1,246 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+import IDisplayShared
+
+/// Shared state and actions for the menu bar item and the main window.
+/// It edits settings.json, which the helper reads, and polls the
+/// status.json the helper writes about once a second.
+@MainActor
+final class ControllerModel: ObservableObject {
+    @Published private(set) var settings: IDisplaySettings
+    @Published private(set) var status: IDisplaySessionStatus?
+    @Published private(set) var helperIsRunning = false
+    @Published private(set) var canCaptureScreen = false
+    @Published private(set) var exportingDiagnostics = false
+
+    let store: IDisplaySharedStore
+    let logDirectory: URL
+    private let helperRunning: () -> Bool
+    private let restartHelper: () -> Void
+    let log: (String) -> Void
+    private var refreshTimer: Timer?
+
+    init(
+        store: IDisplaySharedStore,
+        logDirectory: URL,
+        helperRunning: @escaping () -> Bool,
+        restartHelper: @escaping () -> Void,
+        log: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.logDirectory = logDirectory
+        self.helperRunning = helperRunning
+        self.restartHelper = restartHelper
+        self.log = log
+        settings = store.loadSettings()
+        refresh()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    deinit {
+        refreshTimer?.invalidate()
+    }
+
+    func refresh() {
+        let running = helperRunning()
+        var next = running ? store.loadStatus() : nil
+        // A streaming status that stopped updating means the helper is
+        // stuck or gone; do not show its last numbers as live.
+        if let current = next, current.state == .streaming,
+           Date().timeIntervalSince(current.updatedAt) > 5 {
+            next = nil
+        }
+        let loaded = store.loadSettings()
+        let capture = CGPreflightScreenCaptureAccess()
+
+        if helperIsRunning != running { helperIsRunning = running }
+        if status != next { status = next }
+        if settings != loaded { settings = loaded }
+        if canCaptureScreen != capture { canCaptureScreen = capture }
+    }
+
+    var isStreaming: Bool {
+        status?.state == .streaming
+    }
+
+    /// True when macOS made the iDisplay virtual display the main one.
+    var iDisplayIsMain: Bool {
+        IDisplayDisplayIdentity.matches(CGMainDisplayID())
+    }
+
+    // MARK: Settings
+
+    func update(_ change: (inout IDisplaySettings) -> Void) {
+        var next = store.loadSettings()
+        change(&next)
+        do {
+            try store.saveSettings(next)
+            settings = next
+            DistributedNotificationCenter.default().postNotificationName(
+                IDisplaySharedStore.settingsChangedNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        } catch {
+            log("could not save settings: \(error)")
+        }
+    }
+
+    func toggleStreaming() {
+        update { $0.streamingEnabled.toggle() }
+    }
+
+    // MARK: Actions
+
+    /// Restarts the helper: it ends the session (the receiver is told why),
+    /// drops the virtual display and rediscovers every receiver from scratch.
+    func repairConnection() {
+        log("repair connection requested")
+        restartHelper()
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openLogs() {
+        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(logDirectory)
+    }
+
+    /// Moves the menu bar back to a real display when macOS made the iDisplay
+    /// display the main one. The main display is the one at origin (0, 0), so
+    /// every online display shifts by the chosen display's current origin.
+    func useMacScreenAsMain() {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else {
+            return
+        }
+        let online = Array(ids.prefix(Int(count)))
+        let main = CGMainDisplayID()
+        let candidates = online.filter {
+            let mirrored = CGDisplayMirrorsDisplay($0)
+            return !IDisplayDisplayIdentity.matches($0) && (mirrored == kCGNullDirectDisplay || mirrored == main)
+        }
+        guard let target = candidates.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? candidates.first else {
+            log("no physical display to make main")
+            return
+        }
+        let shift = CGDisplayBounds(target).origin
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
+            return
+        }
+        let unmirroring = CGDisplayMirrorsDisplay(target) == main
+        if unmirroring,
+           CGConfigureDisplayMirrorOfDisplay(config, target, kCGNullDirectDisplay) != .success {
+            CGCancelDisplayConfiguration(config)
+            return
+        }
+        let active = online.filter { $0 != target && CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
+        let rightEdge = online.filter { !IDisplayDisplayIdentity.matches($0) }
+            .map { CGDisplayBounds($0).maxX }.max() ?? CGDisplayBounds(target).maxX
+        for id in active + [target] {
+            var origin = CGDisplayBounds(id).origin
+            if unmirroring, id == main { origin.x = rightEdge }
+            guard CGConfigureDisplayOrigin(config, id, Int32(origin.x - shift.x), Int32(origin.y - shift.y)) == .success else {
+                CGCancelDisplayConfiguration(config)
+                return
+            }
+        }
+        let result = CGCompleteDisplayConfiguration(config, .permanently)
+        guard result == .success, CGMainDisplayID() == target else {
+            log("could not make display \(target) main (\(result.rawValue))")
+            return
+        }
+        if unmirroring { update { $0.displayMode = .extended } }
+        log("made display \(target) main")
+    }
+
+    /// Zips the logs, settings, live status and a short system summary to
+    /// the Desktop so a user can attach one file to a bug report.
+    func exportDiagnostics() {
+        exportingDiagnostics = true
+        defer { exportingDiagnostics = false }
+
+        let fm = FileManager.default
+        let stamp = ISO8601DateFormatter.string(
+            from: Date(),
+            timeZone: .current,
+            formatOptions: [.withFullDate, .withTime]
+        )
+        let name = "iDisplay-diagnostics-\(stamp)"
+        let staging = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        let destination = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .appendingPathComponent(name + ".zip")
+
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
+
+            if fm.fileExists(atPath: logDirectory.path) {
+                try fm.copyItem(at: logDirectory, to: staging.appendingPathComponent("Logs"))
+            }
+            for url in [store.settingsURL, store.statusURL] where fm.fileExists(atPath: url.path) {
+                try fm.copyItem(at: url, to: staging.appendingPathComponent(url.lastPathComponent))
+            }
+            try systemSummary().write(
+                to: staging.appendingPathComponent("system.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            ditto.arguments = ["-c", "-k", "--keepParent", staging.path, destination.path]
+            try ditto.run()
+            ditto.waitUntilExit()
+            guard ditto.terminationStatus == 0 else {
+                throw NSError(
+                    domain: "iDisplay",
+                    code: Int(ditto.terminationStatus),
+                    userInfo: [NSLocalizedDescriptionKey: "ditto exited with \(ditto.terminationStatus)"]
+                )
+            }
+            log("diagnostics exported to \(destination.path)")
+            NSWorkspace.shared.activateFileViewerSelecting([destination])
+        } catch {
+            log("diagnostics export failed: \(error)")
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Could not export diagnostics"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    private func systemSummary() -> String {
+        var model = [CChar](repeating: 0, count: 256)
+        var size = model.count
+        sysctlbyname("hw.model", &model, &size, nil, 0)
+        let info = ProcessInfo.processInfo
+        return """
+        iDisplay \(Self.version ?? "development build")
+        macOS \(info.operatingSystemVersionString)
+        Model \(String(cString: model))
+        Memory \(info.physicalMemory / 1_073_741_824) GB
+        Helper running \(helperRunning())
+
+        """
+    }
+
+    static var version: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+}

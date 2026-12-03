@@ -1,0 +1,1269 @@
+import IDisplayShared
+import SwiftUI
+
+// MARK: Sections and themes
+
+/// Each section paints the whole window in its own gradient, the way the
+/// main window's sidebar modules each own a color.
+struct SectionTheme {
+    let top: Color
+    let bottom: Color
+    let glow: Color
+    let heroLight: Color
+    let heroDeep: Color
+    let orbTop: Color
+    let orbBottom: Color
+    let icon: Color
+}
+
+enum MainSection: String, CaseIterable, Identifiable {
+    case display
+    case connection
+    case arrangement
+    case performance
+    case diagnostics
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .display: return "iDisplay"
+        case .connection: return "Connection"
+        case .arrangement: return "Arrangement"
+        case .performance: return "Performance"
+        case .diagnostics: return "Diagnostics"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .display: return "display"
+        case .connection: return "cable.connector"
+        case .arrangement: return "display.2"
+        case .performance: return "speedometer"
+        case .diagnostics: return "stethoscope"
+        }
+    }
+
+    var theme: SectionTheme {
+        switch self {
+        case .display:
+            return SectionTheme(
+                top: Color(hex: 0x120848), bottom: Color(hex: 0x7A1DB4), glow: Color(hex: 0xD9179E),
+                heroLight: Color(hex: 0xF7A8E4), heroDeep: Color(hex: 0xC2189F),
+                orbTop: Color(hex: 0xD61BE6), orbBottom: Color(hex: 0x8E0CC4), icon: Color(hex: 0xF5B8EE)
+            )
+        case .connection:
+            return SectionTheme(
+                top: Color(hex: 0x06203F), bottom: Color(hex: 0x0E7C7A), glow: Color(hex: 0x1FD6A8),
+                heroLight: Color(hex: 0x9AF5DC), heroDeep: Color(hex: 0x12A08A),
+                orbTop: Color(hex: 0x2BD9B5), orbBottom: Color(hex: 0x0B8C8E), icon: Color(hex: 0xA8F3E0)
+            )
+        case .arrangement:
+            return SectionTheme(
+                top: Color(hex: 0x0A1450), bottom: Color(hex: 0x2259D0), glow: Color(hex: 0x3E9BFF),
+                heroLight: Color(hex: 0xA9D2FF), heroDeep: Color(hex: 0x2A6FE0),
+                orbTop: Color(hex: 0x4AA3FF), orbBottom: Color(hex: 0x1F4FD6), icon: Color(hex: 0xB8D8FF)
+            )
+        case .performance:
+            return SectionTheme(
+                top: Color(hex: 0x2E0A26), bottom: Color(hex: 0xC1521F), glow: Color(hex: 0xFF8A3D),
+                heroLight: Color(hex: 0xFFD39A), heroDeep: Color(hex: 0xF0662A),
+                orbTop: Color(hex: 0xFFA045), orbBottom: Color(hex: 0xE04A28), icon: Color(hex: 0xFFD0A0)
+            )
+        case .diagnostics:
+            return SectionTheme(
+                top: Color(hex: 0x2A0723), bottom: Color(hex: 0xB21F52), glow: Color(hex: 0xFF4F86),
+                heroLight: Color(hex: 0xFFB3C8), heroDeep: Color(hex: 0xE0306A),
+                orbTop: Color(hex: 0xFF5A8C), orbBottom: Color(hex: 0xC01B56), icon: Color(hex: 0xFFC0D2)
+            )
+        }
+    }
+}
+
+/// Local view state. The Command Line Tools SDK ships SwiftUI's @State as a
+/// macro without its compiler plugin, so views keep state in a StateObject.
+final class ViewValue<Value>: ObservableObject {
+    @Published var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+/// The selected section, shared by the window content and the orb panel.
+final class MainWindowState: ObservableObject {
+    @Published var section: MainSection = .display
+}
+
+/// Where the mouse is relative to the content area's center, -1...1 on each
+/// axis, zero when it leaves the window. Only the heroes observe it, so a
+/// mouse move redraws them and nothing else.
+final class PointerState: ObservableObject {
+    @Published var offset: CGSize = .zero
+}
+
+extension Color {
+    init(hex: UInt32) {
+        self.init(
+            .sRGB,
+            red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255,
+            opacity: 1
+        )
+    }
+}
+
+// MARK: Window content
+
+struct MainView: View {
+    @ObservedObject var model: ControllerModel
+    @ObservedObject var state: MainWindowState
+    let pointer: PointerState
+
+    static let sidebarWidth: CGFloat = 240
+    /// Height of the orb's center above the window's bottom edge. The orb
+    /// panel hangs the rest of the button below the window.
+    static let orbLift: CGFloat = 14
+
+    private var section: MainSection { state.section }
+
+    var body: some View {
+        GeometryReader { geometry in
+            content
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    track(phase, in: geometry.size)
+                }
+        }
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.4), value: section)
+        .environment(\.colorScheme, .dark)
+        .environmentObject(pointer)
+    }
+
+    private var content: some View {
+        ZStack {
+            ForEach(MainSection.allCases) { candidate in
+                LinearGradient(
+                    colors: [candidate.theme.top, candidate.theme.bottom],
+                    startPoint: .topTrailing,
+                    endPoint: .bottomLeading
+                )
+                .opacity(candidate == section ? 1 : 0)
+            }
+
+            HStack(spacing: 0) {
+                Sidebar(model: model, selection: $state.section)
+                    .frame(width: Self.sidebarWidth)
+
+                LinearGradient(
+                    colors: [.white.opacity(0), .white.opacity(0.1), .white.opacity(0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(width: 1)
+                .padding(.vertical, 60)
+
+                page
+                    .id(section)
+                    .transition(.opacity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func track(_ phase: HoverPhase, in size: CGSize) {
+        switch phase {
+        case .active(let location):
+            let contentWidth = size.width - Self.sidebarWidth - 1
+            let centerX = Self.sidebarWidth + 1 + contentWidth / 2
+            let x = (location.x - centerX) / max(contentWidth / 2, 1)
+            let y = (location.y - size.height * 0.4) / max(size.height / 2, 1)
+            pointer.offset = CGSize(width: min(max(x, -1), 1), height: min(max(y, -1), 1))
+        case .ended:
+            pointer.offset = .zero
+        }
+    }
+
+    @ViewBuilder
+    private var page: some View {
+        switch section {
+        case .display: DisplayPage(model: model)
+        case .connection: ConnectionPage(model: model)
+        case .arrangement: ArrangementPage(model: model)
+        case .performance: PerformancePage(model: model)
+        case .diagnostics: DiagnosticsPage(model: model)
+        }
+    }
+}
+
+// MARK: Sidebar
+
+private struct Sidebar: View {
+    @ObservedObject var model: ControllerModel
+    @Binding var selection: MainSection
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Spacer().frame(height: 84)
+            ForEach(MainSection.allCases) { section in
+                SidebarRow(
+                    section: section,
+                    selected: selection == section,
+                    attention: section == .diagnostics && needsAttention
+                ) {
+                    selection = section
+                }
+            }
+            Spacer()
+            StatusPill(model: model)
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 24)
+    }
+
+    private var needsAttention: Bool {
+        !model.canCaptureScreen || (model.settings.streamingEnabled && !model.helperIsRunning)
+    }
+}
+
+private struct SidebarRow: View {
+    let section: MainSection
+    let selected: Bool
+    let attention: Bool
+    let action: () -> Void
+    @StateObject private var hover = ViewValue(false)
+    private var hovering: Bool { hover.value }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: section.symbol)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.white, section.theme.icon],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .shadow(color: section.theme.glow.opacity(0.6), radius: 4, y: 2)
+                    .frame(width: 28, height: 28)
+                Text(section.title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white.opacity(selected ? 1 : 0.88))
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+            .contentShape(Rectangle())
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.white.opacity(selected ? 0.12 : (hovering ? 0.05 : 0)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.white.opacity(selected ? 0.14 : 0), lineWidth: 1)
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.value = $0 }
+        .animation(.easeOut(duration: 0.15), value: hovering)
+        .overlay(alignment: .leading) {
+            if attention {
+                Circle()
+                    .fill(Color(hex: 0xFF5FA8))
+                    .frame(width: 6, height: 6)
+                    .offset(x: -9)
+            }
+        }
+    }
+}
+
+private struct StatusPill: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+                .shadow(color: color, radius: 4)
+            Text(label)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.78))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .background(Capsule().fill(.white.opacity(0.07)))
+        .overlay(Capsule().strokeBorder(.white.opacity(0.08)))
+    }
+
+    private var label: String {
+        guard model.settings.streamingEnabled else { return "Paused" }
+        guard model.helperIsRunning, let status = model.status else { return "Starting…" }
+        switch status.state {
+        case .streaming: return ["Streaming", status.link?.displayName].compactMap { $0 }.joined(separator: " · ")
+        case .searching: return "Searching…"
+        case .connecting: return "Connecting…"
+        case .waiting: return "Waiting"
+        case .stopped: return "Paused"
+        }
+    }
+
+    private var color: Color {
+        guard model.settings.streamingEnabled, model.helperIsRunning, let status = model.status else {
+            return .white.opacity(0.4)
+        }
+        switch status.state {
+        case .streaming: return Color(hex: 0x3FE0A0)
+        case .searching, .connecting, .waiting: return Color(hex: 0xFFC24A)
+        case .stopped: return .white.opacity(0.4)
+        }
+    }
+}
+
+// MARK: Page scaffold
+
+struct OrbAction {
+    let title: String
+    var enabled = true
+    let perform: () -> Void
+}
+
+/// Hero, title, subtitle, optional details and the round action button at
+/// the bottom, centered in the content area.
+private struct SectionPage<Hero: View, Details: View>: View {
+    let theme: SectionTheme
+    let title: String
+    var subtitle: String?
+    var heroHeight: CGFloat = 160
+    var titleSize: CGFloat = 36
+    /// Leaves room for the orb panel and paints its glow inside the window.
+    var showsOrb = false
+    @ViewBuilder let hero: () -> Hero
+    @ViewBuilder let details: () -> Details
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 36)
+            hero()
+                .modifier(PointerTilt())
+                .frame(height: heroHeight)
+                .background(
+                    RadialGradient(
+                        colors: [theme.glow.opacity(0.55), theme.glow.opacity(0)],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: heroHeight * 1.1
+                    )
+                    .frame(width: heroHeight * 2.6, height: heroHeight * 2.2)
+                    .allowsHitTesting(false)
+                )
+            Text(title)
+                .font(.system(size: titleSize, weight: .regular))
+                .tracking(-0.4)
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.top, 26)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .frame(maxWidth: 560)
+                    .padding(.top, 10)
+            }
+            details()
+                .padding(.top, 24)
+            Spacer(minLength: 20)
+            Spacer().frame(height: showsOrb ? 76 : 28)
+        }
+        .padding(.horizontal, 40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottom) {
+            if showsOrb {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [theme.glow.opacity(0.6), theme.glow.opacity(0)],
+                            center: .center,
+                            startRadius: 20,
+                            endRadius: 130
+                        )
+                    )
+                    .frame(width: 260, height: 260)
+                    .offset(y: 130 - MainView.orbLift)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// MARK: Round action button
+
+/// The round action button. It lives in a borderless panel attached to the
+/// main window so it can hang over the window's bottom edge.
+struct OrbDock: View {
+    @ObservedObject var model: ControllerModel
+    @ObservedObject var state: MainWindowState
+    static let size: CGFloat = 150
+
+    var body: some View {
+        ZStack {
+            if let action = orbAction(for: state.section, model: model) {
+                OrbButton(action: action, theme: state.section.theme)
+                    .id(state.section)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .frame(width: Self.size, height: Self.size)
+        .animation(.spring(response: 0.4, dampingFraction: 0.75), value: state.section)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+@MainActor
+private func orbAction(for section: MainSection, model: ControllerModel) -> OrbAction? {
+    switch section {
+    case .display:
+        return displayHeadline(model).orb
+    case .connection:
+        return OrbAction(title: "Repair") { model.repairConnection() }
+    case .diagnostics:
+        return OrbAction(title: "Export", enabled: !model.exportingDiagnostics) {
+            model.exportDiagnostics()
+        }
+    case .arrangement, .performance:
+        return nil
+    }
+}
+
+private struct OrbButton: View {
+    let action: OrbAction
+    let theme: SectionTheme
+    @StateObject private var hover = ViewValue(false)
+    private var hovering: Bool { hover.value }
+
+    var body: some View {
+        Button(action: action.perform) {
+            Text(action.title)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 8)
+                .frame(width: 84, height: 84)
+        }
+        .buttonStyle(OrbStyle(theme: theme, hovering: hovering && action.enabled))
+        .disabled(!action.enabled)
+        .opacity(action.enabled ? 1 : 0.5)
+        .onHover { hover.value = $0 }
+    }
+}
+
+private struct OrbStyle: ButtonStyle {
+    let theme: SectionTheme
+    let hovering: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                ZStack {
+                    Circle().fill(
+                        LinearGradient(
+                            colors: [theme.orbTop, theme.orbBottom],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.32), .white.opacity(0)],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                        .padding(2)
+                }
+            }
+            .overlay(Circle().strokeBorder(.white.opacity(0.6), lineWidth: 1.5))
+            .shadow(color: theme.glow.opacity(hovering ? 0.9 : 0.65), radius: hovering ? 20 : 14)
+            .shadow(color: .black.opacity(0.35), radius: 6, y: 4)
+            .scaleEffect(configuration.isPressed ? 0.94 : (hovering ? 1.03 : 1))
+            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.2), value: hovering)
+    }
+}
+
+// MARK: Heroes
+
+/// A slow bob, off when Reduce Motion is on.
+private struct Floating: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var lift = ViewValue(false)
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: lift.value ? -5 : 5)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 3).repeatForever(autoreverses: true)) {
+                    lift.value = true
+                }
+            }
+    }
+}
+
+/// Turns the hero toward the mouse like a lit 3D object.
+private struct PointerTilt: ViewModifier {
+    @EnvironmentObject private var pointer: PointerState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let offset = reduceMotion ? .zero : pointer.offset
+        content
+            .rotation3DEffect(.degrees(offset.width * 18), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
+            .rotation3DEffect(.degrees(-offset.height * 12), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
+            .animation(.interactiveSpring(response: 0.5, dampingFraction: 0.82), value: offset)
+    }
+}
+
+/// A highlight that slides toward the mouse and a shade that gathers on the
+/// far side. Clip it to the surface it lights.
+private struct PointerSheen: View {
+    @EnvironmentObject private var pointer: PointerState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var strength: Double = 0.5
+
+    var body: some View {
+        let offset = reduceMotion ? .zero : pointer.offset
+        let reach = min(1, (offset.width * offset.width + offset.height * offset.height).squareRoot())
+        GeometryReader { geometry in
+            let size = geometry.size
+            let side = max(size.width, size.height) * 1.2
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [.white.opacity(strength), .white.opacity(0)],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: side / 2
+                        )
+                    )
+                    .frame(width: side, height: side)
+                    .position(
+                        x: size.width * (0.5 + offset.width * 0.55),
+                        y: size.height * (0.25 + offset.height * 0.55)
+                    )
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [.black.opacity(0.3 * reach), .black.opacity(0)],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: side / 2
+                        )
+                    )
+                    .frame(width: side, height: side)
+                    .position(
+                        x: size.width * (0.5 - offset.width * 0.75),
+                        y: size.height * (0.6 - offset.height * 0.75)
+                    )
+            }
+            .animation(.interactiveSpring(response: 0.5, dampingFraction: 0.82), value: offset)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// A glossy iMac drawn in the section's colors. Its screen lights up with a
+/// small desktop while a session streams.
+private struct IMacHero: View {
+    let theme: SectionTheme
+    let lit: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                screen
+                    .padding([.top, .horizontal], 13)
+                Circle()
+                    .fill(.white.opacity(0.55))
+                    .frame(width: 9, height: 9)
+                    .frame(maxHeight: .infinity)
+                    .frame(height: 40)
+            }
+            .frame(width: 330, height: 222)
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [theme.heroLight, theme.heroDeep],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.45), .white.opacity(0)],
+                                startPoint: .top,
+                                endPoint: .center
+                            )
+                        )
+                    PointerSheen(strength: 0.45)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 30, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [.white.opacity(0.75), .white.opacity(0.1)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.5
+                    )
+            )
+            .shadow(color: theme.heroDeep.opacity(0.6), radius: 26, y: 16)
+
+            StandNeck()
+                .fill(
+                    LinearGradient(
+                        colors: [.white.opacity(0.62), .white.opacity(0.88)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 92, height: 60)
+
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [.white.opacity(0.95), .white.opacity(0.6)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 168, height: 11)
+                .background(
+                    Ellipse()
+                        .fill(.black.opacity(0.35))
+                        .frame(width: 240, height: 18)
+                        .blur(radius: 8)
+                        .offset(y: 10)
+                )
+        }
+        .modifier(Floating())
+    }
+
+    private var screen: some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(
+                lit
+                    ? LinearGradient(
+                        colors: [theme.glow, theme.heroDeep, theme.bottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    : LinearGradient(
+                        colors: [.black.opacity(0.55), .black.opacity(0.35)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+            )
+            .overlay(alignment: .topLeading) {
+                if lit {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Rectangle()
+                            .fill(.white.opacity(0.3))
+                            .frame(height: 6)
+                        HStack(alignment: .top, spacing: 12) {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(.white.opacity(0.22))
+                                .frame(width: 120, height: 80)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(.white.opacity(0.14))
+                                .frame(width: 90, height: 104)
+                        }
+                        .padding(.top, 18)
+                        .padding(.leading, 26)
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .overlay(
+                LinearGradient(
+                    colors: [.white.opacity(0.22), .white.opacity(0)],
+                    startPoint: .topLeading,
+                    endPoint: .center
+                )
+            )
+            .overlay(PointerSheen(strength: 0.3))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .animation(.easeInOut(duration: 0.6), value: lit)
+    }
+}
+
+private struct StandNeck: Shape {
+    func path(in rect: CGRect) -> Path {
+        let inset = rect.width * 0.12
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + inset, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - inset, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// A tilted glossy tile with the section's symbol, for the settings pages.
+private struct GlossyBadge: View {
+    let symbol: String
+    let theme: SectionTheme
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 38, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [theme.heroLight, theme.heroDeep],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            RoundedRectangle(cornerRadius: 36, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [.white.opacity(0.5), .white.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+                .padding(3)
+            PointerSheen(strength: 0.5)
+                .clipShape(RoundedRectangle(cornerRadius: 38, style: .continuous))
+            Image(systemName: symbol)
+                .font(.system(size: 64, weight: .medium))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [.white, .white.opacity(0.78)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .shadow(color: theme.heroDeep.opacity(0.7), radius: 6, y: 4)
+        }
+        .frame(width: 150, height: 150)
+        .overlay(
+            RoundedRectangle(cornerRadius: 38, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.75), .white.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.5
+                )
+        )
+        .rotation3DEffect(.degrees(12), axis: (x: 1, y: -0.5, z: 0), perspective: 0.6)
+        .shadow(color: theme.heroDeep.opacity(0.7), radius: 24, y: 18)
+        .modifier(Floating())
+    }
+}
+
+// MARK: Glass card
+
+private struct GlassCard<Content: View>: View {
+    var padding: CGFloat = 6
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, padding)
+        .frame(maxWidth: 540)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.white.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.1))
+        )
+    }
+}
+
+private struct CardRow<Trailing: View>: View {
+    let title: String
+    var caption: String?
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white)
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            Spacer(minLength: 0)
+            trailing()
+        }
+        .frame(minHeight: 44)
+    }
+}
+
+private struct CardValue: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 14))
+            .foregroundStyle(.white.opacity(0.72))
+            .monospacedDigit()
+    }
+}
+
+private struct CardDivider: View {
+    var body: some View {
+        Rectangle()
+            .fill(.white.opacity(0.08))
+            .frame(height: 1)
+    }
+}
+
+private struct PillButton: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .frame(height: 28)
+                .background(Capsule().fill(.white.opacity(0.14)))
+                .overlay(Capsule().strokeBorder(.white.opacity(0.18)))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: Display
+
+private struct DisplayPage: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        let theme = MainSection.display.theme
+        SectionPage(
+            theme: theme,
+            title: headline.title,
+            subtitle: headline.subtitle,
+            heroHeight: 300,
+            titleSize: 46,
+            showsOrb: true
+        ) {
+            IMacHero(theme: theme, lit: model.isStreaming)
+        } details: {
+            EmptyView()
+        }
+    }
+
+    private var headline: (title: String, subtitle: String, orb: OrbAction) {
+        displayHeadline(model)
+    }
+}
+
+// MARK: Connection
+
+private struct ConnectionPage: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        let theme = MainSection.connection.theme
+        let status = model.isStreaming ? model.status : nil
+
+        SectionPage(
+            theme: theme,
+            title: status?.link.map { "Connected over \($0.displayName)" } ?? "Not connected",
+            showsOrb: true
+        ) {
+            GlossyBadge(symbol: MainSection.connection.symbol, theme: theme)
+        } details: {
+            GlassCard {
+                CardRow(title: "Receiver") {
+                    CardValue(text: status?.receiverName ?? (status == nil ? "Not connected" : "Connected"))
+                }
+                CardDivider()
+                CardRow(title: "Round trip") {
+                    CardValue(text: status?.roundTripMilliseconds.map { String(format: "%.0f ms", $0) } ?? "—")
+                }
+                CardDivider()
+                CardRow(title: "Allow Wi-Fi connections") {
+                    Toggle("", isOn: Binding(
+                        get: { model.settings.allowWiFi },
+                        set: { value in model.update { $0.allowWiFi = value } }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .tint(theme.orbBottom)
+                }
+            }
+        }
+    }
+}
+
+// MARK: Arrangement
+
+private struct ArrangementPage: View {
+    @ObservedObject var model: ControllerModel
+
+    private let positions: [(IDisplayDisplayPosition, String, String)] = [
+        (.system, "System", "gearshape"),
+        (.left, "Left", "arrow.left"),
+        (.right, "Right", "arrow.right"),
+        (.above, "Above", "arrow.up"),
+        (.below, "Below", "arrow.down"),
+    ]
+
+    var body: some View {
+        let theme = MainSection.arrangement.theme
+        let extended = model.settings.displayMode == .extended
+
+        SectionPage(
+            theme: theme,
+            title: "Arrangement"
+        ) {
+            GlossyBadge(symbol: MainSection.arrangement.symbol, theme: theme)
+        } details: {
+            GlassCard(padding: 16) {
+                HStack(spacing: 12) {
+                    ModeTile(title: "Extended", mirror: false, selected: extended) {
+                        model.update { $0.displayMode = .extended }
+                    }
+                    ModeTile(title: "Mirror", mirror: true, selected: !extended) {
+                        model.update { $0.displayMode = .mirror }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Position")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                    HStack(spacing: 8) {
+                        ForEach(positions, id: \.0) { position, label, symbol in
+                            PositionChip(
+                                label: label,
+                                symbol: symbol,
+                                selected: model.settings.position == position
+                            ) {
+                                model.update { $0.position = position }
+                            }
+                        }
+                    }
+                    .disabled(!extended)
+                    .opacity(extended ? 1 : 0.4)
+                }
+                .padding(.top, 16)
+
+                if model.iDisplayIsMain {
+                    HStack {
+                        Text("Your iMac is the main display.")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white.opacity(0.7))
+                        Spacer()
+                        PillButton(title: "Use This Mac's Screen") { model.useMacScreenAsMain() }
+                    }
+                    .padding(.top, 14)
+                }
+            }
+        }
+    }
+}
+
+private struct ModeTile: View {
+    let title: String
+    let mirror: Bool
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                illustration
+                    .frame(height: 44)
+                    .padding(.bottom, 4)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.white.opacity(selected ? 0.16 : 0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.white.opacity(selected ? 0.6 : 0.1), lineWidth: selected ? 1.5 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.2), value: selected)
+    }
+
+    @ViewBuilder
+    private var illustration: some View {
+        if mirror {
+            ZStack {
+                RoundedRectangle(cornerRadius: 3).fill(.white.opacity(0.35))
+                    .frame(width: 50, height: 32)
+                    .offset(x: -10, y: 6)
+                RoundedRectangle(cornerRadius: 3).fill(.white.opacity(0.8))
+                    .frame(width: 58, height: 36)
+                    .offset(x: 8, y: -3)
+            }
+        } else {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 3).fill(.white.opacity(0.35))
+                    .frame(width: 46, height: 30)
+                RoundedRectangle(cornerRadius: 3).fill(.white.opacity(0.8))
+                    .frame(width: 60, height: 38)
+            }
+        }
+    }
+}
+
+private struct PositionChip: View {
+    let label: String
+    let symbol: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 12.5, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(selected ? 1 : 0.8))
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background(Capsule().fill(.white.opacity(selected ? 0.22 : 0.06)))
+            .overlay(Capsule().strokeBorder(.white.opacity(selected ? 0.5 : 0.1)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: Performance
+
+private struct PerformancePage: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        let theme = MainSection.performance.theme
+        let status = model.isStreaming ? model.status : nil
+
+        SectionPage(
+            theme: theme,
+            title: "Performance"
+        ) {
+            GlossyBadge(symbol: MainSection.performance.symbol, theme: theme)
+        } details: {
+            GlassCard(padding: 14) {
+                HStack(spacing: 10) {
+                    StatTile(label: "Frame rate", value: status?.framesPerSecond.map { String(format: "%.0f", $0) }, unit: "fps")
+                    StatTile(label: "Bitrate", value: status?.megabitsPerSecond.map { String(format: "%.0f", $0) }, unit: "Mb/s")
+                    StatTile(label: "Latency", value: status?.roundTripMilliseconds.map { String(format: "%.0f", $0) }, unit: "ms")
+                    StatTile(label: "Resolution", value: resolution(status), unit: "")
+                }
+                .padding(.bottom, 8)
+
+                CardRow(title: "Video codec", caption: "Mac receivers only") {
+                    Picker("", selection: Binding(
+                        get: { model.settings.codec },
+                        set: { value in model.update { $0.codec = value } }
+                    )) {
+                        Text("Auto").tag(IDisplayCodecPreference.automatic)
+                        Text("HEVC").tag(IDisplayCodecPreference.hevc)
+                        Text("H.264").tag(IDisplayCodecPreference.h264)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+                CardDivider()
+                CardRow(title: "Keep Mac awake while streaming") {
+                    Toggle("", isOn: Binding(
+                        get: { model.settings.keepAwake },
+                        set: { value in model.update { $0.keepAwake = value } }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .tint(theme.orbBottom)
+                }
+            }
+        }
+    }
+
+    private func resolution(_ status: IDisplaySessionStatus?) -> String? {
+        guard let width = status?.width, let height = status?.height else { return nil }
+        return "\(width)×\(height)"
+    }
+}
+
+private struct StatTile: View {
+    let label: String
+    let value: String?
+    let unit: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.6))
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value ?? "—")
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                if value != nil, !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.white.opacity(0.06))
+        )
+    }
+}
+
+// MARK: Diagnostics
+
+private struct DiagnosticsPage: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        let theme = MainSection.diagnostics.theme
+
+        SectionPage(
+            theme: theme,
+            title: "Diagnostics",
+            subtitle: "Export saves logs and settings as a zip on your Desktop.",
+            showsOrb: true
+        ) {
+            GlossyBadge(symbol: MainSection.diagnostics.symbol, theme: theme)
+        } details: {
+            GlassCard {
+                CardRow(title: "Streaming helper") {
+                    StateLabel(ok: model.helperIsRunning, text: model.helperIsRunning ? "Running" : "Not running")
+                }
+                CardDivider()
+                CardRow(title: "Screen Recording") {
+                    if model.canCaptureScreen {
+                        StateLabel(ok: true, text: "Allowed")
+                    } else {
+                        PillButton(title: "Open Settings") { model.openScreenRecordingSettings() }
+                    }
+                }
+                CardDivider()
+                CardRow(title: "Logs") {
+                    PillButton(title: "Show in Finder") { model.openLogs() }
+                }
+            }
+        }
+    }
+}
+
+private struct StateLabel: View {
+    let ok: Bool
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(ok ? Color(hex: 0x3FE0A0) : Color(hex: 0xFFC24A))
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.system(size: 14))
+                .foregroundStyle(.white.opacity(0.72))
+        }
+    }
+}
+
+/// Title, subtitle and orb action for the Display page, from the live state.
+@MainActor
+private func displayHeadline(_ model: ControllerModel) -> (title: String, subtitle: String, orb: OrbAction) {
+    let stop = OrbAction(title: "Stop") { model.toggleStreaming() }
+
+    guard model.canCaptureScreen else {
+        return (
+            "Allow Screen Recording",
+            "iDisplay needs Screen Recording access to send this Mac's display to your iMac.",
+            OrbAction(title: "Allow") { model.openScreenRecordingSettings() }
+        )
+    }
+    guard model.settings.streamingEnabled else {
+        return (
+            "Streaming is paused",
+            "Start to send this Mac's display to your iMac again.",
+            OrbAction(title: "Start") { model.toggleStreaming() }
+        )
+    }
+    guard model.helperIsRunning, let status = model.status else {
+        return ("Starting iDisplay…", "The streaming helper is launching.", stop)
+    }
+
+    switch status.state {
+    case .streaming:
+        let receiver = status.receiverName
+            ?? (status.receiverKind == .macReceiver ? "your Mac" : "your iMac")
+        return ("Streaming to \(receiver)", status.detailLine ?? status.message, stop)
+    case .searching:
+        return ("Looking for your iMac", status.message, stop)
+    case .connecting:
+        return ("Connecting…", status.message, stop)
+    case .waiting:
+        return ("Waiting for your iMac", status.message, stop)
+    case .stopped:
+        return (
+            "Not streaming",
+            status.message,
+            OrbAction(title: "Start") { model.toggleStreaming() }
+        )
+    }
+}

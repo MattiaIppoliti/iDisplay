@@ -1,4 +1,5 @@
 import CoreMedia
+import CoreGraphics
 import CoreVideo
 import Darwin
 import Foundation
@@ -26,7 +27,9 @@ enum MacReceiverPacketType: UInt8 {
     case heartbeat = 0x30
     case teardown = 0x31
     case cursor = 0x32
+    case inputControl = 0x34
     case volume = 0x37
+    case keyboardEvent = 0x39
 }
 
 enum MacReceiverCodec: String, Sendable {
@@ -108,6 +111,26 @@ enum MacReceiverWire {
             | (UInt32(bytes[offset + 2]) << 8)
             | UInt32(bytes[offset + 3])
     }
+
+    static func keyboardPayload(_ payload: Data) -> (action: UInt8, key: CGKeyCode, modifiers: UInt8)? {
+        // [action (up, down, repeat, release all), key code, modifiers]
+        guard payload.count == 3 else { return nil }
+        let bytes = Array(payload)
+        guard bytes[0] <= 3, bytes[1] <= 127, bytes[2] <= 31 else { return nil }
+        return (bytes[0], CGKeyCode(bytes[1]), bytes[2])
+    }
+
+    static func keyboardSelfTest() -> Bool {
+        // Matches the Receiver's TB_PKT_KEYBOARD_EVENT packet for Shift+A.
+        let packet = Data([0, 0, 0, 4, 0x39, 1, 0, 1])
+        guard self.packet(.keyboardEvent, Data([1, 0, 1])) == packet,
+              let key = keyboardPayload(packet.dropFirst(headerSize)),
+              key.action == 1, key.key == 0, key.modifiers == 1 else { return false }
+        return keyboardPayload(Data([1, 0])) == nil
+            && keyboardPayload(Data([4, 0, 0])) == nil
+            && keyboardPayload(Data([1, 128, 0])) == nil
+            && keyboardPayload(Data([1, 0, 32])) == nil
+    }
 }
 
 /// The receiver's DISPLAY_PROFILE JSON (send_display_profile in main.c).
@@ -122,6 +145,8 @@ struct MacReceiverDisplayProfile: Decodable, Equatable, Sendable {
     var captureHeight: Int?
     var supportsHEVCDecode: Bool?
     var supportsHEVCSoftwareDecode: Bool?
+    var supportsKeyboard: Bool?
+    var supportsAudio: Bool?
 
     /// Logical (points) size for the virtual display. A Retina receiver
     /// reports its current HiDPI mode; a non-Retina one reports raw pixels,
@@ -383,6 +408,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     private var videoFramesDropped: UInt64 = 0
     private var lastVolume: Float = 1
     private var muted = false
+    private var speakerAudioEnabled = true
+    private var keyboardEnabled = false
+    private let keyboardSource = CGEventSource(stateID: .privateState)
+    private var pressedKeys: Set<CGKeyCode> = []
     private var heartbeat: DispatchSourceTimer?
 
     /// Video packets allowed in the send queue before new frames are dropped.
@@ -465,7 +494,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         var one: Int32 = 1
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var sendBuffer: Int32 = 4 * 1024 * 1024
+        // Small on purpose: bytes parked in the kernel are latency the drop
+        // logic in sendVideo cannot see. 4 MB was ~0.5 s of video at 61 Mb/s;
+        // 512 KB still covers Thunderbolt's bandwidth-delay product.
+        var sendBuffer: Int32 = 512 * 1024
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout<Int32>.size))
 
         if let interface {
@@ -542,7 +574,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         let thread = Thread { [self] in
             while !isClosed {
                 do {
-                    _ = try readPacket()
+                    let (type, payload) = try readPacket()
+                    if type == MacReceiverPacketType.keyboardEvent.rawValue {
+                        receiveKeyboardEvent(payload)
+                    }
                 } catch {
                     fail("receiver closed the connection: \(error)")
                     return
@@ -643,6 +678,8 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         lock.lock()
         let wasClosed = closed
         closed = true
+        keyboardEnabled = false
+        releaseKeyboardLocked()
         lock.unlock()
         guard !wasClosed else { return }
 
@@ -660,14 +697,68 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
 
     // MARK: IDisplayAudioDestination
 
+    func setSpeakerAudioEnabled(_ enabled: Bool) {
+        lock.lock()
+        speakerAudioEnabled = enabled
+        lock.unlock()
+    }
+
+    func setKeyboardEnabled(_ requested: Bool) {
+        // The input protocol is for a physically connected receiver.
+        let enabled = requested && link == .thunderbolt && CGPreflightPostEventAccess()
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, enabled != keyboardEnabled else { return }
+        keyboardEnabled = enabled
+        if !enabled { releaseKeyboardLocked() }
+        send(MacReceiverWire.jsonPacket(.inputControl, ["mode": enabled ? "keyboardOnly" : "off"]))
+        print("iDisplay Helper: Thunderbolt keyboard forwarding \(enabled ? "enabled" : "disabled")")
+    }
+
+    private func receiveKeyboardEvent(_ payload: Data) {
+        guard let (action, key, modifiers) = MacReceiverWire.keyboardPayload(payload) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard keyboardEnabled, !closed else { return }
+        if action == 3 {
+            releaseKeyboardLocked()
+            return
+        }
+        let down = action != 0
+        guard let event = CGEvent(keyboardEventSource: keyboardSource, virtualKey: key, keyDown: down)
+        else { return }
+        if action == 2 && !pressedKeys.contains(key) { return }
+        if down {
+            pressedKeys.insert(key)
+        } else if pressedKeys.remove(key) == nil {
+            return
+        }
+        event.flags = []
+        let flags: [CGEventFlags] = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskAlphaShift]
+        for (index, flag) in flags.enumerated() where modifiers & (1 << index) != 0 {
+            event.flags.insert(flag)
+        }
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: action == 2 ? 1 : 0)
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func releaseKeyboardLocked() {
+        for key in pressedKeys {
+            let event = CGEvent(keyboardEventSource: keyboardSource, virtualKey: key, keyDown: false)
+            event?.flags = []
+            event?.post(tap: .cghidEventTap)
+        }
+        pressedKeys.removeAll()
+    }
+
     func sendAudio(pcm: [UInt8], frameCount: Int, ptsNanos: UInt64) {
         lock.lock()
-        let behind = queuedVideoPackets >= Self.maximumQueuedVideoPackets
+        let shouldSend = speakerAudioEnabled && queuedVideoPackets < Self.maximumQueuedVideoPackets
         lock.unlock()
         // Audio is tiny; drop it only when video is already backed up, so a
         // congested link does not grow the receiver's audio latency.
-        guard !behind else { return }
-        send(MacReceiverWire.packet(.audioFrame, Data(pcm)))
+        guard shouldSend else { return }
+        sendSpeakerPacket(MacReceiverWire.packet(.audioFrame, Data(pcm)))
     }
 
     func setVolume(_ scalar: Float) {
@@ -675,7 +766,7 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         lastVolume = min(1, max(0, scalar))
         let level = muted ? 0 : lastVolume
         lock.unlock()
-        send(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
+        sendSpeakerPacket(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
     }
 
     func setMute(_ isMuted: Bool) {
@@ -683,10 +774,19 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         muted = isMuted
         let level = isMuted ? 0 : lastVolume
         lock.unlock()
-        send(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
+        sendSpeakerPacket(MacReceiverWire.jsonPacket(.volume, ["level": Double(level)]))
     }
 
     // MARK: Private
+
+    private func sendSpeakerPacket(_ packet: Data) {
+        sendQueue.async { [self] in
+            lock.lock()
+            let enabled = speakerAudioEnabled
+            lock.unlock()
+            if enabled { writeNow(packet) }
+        }
+    }
 
     private func fail(_ message: String) {
         lock.lock()
@@ -830,6 +930,10 @@ final class MacReceiverEncoder: @unchecked Sendable {
     private var forceKeyframe = true
     private var waitingForKeyframe = true
     private var encodedFrames: UInt64 = 0
+    /// Without low-latency rate control VideoToolbox holds ~300 ms of
+    /// frames for lookahead; flushing after each frame cuts that to one
+    /// encode (measured on M4 at 5K: 300 ms -> 25-46 ms).
+    private let flushesEachFrame: Bool
     /// Returns false when the frame could not be queued; the encoder then
     /// drops every frame up to the next keyframe, which it forces.
     private let onOutput: @Sendable (Output) -> Bool
@@ -848,8 +952,10 @@ final class MacReceiverEncoder: @unchecked Sendable {
 
         var created: VTCompressionSession?
         var status = noErr
+        var usesLowLatency = false
         // Low-latency rate control first; older encoders refuse it.
         for lowLatency in [true, false] {
+            usesLowLatency = lowLatency
             var specification: [CFString: Any] = [
                 kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
             ]
@@ -876,6 +982,7 @@ final class MacReceiverEncoder: @unchecked Sendable {
             )
         }
         session = created
+        flushesEachFrame = !usesLowLatency
 
         let profile = codec == .hevc
             ? kVTProfileLevel_HEVC_Main_AutoLevel
@@ -953,6 +1060,10 @@ final class MacReceiverEncoder: @unchecked Sendable {
             infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
             guard let self else { return }
+            // Rate control skipped this frame. The encoder keeps its own
+            // references consistent, so no keyframe is needed (forcing one
+            // made frames ~30% larger and slower to decode on the receiver).
+            if status == noErr, sampleBuffer == nil { return }
             guard status == noErr,
                   let sampleBuffer,
                   let output = Self.packets(from: sampleBuffer, codec: codec) else {
@@ -963,6 +1074,8 @@ final class MacReceiverEncoder: @unchecked Sendable {
         }
         if status != noErr {
             requestKeyframe()
+        } else if flushesEachFrame {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: presentationTime)
         }
     }
 

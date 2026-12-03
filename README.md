@@ -281,6 +281,16 @@ Each installer places its app in Applications. The ZIP downloads are also
 available for manual installation. The full `iDisplay.pkg` also installs the
 optional **iDisplay Speakers** Core Audio driver on the sender.
 
+To play sound through the Mac running Receiver, select **iDisplay Speakers**
+in macOS Sound settings on the sender. **Send Audio to Mac Receiver** in the
+iDisplay menu is on by default and can pause audio while video continues.
+
+With the two Macs connected directly by Thunderbolt, enable **Share Keyboard
+over Thunderbolt** in the iMac's Receiver menu and **Use iMac Keyboard over
+Thunderbolt** in the sender's iDisplay menu. Grant iDisplay Accessibility on
+the sender if prompted. The keyboard is shared while the Receiver window has
+focus.
+
 To build the standalone sender from a checkout for the build Mac’s
 architecture, use `make -C apps/device-installer-macos verify-app`. The app
 is written to `apps/device-installer-macos/dist/iDisplay.app`.
@@ -334,6 +344,24 @@ Homebrew build can require a newer macOS than the Catalina build.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing
 either build.
 
+### Use the macOS receiver for video only
+
+Quit the receiver, then launch it from its containing folder with:
+
+```sh
+open "iDisplay Receiver.app" --args --monitor-only
+```
+
+Video, the sender's pointer, and discovery remain available. The receiver
+skips audio, clipboard sync, remote input, and remote Night Shift and True
+Tone controls. An updated sender also skips its audio relay. To restore
+these features, quit the receiver and open it again from Finder.
+
+macOS and WindowServer continue to run in this mode. If the receiver is a
+supported 27-inch Retina 5K iMac dedicated to display use, the
+[iDisplay Appliance boot entry](#1-install-idisplay-on-the-imac) runs the
+receiver without a desktop session.
+
 ## Menu bar
 
 iDisplay adds a display icon to the menu bar. It shows the live link,
@@ -360,8 +388,8 @@ iDisplay virtual display as that external display has not been tested yet.
 To check it, stream to a receiver, connect power, close the lid and see
 whether the receiver keeps showing the desktop.
 
-On a iDisplay Receiver the pointer is drawn by the receiver itself from
-position updates sent 120 times a second, so it does not wait for video
+On iDisplay Receiver the pointer is drawn by the receiver itself from
+position updates sent up to 120 times a second, so it does not wait for video
 frames. When a session ends, the receiver says why: the Mac went to sleep,
 streaming was stopped, iDisplay was quit, the Mac could not share its screen,
 or the connection was lost. The Linux appliance briefly shows the reason

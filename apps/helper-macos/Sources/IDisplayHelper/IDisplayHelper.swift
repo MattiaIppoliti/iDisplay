@@ -546,7 +546,7 @@ private func runSession(
     configuration.width = 5120
     configuration.height = 2880
     configuration.pixelFormat = kCVPixelFormatType_32BGRA
-    configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+    configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
     configuration.queueDepth = 3
     configuration.showsCursor = !transport.supportsCursor
     configuration.capturesAudio = false
@@ -571,7 +571,7 @@ private func runSession(
     try await stream.startCapture()
     print("iDisplay Helper: streaming packed 4:2:2/yuvf")
 
-    let cursorRelay = HelperCursorRelay(displayID: captureDisplayID) { state in
+    let cursorRelay = HelperCursorRelay(displayID: captureDisplayID, sendsAppearance: false) { state in
         let x = UInt32(max(0, state.x) * 5120 / state.width)
         let y = UInt32(max(0, state.y) * 2880 / state.height)
         transport.submitCursor(x: x, y: y, visible: state.visible)
@@ -719,6 +719,7 @@ private func selfTest(_ options: Options) -> Bool {
           IDisplayAudioRelay.selfTest(),
           MacReceiverDiscovery.selfTest(),
           MacReceiverStreamPlan.selfTest(),
+          MacReceiverWire.keyboardSelfTest(),
           HelperDisplayArrangement.selfTest(),
           MacReceiverQualityLadder.selfTest(),
           options.selfTest

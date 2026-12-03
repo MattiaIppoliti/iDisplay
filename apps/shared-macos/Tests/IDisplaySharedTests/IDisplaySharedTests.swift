@@ -30,7 +30,9 @@ struct IDisplaySharedTests {
             position: .above,
             allowWiFi: true,
             codec: .h264,
-            keepAwake: false
+            keepAwake: false,
+            macReceiverSpeakerAudioEnabled: false,
+            macReceiverKeyboardEnabled: true
         )
         try store.saveSettings(settings)
         #expect(store.loadSettings() == settings)
@@ -49,6 +51,8 @@ struct IDisplaySharedTests {
         #expect(settings.position == .left)
         #expect(settings.displayMode == .extended)
         #expect(settings.streamingEnabled)
+        #expect(settings.macReceiverSpeakerAudioEnabled)
+        #expect(!settings.macReceiverKeyboardEnabled)
     }
 
     @Test func statusRoundTripAndDetailLine() throws {
