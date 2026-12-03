@@ -134,7 +134,7 @@ struct app {
     char     sender_ui_language[8];
     char     input_control_mode[32];
     int      monitor_only;
-    int      client_on_thunderbolt;
+    struct tb_receiver_caps caps; /* this session; all off without one */
     int      camera_requested;
     int      keyboard_capture_active;
     int      last_input_monitoring_trusted;
@@ -833,7 +833,7 @@ static void tb_mic_open(struct app *a) {
 }
 
 static void tb_mic_update(struct app *a) {
-    const int active = a->mic_requested && a->client_fd >= 0 && !a->monitor_only;
+    const int active = a->mic_requested && a->client_fd >= 0 && a->caps.microphone;
     if (active) tb_mic_open(a);
     else tb_mic_close(a);
 }
@@ -1005,7 +1005,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
                  tb_input_control_keyboard_only(payload, len) ? "keyboardOnly" : "off");
         break;
     case TB_PKT_CAMERA_CONTROL:
-        a->camera_requested = a->client_on_thunderbolt && tb_camera_control_enabled(payload, len);
+        a->camera_requested = a->caps.camera && tb_camera_control_enabled(payload, len);
         break;
     case TB_PKT_MIC_CONTROL:
         {
@@ -1088,7 +1088,7 @@ static int on_stream_packet(uint8_t type, const uint8_t *payload, size_t len, vo
         return a->invalid_slice ? -1 : 1;
     case TB_PKT_SEQUENCED_AUDIO:
     case TB_PKT_AUDIO_FRAME:
-        if (!a->monitor_only) {
+        if (a->caps.audio) {
             struct tb_pcm pcm;
             int valid = tb_pcm_parse(type, payload, len, &pcm);
             if (valid < 0) return -1;
@@ -1253,7 +1253,7 @@ static void tb_receiver_start_keyboard_tap(struct app *a) {
 }
 
 static void tb_receiver_update_keyboard_capture(struct app *a) {
-    const int active = !a->monitor_only && a->client_on_thunderbolt && a->have_video_frame &&
+    const int active = a->caps.keyboard && a->have_video_frame &&
                        a->client_fd >= 0 && strcmp(a->input_control_mode, "keyboardOnly") == 0 &&
                        tb_status_menu_shares_keyboard();
     if (active == a->keyboard_capture_active) {
@@ -1335,48 +1335,18 @@ static void send_receiver_info(struct app *a) {
         return;
     }
 
-    char escaped_name[256];
-    size_t out = 0;
-    for (size_t i = 0; info.name[i] != '\0' && out + 2 < sizeof(escaped_name); i++) {
-        unsigned char c = (unsigned char)info.name[i];
-        if (c == '"' || c == '\\') {
-            escaped_name[out++] = '\\';
-            escaped_name[out++] = (char)c;
-        } else if (c >= 0x20) {
-            escaped_name[out++] = (char)c;
-        }
-    }
-    escaped_name[out] = '\0';
-
+    const struct tb_receiver_host host = {
+        .name = info.name,
+        .hevc_hardware = tb_dec_supports_hevc_hwdecode(),
+        .hevc_software = tb_dec_supports_hevc_softwaredecode(),
+        .input_monitoring_trusted = a->last_input_monitoring_trusted == 1,
+        .accessibility_trusted = a->last_accessibility_trusted == 1,
+        .night_shift = tb_night_shift_supported(),
+        .true_tone = tb_true_tone_supported(),
+    };
     char json[1024];
-    int json_len = snprintf(
-        json,
-        sizeof(json),
-        "{\"receiverName\":\"%s\",\"panelWidth\":%u,\"panelHeight\":%u,"
-        "\"modeWidth\":%u,\"modeHeight\":%u,\"refreshRate\":60,"
-        "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
-        "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsAudio\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
-        "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s,"
-        "\"supportsCursorImage\":true,\"supportsVideoSlices\":true,\"supportsSequencedAudio\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s,\"supportsCamera\":%s}",
-        escaped_name,
-        profile.panel_w,
-        profile.panel_h,
-        profile.mode_w,
-        profile.mode_h,
-        profile.hi_dpi ? "true" : "false",
-        profile.capture_w,
-        profile.capture_h,
-        tb_dec_supports_hevc_hwdecode() ? "true" : "false",
-        tb_dec_supports_hevc_softwaredecode() ? "true" : "false",
-        a->monitor_only ? "false" : "true",
-        !a->monitor_only && a->last_input_monitoring_trusted == 1 ? "true" : "false",
-        !a->monitor_only && a->last_accessibility_trusted == 1 ? "true" : "false",
-        !a->monitor_only && tb_night_shift_supported() ? "true" : "false",
-        !a->monitor_only && tb_true_tone_supported() ? "true" : "false",
-        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false",
-        a->monitor_only ? "false" : "true",
-        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false");
-    if (json_len <= 0 || (size_t)json_len >= sizeof(json)) return;
+    const int json_len = tb_receiver_profile_json(&profile, &host, a->caps, json, sizeof(json));
+    if (json_len < 0) return;
 
     if (tb_return_send(a->outgoing, TB_PKT_DISPLAY_PROFILE, json, (size_t)json_len) == 0) {
         fprintf(stderr,
@@ -1405,7 +1375,7 @@ static void close_client(struct app *a) {
     a->outgoing = NULL;
     if (a->client_fd >= 0) close(a->client_fd);
     a->client_fd = -1;
-    a->client_on_thunderbolt = 0;
+    a->caps = (struct tb_receiver_caps){0};
     tb_receiver_update_keyboard_capture(a);
     a->session_active = 0;
     a->close_requested = 0;
@@ -1657,8 +1627,8 @@ int main(int argc, char **argv) {
                 a.outgoing = tb_return_start(c);
                 if (!a.outgoing) { close(c); continue; }
                 a.client_fd = c;
-                a.client_on_thunderbolt = tb_receiver_client_on_thunderbolt(c, a.tb_ip_text);
-                tb_status_menu_set_camera_available(!a.monitor_only && a.client_on_thunderbolt);
+                a.caps = tb_receiver_caps(a.monitor_only, tb_receiver_client_on_thunderbolt(c, a.tb_ip_text));
+                tb_status_menu_set_camera_available(a.caps.camera);
                 a.have_video_frame = 0;
                 a.session_active = 0;
                 a.reported_night_shift = -1;   /* force one report per session */
