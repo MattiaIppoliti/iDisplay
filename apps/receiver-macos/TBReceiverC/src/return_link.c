@@ -113,8 +113,11 @@ int tb_return_send(struct tb_return_link *l, uint8_t type, const void *payload, 
         return -1;
     }
     if (result == TB_OUTBOX_FULL || l->stopped) {
-        /* Losing a key-up would leave the sender in the wrong state. */
+        /* Losing a key-up would leave the sender in the wrong state, so the
+         * link ends here: every later send is refused as well. */
+        l->stopped = 1;
         shutdown(l->fd, SHUT_RDWR);
+        pthread_cond_signal(&l->ready);
         pthread_mutex_unlock(&l->mutex);
         return -1;
     }

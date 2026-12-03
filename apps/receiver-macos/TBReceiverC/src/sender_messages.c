@@ -10,8 +10,9 @@ static void extract_json_string_field(const uint8_t *payload,
                                       const char *key,
                                       char *out,
                                       size_t out_size) {
-    if (!payload || !key || !out || out_size == 0) return;
+    if (!out || out_size == 0) return;
     out[0] = '\0';
+    if (!payload || !key) return;
 
     const char *text = (const char *)payload;
     const char *pos = strstr(text, key);

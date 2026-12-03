@@ -209,7 +209,18 @@ static void test_pcm(void) {
     CHECK(tb_pcm_parse(TB_PKT_SEQUENCED_AUDIO, sequenced, 10, &pcm) == 0);
 }
 
+/* A missing payload reads as an empty message, never as whatever the
+ * caller's buffer held. */
+static void test_missing_payload(void) {
+    char language[16];
+    memset(language, 'x', sizeof(language));
+    tb_ui_language_parse(NULL, 0, language, sizeof(language));
+    CHECK(language[0] == '\0');
+    CHECK(tb_input_control_keyboard_only(NULL, 0) == 0);
+}
+
 int main(void) {
+    test_missing_payload();
     test_hello();
     test_small_json_messages();
     test_binary_control();
