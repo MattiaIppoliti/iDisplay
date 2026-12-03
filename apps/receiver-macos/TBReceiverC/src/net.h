@@ -35,24 +35,23 @@ int  tb_net_listen   (uint16_t port);
 /* Accept one client. Returns client fd or -1. Sets non-blocking. */
 int  tb_net_accept   (int server_fd);
 
-/* Returns IP address of first bridge* interface (Thunderbolt Bridge) in buf.
- * buf size must be at least INET_ADDRSTRLEN (16) bytes. Returns 0 on success. */
-int  tb_net_get_tb_ip(char *buf, size_t bufsz);
+/* Every IPv4 address a sender could reach this Mac at, read together. An
+ * empty string is "none". */
+struct tb_addresses {
+    char thunderbolt[64]; /* 169.254/16 on a bridge* interface (Thunderbolt Bridge) */
+    char usb[64];         /* 169.254/16 on enX/ethX: a direct USB-NCM cable */
+    char lan[64];         /* Ethernet's address, or Wi-Fi's without one */
+    char ethernet[64];    /* RFC1918. macOS SystemConfiguration says which */
+    char wifi[64];        /* interface is which; en0/en1 numbering is not assumed. */
+};
 
-/* Returns IP address of the first non-Thunderbolt enX/ethX interface using
- * IPv4 link-local addressing (169.254/16). macOS exposes direct USB-NCM
- * Mac-to-Mac links this way. Returns 0 on success. */
-int  tb_net_get_link_local_ip(char *buf, size_t bufsz);
+void tb_net_read_addresses(struct tb_addresses *out);
 
-/* Returns IP address of a likely local LAN interface (for example en0/eth0, RFC1918 IPv4).
- * buf size must be at least INET_ADDRSTRLEN (16) bytes. Returns 0 on success. */
-int  tb_net_get_lan_ip(char *buf, size_t bufsz);
+/* The address to show and publish: Thunderbolt, then USB, then the local
+ * network. NULL when the Mac has none of them. */
+const char *tb_addresses_preferred(const struct tb_addresses *a);
 
-/* Returns RFC1918 IPv4 addresses for the physical Ethernet and Wi-Fi
- * interfaces independently. Interface roles are resolved from macOS
- * SystemConfiguration instead of assuming en0/en1 numbering. */
-int  tb_net_get_ethernet_ip(char *buf, size_t bufsz);
-int  tb_net_get_wifi_ip(char *buf, size_t bufsz);
+int  tb_addresses_equal(const struct tb_addresses *a, const struct tb_addresses *b);
 
 /* Address classifier exposed for hardware-free unit tests. */
 int  tb_net_is_link_local_ipv4(const char *host);

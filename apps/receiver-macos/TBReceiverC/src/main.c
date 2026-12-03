@@ -138,12 +138,8 @@ struct app {
     uint64_t last_ip_check_ms;
     uint64_t last_tweak_poll_ms;
 
-    char     ip_text[64];
-    char     tb_ip_text[64];
-    char     usb_ip_text[64];
-    char     net_ip_text[64];
-    char     ethernet_ip_text[64];
-    char     wifi_ip_text[64];
+    struct tb_addresses addresses;
+    char     ip_text[64];       /* the preferred address, or the "not detected" wording */
     char     receiver_id[64];
     char     display_host[128]; /* short hostname (or hostname+IP), cached at startup */
     char     status_text[128];
@@ -628,20 +624,20 @@ static void bonjour_update(struct app *a, uint16_t port) {
         TXTRecordSetValue(&txt, "receiverID", (uint8_t)strlen(a->receiver_id), a->receiver_id);
     }
     TXTRecordSetValue(&txt, "ip", (uint8_t)strlen(a->ip_text), a->ip_text);
-    if (a->tb_ip_text[0] != '\0') {
-        TXTRecordSetValue(&txt, "tbIP", (uint8_t)strlen(a->tb_ip_text), a->tb_ip_text);
+    if (a->addresses.thunderbolt[0] != '\0') {
+        TXTRecordSetValue(&txt, "tbIP", (uint8_t)strlen(a->addresses.thunderbolt), a->addresses.thunderbolt);
     }
-    if (a->usb_ip_text[0] != '\0') {
-        TXTRecordSetValue(&txt, "usbIP", (uint8_t)strlen(a->usb_ip_text), a->usb_ip_text);
+    if (a->addresses.usb[0] != '\0') {
+        TXTRecordSetValue(&txt, "usbIP", (uint8_t)strlen(a->addresses.usb), a->addresses.usb);
     }
-    if (a->net_ip_text[0] != '\0') {
-        TXTRecordSetValue(&txt, "netIP", (uint8_t)strlen(a->net_ip_text), a->net_ip_text);
+    if (a->addresses.lan[0] != '\0') {
+        TXTRecordSetValue(&txt, "netIP", (uint8_t)strlen(a->addresses.lan), a->addresses.lan);
     }
-    if (a->ethernet_ip_text[0] != '\0') {
-        TXTRecordSetValue(&txt, "ethernetIP", (uint8_t)strlen(a->ethernet_ip_text), a->ethernet_ip_text);
+    if (a->addresses.ethernet[0] != '\0') {
+        TXTRecordSetValue(&txt, "ethernetIP", (uint8_t)strlen(a->addresses.ethernet), a->addresses.ethernet);
     }
-    if (a->wifi_ip_text[0] != '\0') {
-        TXTRecordSetValue(&txt, "wifiIP", (uint8_t)strlen(a->wifi_ip_text), a->wifi_ip_text);
+    if (a->addresses.wifi[0] != '\0') {
+        TXTRecordSetValue(&txt, "wifiIP", (uint8_t)strlen(a->addresses.wifi), a->addresses.wifi);
     }
     TXTRecordSetValue(&txt, "panel", (uint8_t)strlen(a->panel_text), a->panel_text);
     TXTRecordSetValue(&txt, "version", (uint8_t)strlen(TB_RECEIVER_VERSION), TB_RECEIVER_VERSION);
@@ -1444,6 +1440,14 @@ static void build_display_host(char *buf, size_t bufsz, const char *ip_fallback,
 
 /* ---- Main ------------------------------------------------------------ */
 
+/* a->addresses changed: refresh the address line and the host line. */
+static void tb_receiver_show_addresses(struct app *a) {
+    const char *preferred = tb_addresses_preferred(&a->addresses);
+    snprintf(a->ip_text, sizeof(a->ip_text), "%s",
+             preferred ? preferred : tb_i18n_get("receiver.network.not_detected"));
+    build_display_host(a->display_host, sizeof(a->display_host), a->ip_text, preferred != NULL);
+}
+
 int main(int argc, char **argv) {
     int fullscreen = 1;
     int monitor_only = 0;
@@ -1471,32 +1475,25 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sigint);
     signal(SIGPIPE, SIG_IGN);
 
-    char tb_ip[64] = {0};
-    char usb_ip[64] = {0};
-    char net_ip[64] = {0};
-    char ethernet_ip[64] = {0};
-    char wifi_ip[64] = {0};
-    if (tb_net_get_tb_ip(tb_ip, sizeof(tb_ip)) == 0) {
-        printf("TBReceiver: Thunderbolt Bridge IP = %s\n", tb_ip);
+    struct tb_addresses addresses;
+    tb_net_read_addresses(&addresses);
+    if (addresses.thunderbolt[0]) {
+        printf("TBReceiver: Thunderbolt Bridge IP = %s\n", addresses.thunderbolt);
     } else {
         printf("TBReceiver: warning, no bridge IP detected (169.254.x.x)\n");
     }
-    if (tb_net_get_link_local_ip(usb_ip, sizeof(usb_ip)) == 0) {
-        printf("TBReceiver: Direct USB-NCM IP = %s\n", usb_ip);
+    if (addresses.usb[0]) {
+        printf("TBReceiver: Direct USB-NCM IP = %s\n", addresses.usb);
     } else {
         printf("TBReceiver: warning, no direct USB-NCM/link-local IP detected\n");
     }
-    if (tb_net_get_lan_ip(net_ip, sizeof(net_ip)) == 0) {
-        printf("TBReceiver: Local network IP = %s\n", net_ip);
+    if (addresses.lan[0]) {
+        printf("TBReceiver: Local network IP = %s\n", addresses.lan);
     } else {
         printf("TBReceiver: warning, no LAN IP detected (RFC1918 IPv4)\n");
     }
-    if (tb_net_get_ethernet_ip(ethernet_ip, sizeof(ethernet_ip)) == 0) {
-        printf("TBReceiver: Ethernet IP = %s\n", ethernet_ip);
-    }
-    if (tb_net_get_wifi_ip(wifi_ip, sizeof(wifi_ip)) == 0) {
-        printf("TBReceiver: Wi-Fi IP = %s\n", wifi_ip);
-    }
+    if (addresses.ethernet[0]) printf("TBReceiver: Ethernet IP = %s\n", addresses.ethernet);
+    if (addresses.wifi[0]) printf("TBReceiver: Wi-Fi IP = %s\n", addresses.wifi);
     printf("TBReceiver: listening on TCP port %d\n", TB_PORT);
 
     struct app a;
@@ -1518,22 +1515,13 @@ int main(int argc, char **argv) {
         }
         snprintf(a.bonjour_name, sizeof(a.bonjour_name), TB_BONJOUR_PREFIX " %s", host);
     }
-    snprintf(a.tb_ip_text, sizeof(a.tb_ip_text), "%s", tb_ip);
-    snprintf(a.usb_ip_text, sizeof(a.usb_ip_text), "%s", usb_ip);
-    snprintf(a.net_ip_text, sizeof(a.net_ip_text), "%s", net_ip);
-    snprintf(a.ethernet_ip_text, sizeof(a.ethernet_ip_text), "%s", ethernet_ip);
-    snprintf(a.wifi_ip_text, sizeof(a.wifi_ip_text), "%s", wifi_ip);
-    snprintf(a.ip_text, sizeof(a.ip_text), "%s",
-             tb_ip[0] ? tb_ip
-                      : (usb_ip[0] ? usb_ip
-                                   : (net_ip[0] ? net_ip : tb_i18n_get("receiver.network.not_detected"))));
+    a.addresses = addresses;
+    tb_receiver_show_addresses(&a);
     snprintf(a.language_pref, sizeof(a.language_pref), "%s", startup_language_pref);
     a.session = NO_SESSION;
     a.last_input_monitoring_trusted = -1;
     a.last_accessibility_trusted = -1;
     tb_refresh_idle_localized_strings(&a);
-    build_display_host(a.display_host, sizeof(a.display_host), a.ip_text,
-                       tb_ip[0] || usb_ip[0] || net_ip[0]);
     tb_receiver_apply_language_preference(&a);
 
 
@@ -1588,52 +1576,20 @@ int main(int argc, char **argv) {
         uint64_t t = now_ms();
 
         if (a.client_fd < 0 && t - a.last_ip_check_ms >= 1000) {
-            char refreshed_tb_ip[64] = {0};
-            char refreshed_usb_ip[64] = {0};
-            char refreshed_net_ip[64] = {0};
-            char refreshed_ethernet_ip[64] = {0};
-            char refreshed_wifi_ip[64] = {0};
+            struct tb_addresses refreshed;
             a.last_ip_check_ms = t;
-            (void)tb_net_get_tb_ip(refreshed_tb_ip, sizeof(refreshed_tb_ip));
-            (void)tb_net_get_link_local_ip(refreshed_usb_ip, sizeof(refreshed_usb_ip));
-            (void)tb_net_get_lan_ip(refreshed_net_ip, sizeof(refreshed_net_ip));
-            (void)tb_net_get_ethernet_ip(refreshed_ethernet_ip, sizeof(refreshed_ethernet_ip));
-            (void)tb_net_get_wifi_ip(refreshed_wifi_ip, sizeof(refreshed_wifi_ip));
-
-            const int have_refreshed_ip =
-                refreshed_tb_ip[0] || refreshed_usb_ip[0] || refreshed_net_ip[0];
-            const char *preferred_ip = refreshed_tb_ip[0] ? refreshed_tb_ip
-                                     : (refreshed_usb_ip[0] ? refreshed_usb_ip
-                                      : (refreshed_net_ip[0] ? refreshed_net_ip
-                                      : tb_i18n_get("receiver.network.not_detected")));
-            if (strcmp(a.tb_ip_text, refreshed_tb_ip) != 0 ||
-                strcmp(a.usb_ip_text, refreshed_usb_ip) != 0 ||
-                strcmp(a.net_ip_text, refreshed_net_ip) != 0 ||
-                strcmp(a.ethernet_ip_text, refreshed_ethernet_ip) != 0 ||
-                strcmp(a.wifi_ip_text, refreshed_wifi_ip) != 0 ||
-                strcmp(a.ip_text, preferred_ip) != 0) {
-                snprintf(a.tb_ip_text, sizeof(a.tb_ip_text), "%s", refreshed_tb_ip);
-                snprintf(a.usb_ip_text, sizeof(a.usb_ip_text), "%s", refreshed_usb_ip);
-                snprintf(a.net_ip_text, sizeof(a.net_ip_text), "%s", refreshed_net_ip);
-                snprintf(a.ethernet_ip_text, sizeof(a.ethernet_ip_text), "%s", refreshed_ethernet_ip);
-                snprintf(a.wifi_ip_text, sizeof(a.wifi_ip_text), "%s", refreshed_wifi_ip);
-                snprintf(a.ip_text, sizeof(a.ip_text), "%s", preferred_ip);
-                build_display_host(a.display_host, sizeof(a.display_host), preferred_ip, have_refreshed_ip);
-                if (refreshed_tb_ip[0] != '\0') {
-                    fprintf(stderr, "[main] Thunderbolt Bridge IP = %s\n", refreshed_tb_ip);
-                }
-                if (refreshed_usb_ip[0] != '\0') {
-                    fprintf(stderr, "[main] Direct USB-NCM IP = %s\n", refreshed_usb_ip);
-                }
-                if (refreshed_net_ip[0] != '\0') {
-                    fprintf(stderr, "[main] Local network IP = %s\n", refreshed_net_ip);
-                }
-                if (refreshed_ethernet_ip[0] != '\0') {
-                    fprintf(stderr, "[main] Ethernet IP = %s\n", refreshed_ethernet_ip);
-                }
-                if (refreshed_wifi_ip[0] != '\0') {
-                    fprintf(stderr, "[main] Wi-Fi IP = %s\n", refreshed_wifi_ip);
-                }
+            tb_net_read_addresses(&refreshed);
+            const char *preferred = tb_addresses_preferred(&refreshed);
+            /* ip_text also changes when the language of "not detected" does. */
+            if (!tb_addresses_equal(&a.addresses, &refreshed) ||
+                strcmp(a.ip_text, preferred ? preferred : tb_i18n_get("receiver.network.not_detected")) != 0) {
+                a.addresses = refreshed;
+                tb_receiver_show_addresses(&a);
+                if (refreshed.thunderbolt[0]) fprintf(stderr, "[main] Thunderbolt Bridge IP = %s\n", refreshed.thunderbolt);
+                if (refreshed.usb[0]) fprintf(stderr, "[main] Direct USB-NCM IP = %s\n", refreshed.usb);
+                if (refreshed.lan[0]) fprintf(stderr, "[main] Local network IP = %s\n", refreshed.lan);
+                if (refreshed.ethernet[0]) fprintf(stderr, "[main] Ethernet IP = %s\n", refreshed.ethernet);
+                if (refreshed.wifi[0]) fprintf(stderr, "[main] Wi-Fi IP = %s\n", refreshed.wifi);
                 bonjour_update(&a, TB_PORT);
             }
         }
@@ -1646,7 +1602,7 @@ int main(int argc, char **argv) {
                 if (!a.outgoing) { close(c); continue; }
                 a.client_fd = c;
                 a.session = NO_SESSION;
-                a.session.caps = tb_receiver_caps(a.monitor_only, tb_receiver_client_on_thunderbolt(c, a.tb_ip_text));
+                a.session.caps = tb_receiver_caps(a.monitor_only, tb_receiver_client_on_thunderbolt(c, a.addresses.thunderbolt));
                 a.session.last_recv_ms = t;
                 tb_status_menu_set_camera_available(a.session.caps.camera);
                 SDL_DisableScreenSaver();

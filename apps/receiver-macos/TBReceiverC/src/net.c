@@ -162,7 +162,7 @@ int tb_net_accept(int server_fd) {
     return c;
 }
 
-/* ---- TB Bridge IP discovery ------------------------------------------- */
+/* ---- Address discovery ------------------------------------------------ */
 
 static int is_likely_lan_interface_name(const char *name) {
     if (!name) return 0;
@@ -253,7 +253,7 @@ int tb_net_is_link_local_ipv4(const char *host) {
     return a == 169 && b == 254 && c <= 255 && d <= 255;
 }
 
-int tb_net_get_tb_ip(char *buf, size_t bufsz) {
+static int thunderbolt_ip(char *buf, size_t bufsz) {
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) != 0) return -1;
 
@@ -277,7 +277,7 @@ int tb_net_get_tb_ip(char *buf, size_t bufsz) {
     return ret;
 }
 
-int tb_net_get_link_local_ip(char *buf, size_t bufsz) {
+static int usb_ip(char *buf, size_t bufsz) {
     struct ifaddrs *ifap = NULL;
     if (!buf || bufsz == 0) return -1;
     buf[0] = '\0';
@@ -302,15 +302,24 @@ int tb_net_get_link_local_ip(char *buf, size_t bufsz) {
     return ret;
 }
 
-int tb_net_get_lan_ip(char *buf, size_t bufsz) {
-    if (tb_net_get_ethernet_ip(buf, bufsz) == 0) return 0;
-    return tb_net_get_wifi_ip(buf, bufsz);
+void tb_net_read_addresses(struct tb_addresses *out) {
+    memset(out, 0, sizeof(*out));
+    (void)thunderbolt_ip(out->thunderbolt, sizeof(out->thunderbolt));
+    (void)usb_ip(out->usb, sizeof(out->usb));
+    (void)get_lan_ip_for_kind(out->ethernet, sizeof(out->ethernet), TB_LAN_INTERFACE_ETHERNET);
+    (void)get_lan_ip_for_kind(out->wifi, sizeof(out->wifi), TB_LAN_INTERFACE_WIFI);
+    snprintf(out->lan, sizeof(out->lan), "%s", out->ethernet[0] ? out->ethernet : out->wifi);
 }
 
-int tb_net_get_ethernet_ip(char *buf, size_t bufsz) {
-    return get_lan_ip_for_kind(buf, bufsz, TB_LAN_INTERFACE_ETHERNET);
+const char *tb_addresses_preferred(const struct tb_addresses *a) {
+    if (a->thunderbolt[0]) return a->thunderbolt;
+    if (a->usb[0]) return a->usb;
+    if (a->lan[0]) return a->lan;
+    return NULL;
 }
 
-int tb_net_get_wifi_ip(char *buf, size_t bufsz) {
-    return get_lan_ip_for_kind(buf, bufsz, TB_LAN_INTERFACE_WIFI);
+int tb_addresses_equal(const struct tb_addresses *a, const struct tb_addresses *b) {
+    return strcmp(a->thunderbolt, b->thunderbolt) == 0 && strcmp(a->usb, b->usb) == 0 &&
+           strcmp(a->lan, b->lan) == 0 && strcmp(a->ethernet, b->ethernet) == 0 &&
+           strcmp(a->wifi, b->wifi) == 0;
 }

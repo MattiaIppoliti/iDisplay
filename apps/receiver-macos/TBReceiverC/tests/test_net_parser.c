@@ -83,6 +83,46 @@ static void test_link_local_ipv4_classifier(void) {
     CHECK(!tb_net_is_link_local_ipv4(NULL), "NULL address rejected");
 }
 
+/* One address is shown on the idle screen and published as "ip": the fastest
+ * link the Mac has. */
+static void test_preferred_address(void) {
+    const struct tb_addresses all = {
+        .thunderbolt = "169.254.10.1", .usb = "169.254.189.3", .lan = "192.168.1.20",
+        .ethernet = "192.168.1.20", .wifi = "192.168.1.31",
+    };
+    CHECK(strcmp(tb_addresses_preferred(&all), "169.254.10.1") == 0, "Thunderbolt first");
+
+    const struct tb_addresses no_thunderbolt = {
+        .usb = "169.254.189.3", .lan = "192.168.1.31", .wifi = "192.168.1.31",
+    };
+    CHECK(strcmp(tb_addresses_preferred(&no_thunderbolt), "169.254.189.3") == 0, "then the USB cable");
+
+    const struct tb_addresses lan_only = { .lan = "10.0.0.7", .ethernet = "10.0.0.7" };
+    CHECK(strcmp(tb_addresses_preferred(&lan_only), "10.0.0.7") == 0, "then the local network");
+
+    const struct tb_addresses none = {0};
+    CHECK(tb_addresses_preferred(&none) == NULL, "no address at all");
+
+    CHECK(tb_addresses_equal(&all, &all), "a snapshot equals itself");
+    struct tb_addresses changed = all;
+    snprintf(changed.wifi, sizeof(changed.wifi), "%s", "192.168.1.32");
+    CHECK(!tb_addresses_equal(&all, &changed), "a Wi-Fi change is a change");
+}
+
+/* Whatever this machine has, the snapshot is consistent with itself. */
+static void test_read_addresses(void) {
+    struct tb_addresses now;
+    memset(&now, 0x7f, sizeof(now));
+    tb_net_read_addresses(&now);
+    CHECK(memchr(now.thunderbolt, 0, sizeof(now.thunderbolt)) && memchr(now.usb, 0, sizeof(now.usb)) &&
+          memchr(now.lan, 0, sizeof(now.lan)) && memchr(now.ethernet, 0, sizeof(now.ethernet)) &&
+          memchr(now.wifi, 0, sizeof(now.wifi)), "every field is terminated");
+    CHECK(strcmp(now.lan, now.ethernet[0] ? now.ethernet : now.wifi) == 0,
+          "the LAN address is Ethernet's, or Wi-Fi's without one");
+    CHECK(!now.thunderbolt[0] || tb_net_is_link_local_ipv4(now.thunderbolt), "Thunderbolt is link-local");
+    CHECK(!now.usb[0] || tb_net_is_link_local_ipv4(now.usb), "USB is link-local");
+}
+
 static void test_single_packet_whole_feed(void) {
     struct tb_parser p;
     tb_parser_init(&p, capture_cb, NULL);
@@ -224,6 +264,8 @@ static void test_large_payload_roundtrip(void) {
 
 int main(void) {
     test_link_local_ipv4_classifier();
+    test_preferred_address();
+    test_read_addresses();
     test_single_packet_whole_feed();
     test_byte_by_byte_feed();
     test_two_contiguous_packets();
