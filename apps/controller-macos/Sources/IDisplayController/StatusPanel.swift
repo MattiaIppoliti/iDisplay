@@ -324,7 +324,8 @@ private struct NowTab: View {
     private var summary: Summary {
         let action = OrbAction(title: model.streamingActionTitle) { model.performStreamingAction() }
 
-        guard model.canCaptureScreen else {
+        switch model.phase {
+        case .permissionNeeded:
             return Summary(
                 symbol: "rectangle.dashed.badge.record",
                 kicker: "iDisplay is paused",
@@ -332,29 +333,24 @@ private struct NowTab: View {
                 detail: "Allow Screen Recording to stream this Mac's display.",
                 primary: action
             )
-        }
-        if let error = model.connectionError {
+        case .failed(let error):
             return Summary(symbol: "exclamationmark.triangle", kicker: "iDisplay", title: "Connection error", detail: error, primary: action)
-        }
-        guard model.connectionRequested else {
+        case .ready:
             return Summary(symbol: "pause.circle", kicker: "iDisplay", title: "Ready to connect", primary: action)
-        }
-        guard model.helperIsRunning, let status = model.status else {
+        case .starting:
             return Summary(symbol: "hourglass", kicker: "iDisplay", title: "Starting…", primary: action)
-        }
-        switch status.state {
-        case .streaming:
+        case .streaming(let status):
             return Summary(
                 symbol: "display",
                 kicker: "Streaming to",
                 title: status.receiverName ?? (status.receiverKind == .macReceiver ? "Mac" : "iMac"),
                 primary: action
             )
-        case .searching:
+        case .searching(let status):
             return Summary(symbol: "dot.radiowaves.left.and.right", kicker: "iDisplay is on", title: "Searching", detail: status.message, primary: action)
-        case .connecting:
+        case .connecting(let status):
             return Summary(symbol: "cable.connector", kicker: "iDisplay is on", title: "Connecting", detail: status.message, primary: action)
-        case .waiting:
+        case .waiting(let status):
             return Summary(symbol: "hourglass", kicker: "iDisplay is on", title: "Waiting", detail: status.message, primary: action)
         case .stopped:
             return Summary(symbol: "hourglass", kicker: "iDisplay", title: "Connecting", primary: action)
@@ -362,16 +358,12 @@ private struct NowTab: View {
     }
 
     private func picture(_ status: IDisplaySessionStatus) -> String {
-        var parts: [String] = []
-        if let width = status.width, let height = status.height { parts.append("\(width)×\(height)") }
-        if let fps = status.framesPerSecond { parts.append(String(format: "%.0f fps", fps)) }
+        let parts = [status.resolutionText, status.framesPerSecondText].compactMap { $0 }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 
     private func bitrate(_ status: IDisplaySessionStatus) -> String {
-        var parts: [String] = []
-        if let rate = status.megabitsPerSecond { parts.append(String(format: "%.0f Mb/s", rate)) }
-        if let rtt = status.roundTripMilliseconds { parts.append(String(format: "%.0f ms", rtt)) }
+        let parts = [status.megabitsPerSecondText, status.roundTripText].compactMap { $0 }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 }

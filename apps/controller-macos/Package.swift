@@ -27,6 +27,12 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ServiceManagement")
             ]
+        ),
+        // Tests the executable target directly; SwiftPM renames its entry
+        // point so the test bundle can link it.
+        .testTarget(
+            name: "IDisplayControllerTests",
+            dependencies: ["IDisplayController"]
         )
     ]
 )

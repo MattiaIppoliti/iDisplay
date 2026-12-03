@@ -31,7 +31,6 @@ final class ControllerModel: ObservableObject {
     let log: (String) -> Void
     private var refreshTimer: Timer?
     private var connectionStartedAt: Date?
-    private let connectionTimeout: TimeInterval = 15
 
     init(
         store: IDisplaySharedStore,
@@ -59,18 +58,10 @@ final class ControllerModel: ObservableObject {
     }
 
     func refresh() {
+        let now = Date()
         let running = helperRunning()
-        var next = running && connectionRequested ? store.loadStatus() : nil
-        if let current = next, let startedAt = connectionStartedAt,
-           current.updatedAt.timeIntervalSince1970 < floor(startedAt.timeIntervalSince1970) {
-            next = nil
-        }
-        // A streaming status that stopped updating means the helper is
-        // stuck or gone; do not show its last numbers as live.
-        if let current = next, current.state == .streaming,
-           Date().timeIntervalSince(current.updatedAt) > 5 {
-            next = nil
-        }
+        let attempt = ConnectionAttempt(requested: connectionRequested, startedAt: connectionStartedAt)
+        let next = attempt.statusToShow(loaded: store.loadStatus(), helperIsRunning: running, now: now)
         let loaded = store.loadSettings()
         let capture = CGPreflightScreenCaptureAccess()
         let postEvents = CGPreflightPostEventAccess()
@@ -85,23 +76,37 @@ final class ControllerModel: ObservableObject {
         let nextAudio = AudioState.current()
         if audio != nextAudio { audio = nextAudio }
 
-        if let startedAt = connectionStartedAt {
-            if next?.state == .streaming {
-                connectionStartedAt = nil
-            } else if Date().timeIntervalSince(startedAt) >= connectionTimeout {
-                let message: String
-                switch next?.state {
-                case .waiting:
-                    message = next?.message ?? "The receiver did not respond."
-                case .searching:
-                    message = "No receiver found. Check that the other device is on and connected."
-                default:
-                    message = "Connection timed out. Check that the other device is on and connected."
-                }
-                log("connection timed out: \(message)")
-                stopConnection(error: message)
-            }
+        if next?.state == .streaming {
+            connectionStartedAt = nil
+        } else if let message = attempt.timeoutMessage(showing: next, now: now) {
+            log("connection timed out: \(message)")
+            stopConnection(error: message)
         }
+    }
+
+    /// The one reading of the fields above that the views switch on.
+    var phase: ControllerPhase {
+        ControllerPhase(
+            canCaptureScreen: canCaptureScreen,
+            connectionError: connectionError,
+            connectionRequested: connectionRequested,
+            helperIsRunning: helperIsRunning,
+            status: status
+        )
+    }
+
+    /// The phase as it would be with Screen Recording allowed. Only the
+    /// sidebar pill's dot reads it: the dot has always kept the colour of
+    /// the error or session underneath while its label says "Permission
+    /// needed".
+    var phaseIgnoringPermission: ControllerPhase {
+        ControllerPhase(
+            canCaptureScreen: true,
+            connectionError: connectionError,
+            connectionRequested: connectionRequested,
+            helperIsRunning: helperIsRunning,
+            status: status
+        )
     }
 
     var isStreaming: Bool {

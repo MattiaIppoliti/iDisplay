@@ -316,12 +316,12 @@ private struct StatusPill: View {
     }
 
     private var label: String {
-        if !model.canCaptureScreen { return "Permission needed" }
-        if model.connectionError != nil { return "Connection error" }
-        guard model.connectionRequested else { return "Ready" }
-        guard model.helperIsRunning, let status = model.status else { return "Starting…" }
-        switch status.state {
-        case .streaming: return ["Streaming", status.link?.displayName].compactMap { $0 }.joined(separator: " · ")
+        switch model.phase {
+        case .permissionNeeded: return "Permission needed"
+        case .failed: return "Connection error"
+        case .ready: return "Ready"
+        case .starting: return "Starting…"
+        case .streaming(let status): return ["Streaming", status.link?.displayName].compactMap { $0 }.joined(separator: " · ")
         case .searching: return "Searching…"
         case .connecting: return "Connecting…"
         case .waiting: return "Waiting"
@@ -329,15 +329,13 @@ private struct StatusPill: View {
         }
     }
 
+    // The dot does not go grey when Screen Recording is missing; see
+    // phaseIgnoringPermission.
     private var color: Color {
-        if model.connectionError != nil { return Color(hex: 0xFFC24A) }
-        guard model.connectionRequested, model.helperIsRunning, let status = model.status else {
-            return .white.opacity(0.4)
-        }
-        switch status.state {
+        switch model.phaseIgnoringPermission {
         case .streaming: return Color(hex: 0x3FE0A0)
-        case .searching, .connecting, .waiting: return Color(hex: 0xFFC24A)
-        case .stopped: return .white.opacity(0.4)
+        case .failed, .searching, .connecting, .waiting: return Color(hex: 0xFFC24A)
+        case .permissionNeeded, .ready, .starting, .stopped: return .white.opacity(0.4)
         }
     }
 }
@@ -936,7 +934,7 @@ private struct ConnectionPage: View {
                 }
                 CardDivider()
                 CardRow(title: "Round trip") {
-                    CardValue(text: status?.roundTripMilliseconds.map { String(format: "%.0f ms", $0) } ?? "—")
+                    CardValue(text: status?.roundTripText ?? "—")
                 }
                 CardDivider()
                 CardRow(title: "Allow Wi-Fi connections") {
@@ -1147,10 +1145,10 @@ private struct PerformancePage: View {
         } details: {
             GlassCard(padding: 14) {
                 HStack(spacing: 10) {
-                    StatTile(label: "Frame rate", value: status?.framesPerSecond.map { String(format: "%.0f", $0) }, unit: "fps")
-                    StatTile(label: "Bitrate", value: status?.megabitsPerSecond.map { String(format: "%.0f", $0) }, unit: "Mb/s")
-                    StatTile(label: "TCP RTT", value: status?.roundTripMilliseconds.map { String(format: "%.0f", $0) }, unit: "ms")
-                    StatTile(label: "Resolution", value: resolution(status), unit: "")
+                    StatTile(label: "Frame rate", value: status?.framesPerSecond.map(IDisplaySessionStatus.wholeNumberText), unit: "fps")
+                    StatTile(label: "Bitrate", value: status?.megabitsPerSecond.map(IDisplaySessionStatus.wholeNumberText), unit: "Mb/s")
+                    StatTile(label: "TCP RTT", value: status?.roundTripMilliseconds.map(IDisplaySessionStatus.wholeNumberText), unit: "ms")
+                    StatTile(label: "Resolution", value: status?.resolutionText, unit: "")
                 }
                 .padding(.bottom, 8)
 
@@ -1179,11 +1177,6 @@ private struct PerformancePage: View {
                 }
             }
         }
-    }
-
-    private func resolution(_ status: IDisplaySessionStatus?) -> String? {
-        guard let width = status?.width, let height = status?.height else { return nil }
-        return "\(width)×\(height)"
     }
 }
 
@@ -1372,33 +1365,28 @@ private struct StateLabel: View {
 private func displayHeadline(_ model: ControllerModel) -> (title: String, subtitle: String, orb: OrbAction) {
     let action = OrbAction(title: model.streamingActionTitle) { model.performStreamingAction() }
 
-    guard model.canCaptureScreen else {
+    switch model.phase {
+    case .permissionNeeded:
         return (
             "Allow Screen Recording",
             "Grant iDisplay access in System Settings. If access is already on, quit and reopen iDisplay.",
             action
         )
-    }
-    if let error = model.connectionError {
+    case .failed(let error):
         return ("Connection error", error, action)
-    }
-    guard model.connectionRequested else {
+    case .ready:
         return ("Ready to connect", "Start to use the other device as an extended display.", action)
-    }
-    guard model.helperIsRunning, let status = model.status else {
+    case .starting:
         return ("Starting iDisplay…", "The streaming helper is launching.", action)
-    }
-
-    switch status.state {
-    case .streaming:
+    case .streaming(let status):
         let receiver = status.receiverName
             ?? (status.receiverKind == .macReceiver ? "your Mac" : "your iMac")
         return ("Streaming to \(receiver)", status.detailLine ?? status.message, action)
-    case .searching:
+    case .searching(let status):
         return ("Looking for your iMac", status.message, action)
-    case .connecting:
+    case .connecting(let status):
         return ("Connecting…", status.message, action)
-    case .waiting:
+    case .waiting(let status):
         return ("Waiting for your iMac", status.message, action)
     case .stopped:
         return ("Connecting…", "Waiting for the streaming helper.", action)

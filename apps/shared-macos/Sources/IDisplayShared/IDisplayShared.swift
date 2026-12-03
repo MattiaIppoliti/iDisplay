@@ -147,26 +147,71 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
     /// One line for the menu bar, for example
     /// "Thunderbolt · 5120×2880 · 60 fps · 142 Mb/s · 2 ms".
     public var detailLine: String? {
-        var parts: [String] = []
-        if let link {
-            parts.append(link.displayName)
-        }
-        if let width, let height {
-            parts.append("\(width)×\(height)")
-        }
-        if let framesPerSecond {
-            parts.append(String(format: "%.0f fps", framesPerSecond))
-        }
-        if let megabitsPerSecond {
-            parts.append(String(format: "%.0f Mb/s", megabitsPerSecond))
-        }
-        if let roundTripMilliseconds {
-            parts.append(String(format: "%.0f ms", roundTripMilliseconds))
-        }
-        if let codec {
-            parts.append(codec)
-        }
+        let parts = [
+            link?.displayName,
+            resolutionText,
+            framesPerSecondText,
+            megabitsPerSecondText,
+            roundTripText,
+            codec,
+        ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // MARK: Measurement texts
+
+    // The one place that decides how the live numbers read, so the menu
+    // line, the panel and the main window cannot round them differently.
+
+    /// "5120×2880"; nil until both sides are known.
+    public var resolutionText: String? {
+        guard let width, let height else { return nil }
+        return "\(width)×\(height)"
+    }
+
+    /// "60 fps"
+    public var framesPerSecondText: String? {
+        framesPerSecond.map { "\(Self.wholeNumberText($0)) fps" }
+    }
+
+    /// "142 Mb/s"
+    public var megabitsPerSecondText: String? {
+        megabitsPerSecond.map { "\(Self.wholeNumberText($0)) Mb/s" }
+    }
+
+    /// "2 ms"
+    public var roundTripText: String? {
+        roundTripMilliseconds.map { "\(Self.wholeNumberText($0)) ms" }
+    }
+
+    /// The number alone, "60" for 59.6, for a view that draws the unit itself.
+    public static func wholeNumberText(_ value: Double) -> String {
+        String(format: "%.0f", value)
+    }
+
+    // MARK: Age
+
+    // The helper rewrites the status about once a second, so this long
+    // without a write while streaming means it is stuck or gone.
+    private static let streamingSilenceLimit: TimeInterval = 5
+
+    /// False for a streaming status the helper has stopped rewriting: its
+    /// numbers are no longer live. The other states do not go stale, since
+    /// the helper may sit in them without anything new to report.
+    public func isFresh(at now: Date) -> Bool {
+        state != .streaming || now.timeIntervalSince(updatedAt) <= Self.streamingSilenceLimit
+    }
+
+    /// Whether the helper wrote this status at or after `instant`, for
+    /// telling a status left by an earlier session from one that belongs to
+    /// a connection started at `instant`.
+    ///
+    /// The store keeps whole seconds of `updatedAt` (see its encoder), so a
+    /// loaded status can read up to a second older than it is. `instant` is
+    /// cut to the second the same way, which counts every write in that
+    /// second as "after".
+    public func wasWritten(atOrAfter instant: Date) -> Bool {
+        updatedAt.timeIntervalSince1970 >= instant.timeIntervalSince1970.rounded(.down)
     }
 }
 
@@ -236,6 +281,8 @@ public struct IDisplaySharedStore: Sendable {
     private static var encoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // .iso8601 drops fractional seconds. IDisplaySessionStatus
+        // .wasWritten(atOrAfter:) allows for that; keep the two in step.
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }

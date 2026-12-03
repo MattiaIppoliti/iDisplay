@@ -70,16 +70,18 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         let status = model.status
 
         let headline: String
-        if !model.canCaptureScreen {
+        switch model.phase {
+        case .permissionNeeded:
             headline = "Screen Recording permission required"
-        } else if let error = model.connectionError {
+        case .failed(let error):
             headline = error
-        } else if !model.connectionRequested {
+        case .ready:
             headline = "Ready to connect"
-        } else if let status {
-            headline = status.message
-        } else {
+        case .starting:
             headline = "Starting…"
+        case .searching(let live), .connecting(let live), .waiting(let live),
+             .stopped(let live), .streaming(let live):
+            headline = live.message
         }
         menu.addItem(disabledItem(headline))
         if let detail = status?.detailLine, status?.state == .streaming {
