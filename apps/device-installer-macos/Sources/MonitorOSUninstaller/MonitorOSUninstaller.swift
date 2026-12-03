@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 
 private let controllerID = "com.monitorOS.controller"
-private let controllerPath = "/Applications/monitorOS.app"
+private let controllerPath = "/Applications/iDisplay.app"
 private let legacyControllerPath = "/Applications/monitorOS controller.app"
-private let utilitiesPath = "/Applications/Utilities/monitorOS"
+private let utilitiesPath = "/Applications/Utilities/iDisplay"
 private let audioDriverPath = "/Library/Audio/Plug-Ins/HAL/monitorOSAudio.driver"
 private let packageID = "com.monitorOS.pkg"
 
@@ -31,7 +31,7 @@ private final class Model: ObservableObject {
                 Task { @MainActor in
                     self.busy = false
                     self.done = true
-                    self.status = "monitorOS has been removed."
+                    self.status = "iDisplay has been removed."
                 }
             } catch {
                 Task { @MainActor in
@@ -69,7 +69,7 @@ private struct Uninstaller {
     }
 
     func remove(progress: @escaping (String) -> Void) throws {
-        progress("Disabling monitorOS at login…")
+        progress("Disabling iDisplay at login…")
         let executable = URL(
             fileURLWithPath: controllerPath + "/Contents/MacOS/monitoros-controller"
         )
@@ -88,7 +88,7 @@ private struct Uninstaller {
             ["reset", "ScreenCapture", controllerID]
         )
 
-        progress("Removing monitorOS…")
+        progress("Removing iDisplay…")
         try privileged(
             [
                 "set -eu",
@@ -191,7 +191,7 @@ private struct UninstallerView: View {
                 .scaledToFit()
                 .frame(width: 110, height: 90)
 
-            Text("Remove monitorOS")
+            Text("Remove iDisplay")
                 .font(.title2.bold())
 
             if model.busy {
@@ -213,12 +213,12 @@ private struct UninstallerView: View {
                 }
             } else {
                 Text(
-                    "Removes monitorOS, iMac Speakers audio device, login item, logs and Screen Recording entry."
+                    "Removes iDisplay, iMac Speakers audio device, login item, logs and Screen Recording entry."
                 )
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
 
-                Button("Remove monitorOS") {
+                Button("Remove iDisplay") {
                     model.run()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -227,10 +227,10 @@ private struct UninstallerView: View {
         .padding(32)
         .frame(width: 480, height: 360)
         .confirmationDialog(
-            "Remove monitorOS from this Mac?",
+            "Remove iDisplay from this Mac?",
             isPresented: $model.confirmRemove
         ) {
-            Button("Remove monitorOS", role: .destructive) {
+            Button("Remove iDisplay", role: .destructive) {
                 model.remove()
             }
             Button("Cancel", role: .cancel) {}

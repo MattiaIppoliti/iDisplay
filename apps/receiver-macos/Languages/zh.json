@@ -1,5 +1,5 @@
 {
-  "common.app_name": "monitorOS",
+  "common.app_name": "iDisplay",
   "common.language.italian": "Italiano",
   "common.language.english": "English",
   "common.language.german": "Deutsch",
@@ -180,7 +180,7 @@
   "receiver.status.session_closed_by_sender": "发送端已关闭会话",
   "receiver.stop.asleep": "你的 Mac 已进入睡眠",
   "receiver.stop.stopped": "Mac 上的串流已停止",
-  "receiver.stop.quit": "Mac 上的 monitorOS 已退出",
+  "receiver.stop.quit": "Mac 上的 iDisplay 已退出",
   "receiver.stop.capture_failed": "你的 Mac 无法共享屏幕",
   "receiver.stop.connection_lost": "与 Mac 的连接已断开",
   "receiver.status.sender_connected_negotiating": "发送端已连接，正在协商",

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ENTRY_NAME="monitorOS Appliance"
+ENTRY_NAME="iDisplay Appliance"
 CONF=/boot/limine.conf
 UKI_DIR=/boot/EFI/Linux
 
@@ -54,7 +54,7 @@ PY
 hash="$(b2sum "$uki" | awk '{print $1}')"
 block="$(cat <<EOF2
 /${ENTRY_NAME}
-comment: monitorOS appliance mode (managed by install-imac)
+comment: iDisplay appliance mode (managed by install-imac)
 protocol: efi
 path: boot():/EFI/Linux/$(basename "$uki")#${hash}
 cmdline: ${cmdline}
@@ -76,7 +76,7 @@ out = []
 i = 0
 marker = f"/{entry}"
 while i < len(lines):
-    if lines[i].strip() == marker:
+    if lines[i].strip() in (marker, "/monitorOS Appliance"):
         i += 1
         while i < len(lines) and not lines[i].startswith("/"):
             i += 1
@@ -119,4 +119,4 @@ for stale in \
 done
 
 sync
-printf 'monitorOS: refreshed Limine entry for %s (%s)\n' "$target_krel" "$(basename "$uki")"
+printf 'iDisplay: refreshed Limine entry for %s (%s)\n' "$target_krel" "$(basename "$uki")"

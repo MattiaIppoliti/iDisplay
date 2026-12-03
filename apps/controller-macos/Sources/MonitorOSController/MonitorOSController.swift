@@ -82,7 +82,7 @@ private func requirePackagedApplication() throws {
             code: 1,
             userInfo: [
                 NSLocalizedDescriptionKey:
-                    "login-item management requires the packaged monitorOS.app"
+                    "login-item management requires the packaged iDisplay.app"
             ]
         )
     }
@@ -105,7 +105,7 @@ private func performManagementAction(_ action: ManagementAction) throws {
             try service.register()
         }
 
-        print("monitorOS controller: login-item status=\(statusName(service.status))")
+        print("iDisplay controller: login-item status=\(statusName(service.status))")
         if service.status == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
         }
@@ -119,10 +119,10 @@ private func performManagementAction(_ action: ManagementAction) throws {
         @unknown default:
             try service.unregister()
         }
-        print("monitorOS controller: login item unregistered")
+        print("iDisplay controller: login item unregistered")
 
     case .status:
-        print("monitorOS controller: login-item status=\(statusName(service.status))")
+        print("iDisplay controller: login-item status=\(statusName(service.status))")
     }
 }
 
@@ -322,7 +322,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Welcome to monitorOS"
+        alert.messageText = "Welcome to iDisplay"
         alert.informativeText =
             "Optionally keep local performance-log markers for later diagnostic collection. " +
             "Nothing is uploaded automatically."
@@ -392,10 +392,10 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "Allow Screen Recording for monitorOS"
+        alert.messageText = "Allow Screen Recording for iDisplay"
         alert.informativeText =
-            "monitorOS needs Screen Recording access to send the virtual display to your iMac. " +
-            "monitorOS stays open quietly and will start streaming as soon as permission is available."
+            "iDisplay needs Screen Recording access to send the virtual display to your iMac. " +
+            "iDisplay stays open quietly and will start streaming as soon as permission is available."
         alert.addButton(withTitle: "Open System Settings")
         alert.addButton(withTitle: "Later")
 
@@ -416,7 +416,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
 
         guard FileManager.default.isExecutableFile(atPath: paths.helperURL.path) else {
-            log("helper is missing from monitorOS.app at \(paths.helperURL.path); retrying")
+            log("helper is missing from iDisplay.app at \(paths.helperURL.path); retrying")
             scheduleHelperRestart(after: 5)
             return
         }
@@ -547,7 +547,7 @@ private struct MonitorOSController {
                     try performManagementAction(action)
                     exit(EXIT_SUCCESS)
                 } catch {
-                    fputs("monitorOS controller: \(error)\n", stderr)
+                    fputs("iDisplay controller: \(error)\n", stderr)
                     exit(EXIT_FAILURE)
                 }
             }

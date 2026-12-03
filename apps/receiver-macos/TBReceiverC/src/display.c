@@ -11,6 +11,7 @@
 #include "tb_i18n.h"
 #include "tb_gesture_bridge.h"
 #include "status_layout.h"
+#include "tb_status_menu.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -600,6 +601,7 @@ struct tb_display *tb_disp_create(int fullscreen) {
      * regardless but this sets the hint correctly). "best" enables
      * anisotropic where supported. Must be set BEFORE renderer creation. */
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "best");
+    SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1");
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
         fprintf(stderr, "[disp] SDL_Init: %s\n", SDL_GetError());
@@ -664,11 +666,13 @@ struct tb_display *tb_disp_create(int fullscreen) {
 
     tb_disp_refresh_window_mode(d);
     SDL_ShowWindow(d->win);
+    tb_status_menu_start();
     return d;
 }
 
 void tb_disp_destroy(struct tb_display *d) {
     if (!d) return;
+    tb_status_menu_stop();
     if (d->system_cursor_hidden) {
         CGDisplayShowCursor(CGMainDisplayID());
         d->system_cursor_hidden = 0;
@@ -1351,6 +1355,20 @@ unsigned int tb_disp_poll_actions(struct tb_display *d) {
         }
     }
     if (d->quit) actions |= TB_DISP_ACTION_QUIT;
+    switch (tb_status_menu_action()) {
+        case TB_STATUS_SHOW:
+            SDL_ShowWindow(d->win);
+            SDL_RaiseWindow(d->win);
+            break;
+        case TB_STATUS_HIDE:
+            SDL_HideWindow(d->win);
+            break;
+        case TB_STATUS_QUIT:
+            d->quit = 1;
+            break;
+        case TB_STATUS_NONE:
+            break;
+    }
     return actions;
 }
 

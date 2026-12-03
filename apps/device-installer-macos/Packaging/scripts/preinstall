@@ -2,9 +2,11 @@
 set -eu
 
 target_volume="${3:-/}"
-controller="$target_volume/Applications/monitorOS.app"
+controller="$target_volume/Applications/iDisplay.app"
+previous_controller="$target_volume/Applications/monitorOS.app"
 legacy_controller="$target_volume/Applications/monitorOS controller.app"
-utilities="$target_volume/Applications/Utilities/monitorOS"
+uninstaller="$target_volume/Applications/Utilities/iDisplay/Remove iDisplay.app"
+previous_uninstaller="$target_volume/Applications/Utilities/monitorOS/Remove monitorOS.app"
 audio_driver="$target_volume/Library/Audio/Plug-Ins/HAL/monitorOSAudio.driver"
 
 bundle_id() {
@@ -19,7 +21,7 @@ remove_expected_bundle() {
 
     actual_id="$(bundle_id "$path")"
     if [ "$actual_id" != "$expected_id" ]; then
-        echo "monitorOS: refusing to replace unexpected bundle at $path (bundle id: ${actual_id:-missing})" >&2
+        echo "iDisplay: refusing to replace unexpected bundle at $path (bundle id: ${actual_id:-missing})" >&2
         exit 1
     fi
 
@@ -33,9 +35,11 @@ if [ "$target_volume" = "/" ]; then
 fi
 
 remove_expected_bundle "$controller" "com.monitorOS.controller"
+remove_expected_bundle "$previous_controller" "com.monitorOS.controller"
 remove_expected_bundle "$legacy_controller" "com.monitorOS.controller"
 remove_expected_bundle "$audio_driver" "com.monitorOS.audio"
 
-/bin/rm -rf "$utilities"
+remove_expected_bundle "$uninstaller" "com.monitorOS.uninstaller"
+remove_expected_bundle "$previous_uninstaller" "com.monitorOS.uninstaller"
 
 exit 0

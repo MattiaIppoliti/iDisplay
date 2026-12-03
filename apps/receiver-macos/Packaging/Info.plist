@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>monitorOS Receiver</string>
+    <string>iDisplay Receiver</string>
     <key>CFBundleExecutable</key>
     <string>tbreceiver</string>
     <key>CFBundleIdentifier</key>
@@ -15,11 +15,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>monitorOS Receiver</string>
+    <string>iDisplay Receiver</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
     <string>10.15</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSBonjourServices</key>
@@ -27,6 +29,6 @@
         <string>_targetbridge._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>monitorOS Receiver advertises itself on the local network and over Thunderbolt so the Mac sending the display can find it.</string>
+    <string>iDisplay Receiver advertises itself on the local network and over Thunderbolt so the Mac sending the display can find it.</string>
 </dict>
 </plist>

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="eriskhan/monitorOS"
+REPO="MattiaIppoliti/iDisplay"
 LATEST_RELEASE="https://github.com/$REPO/releases/latest"
 
 say()  { printf '\033[1;35mmonitorOS\033[0m  %s\n' "$*"; }
@@ -20,11 +20,11 @@ done
 
 say "resolving latest release"
 if ! release_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_RELEASE")"; then
-    die "could not resolve the latest monitorOS release"
+    die "could not resolve the latest iDisplay release"
 fi
 release_prefix="https://github.com/$REPO/releases/tag/"
 [[ "$release_url" == "$release_prefix"* ]] ||
-    die "could not resolve the latest monitorOS release"
+    die "could not resolve the latest iDisplay release"
 
 tag="${release_url#"$release_prefix"}"
 [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] ||
@@ -37,9 +37,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 archive="$workdir/monitorOS.tar.gz"
-say "downloading monitorOS $tag"
+say "downloading iDisplay $tag"
 if ! curl -fL --retry 3 "https://github.com/$REPO/archive/refs/tags/$tag.tar.gz" -o "$archive"; then
-    die "could not download monitorOS $tag"
+    die "could not download iDisplay $tag"
 fi
 
 tar -xzf "$archive" -C "$workdir"
@@ -54,7 +54,7 @@ for candidate in "$workdir"/*; do
 done
 
 [[ -n "$source_dir" ]] ||
-    die "release archive does not contain a monitorOS source tree"
+    die "release archive does not contain an iDisplay source tree"
 
 say "starting interactive installer"
 MONITOROS_REVISION="$tag" bash "$source_dir/scripts/install-imac" </dev/tty

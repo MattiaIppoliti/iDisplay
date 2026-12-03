@@ -3,20 +3,20 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/apps/device-installer-macos/dist"
-PKG="$DIST/monitorOS.pkg"
+PKG="$DIST/iDisplay.pkg"
 PKG_ROOT="$DIST/pkgroot"
-APP="$PKG_ROOT/Applications/monitorOS.app"
+APP="$PKG_ROOT/Applications/iDisplay.app"
 HELPER="$APP/Contents/Helpers/monitoros-helper"
-UNINSTALLER="$PKG_ROOT/Applications/Utilities/monitorOS/Remove monitorOS.app"
+UNINSTALLER="$PKG_ROOT/Applications/Utilities/iDisplay/Remove iDisplay.app"
 AUDIO_DRIVER="$PKG_ROOT/Library/Audio/Plug-Ins/HAL/monitorOSAudio.driver"
-NOTARY_PROFILE="${NOTARY_PROFILE:-monitorOS-notary}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-iDisplay-notary}"
 
 say() {
-    printf 'monitorOS release  %s\n' "$*"
+    printf 'iDisplay release  %s\n' "$*"
 }
 
 die() {
-    printf 'monitorOS release: %s\n' "$*" >&2
+    printf 'iDisplay release: %s\n' "$*" >&2
     exit 1
 }
 
@@ -24,13 +24,13 @@ usage() {
     cat >&2 <<'USAGE'
 usage: ./scripts/release-macos
 
-Builds, Developer ID signs, notarizes, staples, and verifies monitorOS.pkg.
+Builds, Developer ID signs, notarizes, staples, and verifies iDisplay.pkg.
 
 Optional environment overrides:
   APP_IDENTITY       Developer ID Application identity
   INSTALLER_IDENTITY Developer ID Installer identity
   TEAM_ID            Apple Developer Team ID
-  NOTARY_PROFILE     notarytool Keychain profile (default: monitorOS-notary)
+  NOTARY_PROFILE     notarytool Keychain profile (default: iDisplay-notary)
 USAGE
     exit 2
 }
@@ -95,7 +95,7 @@ select_identity() {
             die "no Developer ID $kind identity found in Keychain"
             ;;
         *)
-            printf 'monitorOS release: multiple Developer ID %s identities found:\n%s\n' \
+            printf 'iDisplay release: multiple Developer ID %s identities found:\n%s\n' \
                 "$kind" "$candidates" >&2
             if [[ "$kind" == "application" ]]; then
                 die "set APP_IDENTITY or TEAM_ID to select one"
@@ -178,16 +178,16 @@ make -C "$ROOT/apps/device-installer-macos" verify \
     INSTALLER_IDENTITY="$INSTALLER_IDENTITY"
 
 [[ -f "$PKG" ]] || die "package was not created: $PKG"
-[[ -d "$APP" ]] || die "packaged monitorOS.app is missing"
+[[ -d "$APP" ]] || die "packaged iDisplay.app is missing"
 [[ -x "$HELPER" ]] || die "packaged monitoros-helper is missing"
-[[ -d "$UNINSTALLER" ]] || die "packaged Remove monitorOS.app is missing"
+[[ -d "$UNINSTALLER" ]] || die "packaged Remove iDisplay.app is missing"
 [[ -d "$AUDIO_DRIVER" ]] || die "packaged monitorOSAudio.driver is missing"
 
 say "verifying Developer ID signatures"
 codesign --verify --deep --strict --verbose=2 "$APP"
-verify_component "$APP" "monitorOS.app"
+verify_component "$APP" "iDisplay.app"
 verify_component "$HELPER" "monitoros-helper"
-verify_component "$UNINSTALLER" "Remove monitorOS.app"
+verify_component "$UNINSTALLER" "Remove iDisplay.app"
 verify_component "$AUDIO_DRIVER" "monitorOSAudio.driver"
 
 say "verifying installer package signature"

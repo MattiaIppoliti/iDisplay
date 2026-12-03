@@ -1,5 +1,5 @@
 {
-  "common.app_name": "monitorOS",
+  "common.app_name": "iDisplay",
   "common.language.italian": "Italiano",
   "common.language.english": "English",
   "common.language.german": "Deutsch",
@@ -180,7 +180,7 @@
   "receiver.status.session_closed_by_sender": "session closed by sender",
   "receiver.stop.asleep": "your Mac is asleep",
   "receiver.stop.stopped": "streaming stopped on your Mac",
-  "receiver.stop.quit": "monitorOS was quit on your Mac",
+  "receiver.stop.quit": "iDisplay was quit on your Mac",
   "receiver.stop.capture_failed": "your Mac could not share its screen",
   "receiver.stop.connection_lost": "connection to your Mac lost",
   "receiver.status.sender_connected_negotiating": "sender connected, negotiating",

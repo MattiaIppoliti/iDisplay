@@ -1,5 +1,5 @@
-# monitorOS Receiver: the app that turns any Mac from 2012 on into a display
-# for monitorOS. The receiver itself is the vendored TargetBridge receiver in
+# iDisplay Receiver: the app that turns any Mac from 2012 on into a display
+# for iDisplay. The receiver itself is the vendored TargetBridge receiver in
 # TBReceiverC/ (see LICENSE.targetbridge.txt).
 #
 # Build machine prerequisites:
@@ -7,7 +7,7 @@
 #
 #   make            build the receiver binary
 #   make test       run the receiver's unit tests (no ffmpeg/SDL needed)
-#   make app        assemble dist/monitorOS Receiver.app with its dylibs
+#   make app        assemble dist/iDisplay Receiver.app with its dylibs
 #
 # Packaging/build-catalina builds the Intel bundle with a 10.15 deployment
 # target. The Homebrew build instead inherits its libraries' minimum macOS.
@@ -16,7 +16,7 @@ SHELL := /bin/bash
 ROOT := $(abspath ../..)
 VERSION := $(shell "$(ROOT)/scripts/version")
 DIST := $(CURDIR)/dist
-APP := $(DIST)/monitorOS Receiver.app
+APP := $(DIST)/iDisplay Receiver.app
 ICON := $(ROOT)/apps/controller-macos/Packaging/monitorOS.icns
 CODESIGN_IDENTITY ?= -
 
@@ -38,6 +38,7 @@ app: all
 	install -m644 "$(ICON)" "$(APP)/Contents/Resources/monitorOS.icns"
 	/usr/bin/ditto Languages "$(APP)/Contents/Resources/Languages"
 	install -m644 LICENSE.targetbridge.txt "$(APP)/Contents/Resources/LICENSE.targetbridge.txt"
+	@if [[ -n "$(BUNDLE_NOTICES_DIR)" ]]; then /usr/bin/ditto "$(BUNDLE_NOTICES_DIR)" "$(APP)/Contents/Resources/Licenses"; fi
 	@command -v dylibbundler >/dev/null || { echo "dylibbundler is required: brew install dylibbundler" >&2; exit 2; }
 	dylibbundler -of -cd -b $(if $(BUNDLE_LIBRARY_PATH),-s "$(BUNDLE_LIBRARY_PATH)") \
 		-x "$(APP)/Contents/MacOS/tbreceiver" \

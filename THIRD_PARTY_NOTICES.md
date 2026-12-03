@@ -1,6 +1,6 @@
 # Third-party notices
 
-Except where otherwise noted, source code authored for monitorOS is licensed
+Except where otherwise noted, source code authored for iDisplay is licensed
 under the repository's MIT License.
 
 The components below retain their upstream copyright notices and license terms.
@@ -41,7 +41,7 @@ Location:
 apps/receiver-macos/
 ```
 
-The monitorOS Receiver is a vendored copy of the TargetBridge pure-C receiver
+The iDisplay Receiver is a vendored copy of the TargetBridge pure-C receiver
 (`TBReceiverC/`) and its language files, from:
 
 ```text
@@ -66,9 +66,9 @@ License: MIT. The complete upstream license notice is preserved in:
 apps/receiver-macos/LICENSE.targetbridge.txt
 ```
 
-monitorOS changes: the product name and Bonjour instance prefix are build
+iDisplay changes: the product name and Bonjour instance prefix are build
 settings (`TB_PRODUCT_NAME`, `TB_BONJOUR_PREFIX`), the language files name the
-app "monitorOS", TEARDOWN packets may carry a stop reason that the idle
+app "iDisplay", TEARDOWN packets may carry a stop reason that the idle
 screen shows (`src/stop_reason.h`), and the app bundle is assembled by
 `apps/receiver-macos/Makefile`. The wire protocol, TCP port 54321 and the
 `_targetbridge._tcp` service type are unchanged, so the receiver still works
@@ -84,7 +84,9 @@ redistributes it must meet the GPL and LGPL terms of the bundled libraries, or
 build FFmpeg without GPL components first.
 
 The Intel Catalina build uses FFmpeg n7.1.2 with GPL components disabled
-and SDL 2.32.10. Their source revisions and build flags are in
+and SDL 2.32.10. The corresponding unmodified source archives are distributed
+with the binary in [GitHub Releases](https://github.com/MattiaIppoliti/iDisplay/releases).
+The bundle includes the library license texts. Their revisions and build flags are in
 `apps/receiver-macos/Packaging/build-catalina`.
 
 ## Qualified iMac hardware-support checkout used by the installer
@@ -104,7 +106,7 @@ at revision:
 That checkout supplies the native-5K and audio kernel support required by the
 iMac18,3 target. It is an external build/install dependency; its files and any
 third-party components it retrieves or patches retain their own upstream
-licenses. The monitorOS MIT License does not relicense them.
+licenses. The iDisplay MIT License does not relicense them.
 
 ### CS8409 audio driver
 
@@ -134,7 +136,7 @@ terms.
 
 ## Rust dependencies
 
-The monitorOS Rust workspace currently has two direct third-party crate
+The iDisplay Rust workspace currently has two direct third-party crate
 dependencies:
 
 - `libc` — MIT OR Apache-2.0.

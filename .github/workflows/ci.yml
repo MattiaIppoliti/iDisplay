@@ -66,10 +66,10 @@ jobs:
       - name: Test shared settings package
         run: swift test --package-path apps/shared-macos
 
-      - name: Test monitorOS Receiver
+      - name: Test iDisplay Receiver
         run: make -C apps/receiver-macos test
 
-      - name: Build monitorOS Receiver
+      - name: Build iDisplay Receiver
         run: |
           brew install ffmpeg sdl2 pkgconf dylibbundler
           make -C apps/receiver-macos app

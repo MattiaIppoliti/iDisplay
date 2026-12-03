@@ -564,7 +564,7 @@ static OSStatus	MonitorOSAudio_Initialize(AudioServerPlugInDriverRef inDriver, A
 	//	set the box name directly as a last resort
 	if(gBox_Name == NULL)
 	{
-		gBox_Name = CFSTR("monitorOS Audio");
+		gBox_Name = CFSTR("iDisplay Audio");
 	}
 	
 	//	calculate the host ticks per frame
@@ -1142,7 +1142,7 @@ static OSStatus	MonitorOSAudio_GetPlugInPropertyData(AudioServerPlugInDriverRef 
 		case kAudioObjectPropertyManufacturer:
 			//	This is the human readable name of the maker of the plug-in.
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "MonitorOSAudio_GetPlugInPropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the plug-in");
-			*((CFStringRef*)outData) = CFSTR("monitorOS");
+			*((CFStringRef*)outData) = CFSTR("iDisplay");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 			
@@ -1587,7 +1587,7 @@ static OSStatus	MonitorOSAudio_GetBoxPropertyData(AudioServerPlugInDriverRef inD
 		case kAudioObjectPropertyManufacturer:
 			//	This is the human readable name of the maker of the box.
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "MonitorOSAudio_GetBoxPropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the box");
-			*((CFStringRef*)outData) = CFSTR("monitorOS");
+			*((CFStringRef*)outData) = CFSTR("iDisplay");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 			
@@ -2152,7 +2152,7 @@ static OSStatus	MonitorOSAudio_GetDevicePropertyData(AudioServerPlugInDriverRef 
 		case kAudioObjectPropertyManufacturer:
 			//	This is the human readable name of the maker of the plug-in.
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "MonitorOSAudio_GetDevicePropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the device");
-			*((CFStringRef*)outData) = CFSTR("monitorOS");
+			*((CFStringRef*)outData) = CFSTR("iDisplay");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 			

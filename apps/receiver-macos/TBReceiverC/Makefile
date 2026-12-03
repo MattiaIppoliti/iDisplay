@@ -27,8 +27,8 @@ CFLAGS   += $(shell $(PKG) --cflags libavcodec libavutil libswscale sdl2)
 CFLAGS   += -DTB_RECEIVER_VERSION=\"$(APP_VERSION)\" -DTB_RECEIVER_BUILD=\"$(APP_BUILD)\"
 CFLAGS   += -DTB_LANGUAGE_SOURCE_DIR='"$(shell cd ../Languages && pwd)"'
 # monitorOS branding; the wire protocol and Bonjour service type are unchanged.
-TB_PRODUCT_NAME ?= monitorOS Receiver
-TB_BONJOUR_PREFIX ?= monitorOS
+TB_PRODUCT_NAME ?= iDisplay Receiver
+TB_BONJOUR_PREFIX ?= iDisplay
 CFLAGS   += -DTB_PRODUCT_NAME='"$(TB_PRODUCT_NAME)"' -DTB_BONJOUR_PREFIX='"$(TB_BONJOUR_PREFIX)"'
 
 LDFLAGS  += $(shell $(PKG) --libs libavcodec libavutil libswscale sdl2)
@@ -39,7 +39,7 @@ LDFLAGS  += -framework ApplicationServices -framework AppKit -framework CoreFoun
 endif
 
 C_SRC = src/main.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/tb_i18n.c
-OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m
+OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m src/tb_status_menu.m
 OBJ = $(C_SRC:.c=.o) $(OBJC_SRC:.m=.o)
 BIN = tbreceiver
 DEPS = $(OBJ:.o=.d)

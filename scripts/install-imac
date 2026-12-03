@@ -11,7 +11,7 @@ REFRESH_SOURCE="$ROOT/apps/monitoros-imac/boot/refresh-monitoros-boot-entry"
 HOOK_SOURCE="$ROOT/apps/monitoros-imac/boot/95-monitoros-appliance-entry"
 OBSERVATION_DIR="$HOME/.monitoros-observation"
 
-say()  { printf '\033[1;35mmonitorOS\033[0m  %s\n' "$*"; }
+say()  { printf '\033[1;35miDisplay\033[0m  %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 confirm() {
@@ -40,7 +40,7 @@ record_analytics_start() {
 
 [[ ${EUID} -ne 0 ]] || die "run ./scripts/install-imac as your normal user; it will use sudo when needed"
 [[ -t 0 ]] || die "install-imac is interactive and must be run from a terminal"
-[[ -f "$ROOT/Cargo.toml" ]] || die "run this command from a monitorOS checkout"
+[[ -f "$ROOT/Cargo.toml" ]] || die "run this command from a iDisplay checkout"
 
 product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
 case "$product" in
@@ -177,7 +177,7 @@ fi
 sudo -v
 sudo test -f /boot/limine.conf || die "Omarchy Limine configuration was not found at /boot/limine.conf"
 limine_entry_existed=0
-if sudo grep -Fxq '/monitorOS Appliance' /boot/limine.conf; then
+if sudo grep -Exq '/(iDisplay|monitorOS) Appliance' /boot/limine.conf; then
     limine_entry_existed=1
 fi
 if ! sudo test -f /etc/default/limine; then
@@ -532,17 +532,17 @@ done
 (( pipewire_volume_ready )) ||
     die "PipeWire started but no default audio sink became available"
 
-say "building monitorOS"
+say "building iDisplay"
 make -C "$ROOT/apps/monitoros-imac" build
 
 was_active=0
 if systemctl is-active --quiet monitorosd.service 2>/dev/null; then
     was_active=1
-    say "stopping the running monitorOS service for update"
+    say "stopping the running iDisplay service for update"
     sudo systemctl stop monitorosd.service
 fi
 
-say "installing monitorOS runtime and appliance target"
+say "installing iDisplay runtime and appliance target"
 sudo make -C "$ROOT/apps/monitoros-imac" install
 sudo systemctl daemon-reload
 sudo systemd-analyze verify \
@@ -561,7 +561,7 @@ sudo /usr/lib/monitoros/refresh-boot-entry
 
 limine_entry_added=0
 if (( ! limine_entry_existed )) &&
-   sudo grep -Fxq '/monitorOS Appliance' /boot/limine.conf; then
+   sudo grep -Exq '/(iDisplay|monitorOS) Appliance' /boot/limine.conf; then
     limine_entry_added=1
 fi
 
@@ -603,18 +603,18 @@ else
 fi
 
 if (( was_active )); then
-    say "restarting monitorOS service"
+    say "restarting iDisplay service"
     sudo systemctl start monitorosd.service
 fi
 
 say "installation complete"
-printf '\n  Default boot entry: monitorOS Appliance\n'
+printf '\n  Default boot entry: iDisplay Appliance\n'
 printf '  Recovery entry:     Omarchy (normal graphical.target)\n'
 printf '  Video service:      monitorosd.service\n'
 printf '  Bonjour service:    _monitoros._tcp.local.\n\n'
 
 if (( limine_entry_added || audio_module_rebuilt || audio_group_changed )); then
-    reboot_prompt="Reboot into monitorOS Appliance now?"
+    reboot_prompt="Reboot into iDisplay Appliance now?"
     if (( audio_module_rebuilt )); then
         say "CS8409 audio driver rebuilt; a reboot is required to load the new module"
     fi
@@ -622,7 +622,7 @@ if (( limine_entry_added || audio_module_rebuilt || audio_group_changed )); then
         say "$USER was added to the audio group; a reboot is required for appliance-mode PipeWire access"
     fi
     if (( limine_entry_added )); then
-        say "new monitorOS Limine entry installed"
+        say "new iDisplay Limine entry installed"
     fi
 
     if confirm "$reboot_prompt" no; then
@@ -630,8 +630,8 @@ if (( limine_entry_added || audio_module_rebuilt || audio_group_changed )); then
     elif (( audio_module_rebuilt || audio_group_changed )); then
         say "reboot before testing monitorOS speaker audio"
     else
-        say "reboot when ready; the next unattended boot will select monitorOS Appliance"
+        say "reboot when ready; the next unattended boot will select iDisplay Appliance"
     fi
 else
-    say "monitorOS Limine entry, CS8409 driver, and audio-group access are already current; no reboot is required"
+    say "iDisplay Limine entry, CS8409 driver, and audio-group access are already current; no reboot is required"
 fi

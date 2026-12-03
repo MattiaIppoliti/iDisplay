@@ -3,7 +3,7 @@ import CoreGraphics
 import Foundation
 import MonitorOSShared
 
-/// The monitorOS menu bar item. It edits settings.json, which the helper
+/// The iDisplay menu bar item. It edits settings.json, which the helper
 /// reads, and shows the status.json the helper writes about once a second.
 final class ControllerStatusMenu: NSObject, NSMenuDelegate {
     private let store: MonitorOSSharedStore
@@ -35,7 +35,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         if let button = statusItem.button {
             button.image = NSImage(
                 systemSymbolName: "display",
-                accessibilityDescription: "monitorOS"
+                accessibilityDescription: "iDisplay"
             )
             button.image?.isTemplate = true
         }
@@ -66,7 +66,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
     private func refreshIcon() {
         let status = currentStatus()
         statusItem.button?.appearsDisabled = status?.state != .streaming
-        statusItem.button?.toolTip = status.map { "monitorOS: \($0.message)" } ?? "monitorOS"
+        statusItem.button?.toolTip = status.map { "iDisplay: \($0.message)" } ?? "iDisplay"
     }
 
     // MARK: NSMenuDelegate
@@ -78,7 +78,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
 
         let headline: String
         if !helperRunning() {
-            headline = "monitorOS helper is not running"
+            headline = "iDisplay helper is not running"
         } else if let status {
             headline = status.message
         } else {
@@ -136,7 +136,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(actionItem("Export Diagnostics…", #selector(exportDiagnostics)))
         menu.addItem(actionItem("Open Logs Folder", #selector(openLogs)))
         menu.addItem(.separator())
-        menu.addItem(actionItem("Quit monitorOS", #selector(quit)))
+        menu.addItem(actionItem("Quit iDisplay", #selector(quit)))
     }
 
     // MARK: Actions
@@ -178,7 +178,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         restartHelper()
     }
 
-    /// Moves the menu bar back to a real display when macOS made the monitorOS
+    /// Moves the menu bar back to a real display when macOS made the iDisplay
     /// display the main one. The main display is the one at origin (0, 0), so
     /// every online display shifts by the chosen display's current origin.
     @objc private func useMacScreenAsMain() {
@@ -246,7 +246,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
             timeZone: .current,
             formatOptions: [.withFullDate, .withTime]
         )
-        let name = "monitorOS-diagnostics-\(stamp)"
+        let name = "iDisplay-diagnostics-\(stamp)"
         let staging = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
         let destination = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Desktop", isDirectory: true)
@@ -275,7 +275,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
             ditto.waitUntilExit()
             guard ditto.terminationStatus == 0 else {
                 throw NSError(
-                    domain: "monitorOS",
+                    domain: "iDisplay",
                     code: Int(ditto.terminationStatus),
                     userInfo: [NSLocalizedDescriptionKey: "ditto exited with \(ditto.terminationStatus)"]
                 )
@@ -317,7 +317,7 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         let info = ProcessInfo.processInfo
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         return """
-        monitorOS \(version ?? "development build")
+        iDisplay \(version ?? "development build")
         macOS \(info.operatingSystemVersionString)
         Model \(String(cString: model))
         Memory \(info.physicalMemory / 1_073_741_824) GB

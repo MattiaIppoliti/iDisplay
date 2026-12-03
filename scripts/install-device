@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PKG="$ROOT/apps/device-installer-macos/dist/monitorOS.pkg"
+PKG="$ROOT/apps/device-installer-macos/dist/iDisplay.pkg"
 
 if [[ "$(uname -s)" != Darwin ]]; then
-    echo "install-device must be run on the Mac that will use the monitorOS iMac." >&2
+    echo "install-device must be run on the Mac that will use the iDisplay iMac." >&2
     exit 1
 fi
 

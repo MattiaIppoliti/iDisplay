@@ -1003,7 +1003,7 @@ static const char *stop_message(uint8_t reason)
     switch (reason) {
     case 1: return "Your Mac is asleep";
     case 2: return "Streaming stopped";
-    case 3: return "monitorOS was quit";
+    case 3: return "iDisplay was quit";
     case 4: return "Screen capture failed";
     case 5: return "Reconnecting";
     default: return "Connection lost";

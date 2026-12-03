@@ -1,5 +1,5 @@
 [Unit]
-Description=monitorOS iMac supervisor
+Description=iDisplay iMac supervisor
 PartOf=monitoros-appliance.target
 After=systemd-udevd.service display-manager.service
 # Boot-time hardware absence is handled inside monitorosd. Unexpected failures

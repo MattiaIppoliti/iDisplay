@@ -1,5 +1,5 @@
 {
-  "common.app_name": "monitorOS",
+  "common.app_name": "iDisplay",
   "common.language.italian": "Italien",
   "common.language.english": "Anglais",
   "common.language.german": "Allemand",
@@ -180,7 +180,7 @@
   "receiver.status.session_closed_by_sender": "session fermée par le sender",
   "receiver.stop.asleep": "votre Mac est en veille",
   "receiver.stop.stopped": "diffusion arrêtée sur le Mac",
-  "receiver.stop.quit": "monitorOS a été quitté sur le Mac",
+  "receiver.stop.quit": "iDisplay a été quitté sur le Mac",
   "receiver.stop.capture_failed": "votre Mac n’a pas pu partager son écran",
   "receiver.stop.connection_lost": "connexion au Mac perdue",
   "receiver.status.sender_connected_negotiating": "sender connecté, négociation en cours",

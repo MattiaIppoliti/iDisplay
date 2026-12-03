@@ -370,7 +370,7 @@ final class HelperDisplayController {
         }
 
         print(
-            "monitorOS Helper: releasing virtual display " +
+            "iDisplay Helper: releasing virtual display " +
             "id=\(display.displayID): \(reason)"
         )
         self.display = nil
@@ -393,7 +393,7 @@ final class HelperDisplayController {
                 if CGDisplayIsActive(display.displayID) == 1,
                    CGDisplayIsAsleep(display.displayID) != 1 {
                     print(
-                        "monitorOS Helper: reusing virtual display " +
+                        "iDisplay Helper: reusing virtual display " +
                         "id=\(display.displayID)"
                     )
                     return display
@@ -406,7 +406,7 @@ final class HelperDisplayController {
             }
 
             print(
-                "monitorOS Helper: retained virtual display " +
+                "iDisplay Helper: retained virtual display " +
                 "id=\(display.displayID) went offline; waiting for return"
             )
             do {
@@ -414,13 +414,13 @@ final class HelperDisplayController {
                     requireConfiguredLogicalSize: false
                 )
                 print(
-                    "monitorOS Helper: retained virtual display " +
+                    "iDisplay Helper: retained virtual display " +
                     "id=\(display.displayID) returned; reusing it"
                 )
                 return display
             } catch {
                 print(
-                    "monitorOS Helper: retained virtual display " +
+                    "iDisplay Helper: retained virtual display " +
                     "id=\(display.displayID) did not return; recreating"
                 )
                 self.display = nil
@@ -431,7 +431,7 @@ final class HelperDisplayController {
         let display = try MonitorOSVirtualDisplay(
             configuration: wanted
         )
-        print("monitorOS Helper: virtual display id=\(display.displayID)")
+        print("iDisplay Helper: virtual display id=\(display.displayID)")
         try await display.waitUntilReady(
             requireConfiguredLogicalSize: false
         )
@@ -440,7 +440,7 @@ final class HelperDisplayController {
         )
         let bounds = CGDisplayBounds(display.displayID)
         print(
-            "monitorOS Helper: virtual display ready at " +
+            "iDisplay Helper: virtual display ready at " +
             "\(Int(bounds.width.rounded()))x" +
             "\(Int(bounds.height.rounded())) logical"
         )
@@ -481,11 +481,11 @@ private func runSession(
         receiverName: "iMac 5K",
         link: .thunderbolt
     ))
-    print("monitorOS Helper: connecting to \(target)")
+    print("iDisplay Helper: connecting to \(target)")
     let transport = try await Task.detached {
         try MonitorOSAsyncFrameTransport(target: target)
     }.value
-    print("monitorOS Helper: transport connected")
+    print("iDisplay Helper: transport connected")
 
     var stopReason = MonitorOSStreamStopReason.captureFailed
     var transportFinished = false
@@ -504,7 +504,7 @@ private func runSession(
     } catch {
         audioRelay = nil
         fputs(
-            "monitorOS Helper: iMac Speakers unavailable: \(error)\n",
+            "iDisplay Helper: iMac Speakers unavailable: \(error)\n",
             stderr
         )
     }
@@ -521,7 +521,7 @@ private func runSession(
     } catch {
         brightnessHotkeys = nil
         fputs(
-            "monitorOS Helper: brightness hotkeys unavailable: \(error)\n",
+            "iDisplay Helper: brightness hotkeys unavailable: \(error)\n",
             stderr
         )
     }
@@ -533,7 +533,7 @@ private func runSession(
         displayID: captureDisplayID
     )
     print(
-        "monitorOS Helper: ScreenCaptureKit display " +
+        "iDisplay Helper: ScreenCaptureKit display " +
         "id=\(scDisplay.displayID) \(scDisplay.width)x\(scDisplay.height)"
     )
 
@@ -569,7 +569,7 @@ private func runSession(
     )
 
     try await stream.startCapture()
-    print("monitorOS Helper: streaming packed 4:2:2/yuvf")
+    print("iDisplay Helper: streaming packed 4:2:2/yuvf")
 
     let cursorRelay = HelperCursorRelay(displayID: captureDisplayID) { state in
         let x = UInt32(max(0, state.x) * 5120 / state.width)
@@ -639,7 +639,7 @@ private func runSession(
         try await stream.stopCapture()
     } catch {
         fputs(
-            "monitorOS Helper: capture stop after session end: \(error)\n",
+            "iDisplay Helper: capture stop after session end: \(error)\n",
             stderr
         )
     }
@@ -648,7 +648,7 @@ private func runSession(
     let snapshot = transport.finish(reason: stopReason)
     transportFinished = true
     print(
-        "monitorOS Helper: session ended; submitted=\(snapshot.submittedFrames) " +
+        "iDisplay Helper: session ended; submitted=\(snapshot.submittedFrames) " +
         "sent=\(snapshot.sentFrames) replaced=\(snapshot.replacedFrames) " +
         "skipped=\(snapshot.skippedFrames)"
     )
@@ -676,7 +676,7 @@ private func runSession(
         print(
             String(
                 format:
-                    "monitorOS Helper: content damage refinement: " +
+                    "iDisplay Helper: content damage refinement: " +
                     "frames=%d content-skipped=%d " +
                     "candidate=%.1f%% tile-coverage=%.1f%% " +
                     "pair-changed=%.3f%% wire-changed=%.3f%%",
@@ -778,7 +778,7 @@ struct MonitorOSHelper {
                 Array(CommandLine.arguments.dropFirst())
             )
         } catch {
-            fputs("monitorOS Helper: \(error)\n", stderr)
+            fputs("iDisplay Helper: \(error)\n", stderr)
             usage()
             exit(64)
         }
@@ -854,12 +854,12 @@ struct MonitorOSHelper {
                 }
             )
             print(
-                "monitorOS Helper: browsing Bonjour " +
+                "iDisplay Helper: browsing Bonjour " +
                 "\(MonitorOSSinkDiscovery.serviceType)"
             )
         } catch {
             fputs(
-                "monitorOS Helper: discovery startup failed: \(error)\n",
+                "iDisplay Helper: discovery startup failed: \(error)\n",
                 stderr
             )
             exit(3)
@@ -867,7 +867,7 @@ struct MonitorOSHelper {
         let macDiscovery = MacReceiverDiscovery {
             lifecycleChanges.signal()
         }
-        print("monitorOS Helper: browsing Bonjour \(macReceiverServiceType)")
+        print("iDisplay Helper: browsing Bonjour \(macReceiverServiceType)")
 
         func waitForChange(after generation: UInt64, timeout: TimeInterval) async -> Bool {
             await Task.detached {
@@ -908,11 +908,11 @@ struct MonitorOSHelper {
             // present: it is the uncompressed path.
             let snapshot = discovery.snapshot()
             if let target = snapshot.target {
-                print("monitorOS Helper: discovered sink \(target)")
+                print("iDisplay Helper: discovered sink \(target)")
 
                 if displayController.retainedDisplayIsSleepingOrInactive {
                     print(
-                        "monitorOS Helper: retained virtual display is asleep; " +
+                        "iDisplay Helper: retained virtual display is asleep; " +
                         "waiting for lifecycle change"
                     )
                     status.update(MonitorOSSessionStatus(
@@ -937,7 +937,7 @@ struct MonitorOSHelper {
                     )
                 } catch {
                     fputs(
-                        "monitorOS Helper: session failed: \(error)\n",
+                        "iDisplay Helper: session failed: \(error)\n",
                         stderr
                     )
                     status.update(MonitorOSSessionStatus(
@@ -949,14 +949,14 @@ struct MonitorOSHelper {
 
                     if displayController.retainedDisplayIsSleepingOrInactive {
                         print(
-                            "monitorOS Helper: retained virtual display is asleep; " +
+                            "iDisplay Helper: retained virtual display is asleep; " +
                             "waiting for lifecycle change"
                         )
                         continue
                     }
 
                     print(
-                        "monitorOS Helper: waiting for lifecycle change " +
+                        "iDisplay Helper: waiting for lifecycle change " +
                         "(\(Int(reconnectFallbackDelay * 1000))ms fallback)"
                     )
                     _ = await waitForChange(after: sessionGeneration, timeout: reconnectFallbackDelay)
@@ -965,7 +965,7 @@ struct MonitorOSHelper {
             }
 
             if let receiver = macDiscovery.bestReceiver(allowWiFi: settings.allowWiFi) {
-                print("monitorOS Helper: discovered Mac receiver \(receiver.name)")
+                print("iDisplay Helper: discovered Mac receiver \(receiver.name)")
                 let sessionGeneration = lifecycleChanges.snapshot()
                 do {
                     try await runMacReceiverSession(
@@ -978,7 +978,7 @@ struct MonitorOSHelper {
                     )
                 } catch {
                     fputs(
-                        "monitorOS Helper: Mac receiver session ended: \(error)\n",
+                        "iDisplay Helper: Mac receiver session ended: \(error)\n",
                         stderr
                     )
                     status.update(MonitorOSSessionStatus(
@@ -1005,7 +1005,7 @@ struct MonitorOSHelper {
             ))
             if let error = snapshot.error {
                 fputs(
-                    "monitorOS Helper: discovery: \(error)\n",
+                    "iDisplay Helper: discovery: \(error)\n",
                     stderr
                 )
             }

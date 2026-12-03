@@ -56,7 +56,7 @@ final class HelperKeepAwake {
             let result = IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "monitorOS is streaming to an external display" as CFString,
+                "iDisplay is streaming to an external display" as CFString,
                 &assertionID
             )
             held = result == kIOReturnSuccess
@@ -139,7 +139,7 @@ enum HelperDisplayArrangement {
         CGConfigureDisplayOrigin(config, displayID, Int32(origin.x), Int32(origin.y))
         let result = CGCompleteDisplayConfiguration(config, .forSession)
         print(
-            "monitorOS Helper: placed display id=\(displayID) \(position.rawValue) " +
+            "iDisplay Helper: placed display id=\(displayID) \(position.rawValue) " +
             "of the main display at \(Int(origin.x)),\(Int(origin.y)) (\(result.rawValue))"
         )
     }
@@ -306,7 +306,7 @@ final class HelperQuit: @unchecked Sendable {
             self.requested = true
             self.lock.unlock()
             guard first else { exit(0) }
-            print("monitorOS Helper: SIGTERM received; ending the session")
+            print("iDisplay Helper: SIGTERM received; ending the session")
             onRequest()
             // The session loop notices within 250 ms; never hang a logout.
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -519,7 +519,7 @@ func runMacReceiverSession(
         connection.close(sendTeardown: !sentTeardown, reason: "capture_failed")
     }
     print(
-        "monitorOS Helper: connected to Mac receiver \(receiver.name) at " +
+        "iDisplay Helper: connected to Mac receiver \(receiver.name) at " +
         "\(connection.host) over \(connection.link.displayName)"
     )
 
@@ -558,7 +558,7 @@ func runMacReceiverSession(
     }
     var size = plan(for: ladder.current)
     print(
-        "monitorOS Helper: receiver panel \(profile.panelWidth)x\(profile.panelHeight), " +
+        "iDisplay Helper: receiver panel \(profile.panelWidth)x\(profile.panelHeight), " +
         "streaming \(codec.displayName) \(size.width)x\(size.height)@\(ladder.current.framesPerSecond) " +
         "at \(size.bitrate / 1_000_000) Mb/s target"
     )
@@ -615,7 +615,7 @@ func runMacReceiverSession(
         audioRelay = try MonitorOSAudioRelay(destination: connection)
     } catch {
         audioRelay = nil
-        fputs("monitorOS Helper: speaker relay unavailable: \(error)\n", stderr)
+        fputs("iDisplay Helper: speaker relay unavailable: \(error)\n", stderr)
     }
     defer {
         audioRelay?.stop()
@@ -727,7 +727,7 @@ func runMacReceiverSession(
             if ladder.update(dropped: dropped, offered: offered, now: Date().timeIntervalSinceReferenceDate) {
                 size = plan(for: ladder.current)
                 print(
-                    "monitorOS Helper: quality step \(ladder.index): " +
+                    "iDisplay Helper: quality step \(ladder.index): " +
                     "\(size.width)x\(size.height)@\(ladder.current.framesPerSecond) " +
                     "at \(size.bitrate / 1_000_000) Mb/s (dropped \(dropped)/\(offered))"
                 )
@@ -769,7 +769,7 @@ func runMacReceiverSession(
     sentTeardown = true
     let counters = connection.counters()
     print(
-        "monitorOS Helper: Mac receiver session ended after \(counters.frames) frames " +
+        "iDisplay Helper: Mac receiver session ended after \(counters.frames) frames " +
         "(\(counters.bytes / 1_000_000) MB): \(endReason ?? "unknown")"
     )
     throw MonitorOSCaptureError(endReason ?? "session ended")

@@ -207,6 +207,7 @@ final class MonitorOSBrightnessHUD {
         hideWorkItem = nil
         autoHideEnabled = false
         panel?.alphaValue = 0
+        model.dragging = false
         panel?.orderOut(nil)
     }
 
@@ -221,6 +222,7 @@ final class MonitorOSBrightnessHUD {
                 panel.animator().alphaValue = 0
             },
             completionHandler: {
+                self.model.dragging = false
                 panel.orderOut(nil)
             }
         )

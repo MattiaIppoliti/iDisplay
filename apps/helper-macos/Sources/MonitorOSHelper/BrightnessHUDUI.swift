@@ -47,6 +47,7 @@ enum MonitorOSBrightnessHUDMetrics {
 final class MonitorOSBrightnessHUDModel: ObservableObject {
     @Published var brightness: Double = 0.52
     @Published var windowHovered = false
+    @Published var dragging = false
     var onUserBrightnessChange: ((Double) -> Void)?
     var onWindowHoverChange: ((Bool) -> Void)?
 
@@ -80,7 +81,8 @@ struct MonitorOSCompactBrightnessHUDView: View {
                     get: { model.brightness },
                     set: { model.setBrightnessFromUser($0) }
                 ),
-                windowHovered: model.windowHovered
+                windowHovered: model.windowHovered,
+                dragging: $model.dragging
             )
             .padding(
                 .top,
@@ -97,7 +99,7 @@ struct MonitorOSCompactBrightnessHUDView: View {
 private struct MonitorOSCompactBrightnessSlider: View {
     @Binding var value: Double
     var windowHovered: Bool
-    @State private var dragging = false
+    @Binding var dragging: Bool
 
     private var showsKnob: Bool {
         windowHovered || dragging
