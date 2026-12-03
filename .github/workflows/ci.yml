@@ -83,6 +83,9 @@ jobs:
           swift build -c release --package-path apps/helper-macos
           swift run -c release --package-path apps/helper-macos idisplay-helper --self-test
 
+      - name: Test controller package
+        run: swift test --package-path apps/controller-macos
+
       - name: Build controller
         run: swift build -c release --package-path apps/controller-macos
 
