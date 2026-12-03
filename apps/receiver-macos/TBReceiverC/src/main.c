@@ -14,6 +14,11 @@
  */
 
 #include "net.h"
+#include "return_link.h"
+#include "video_pipeline.h"
+#include <dispatch/dispatch.h>
+#include <stdatomic.h>
+#include "../../../shared-c/playout.h"
 #include "decoder.h"
 #include "display.h"
 #include "idle_watchdog.h"
@@ -55,6 +60,7 @@
 #include <unistd.h>
 
 #define AUDIO_BUF_CAP (192000) // 1 second buffer of 48000Hz stereo 16-bit PCM
+#define MIC_PACKET_BYTES (1920) // 10 ms
 
 /* Reap a connected sender that has gone completely silent. The sender
  * heartbeats every 2s and streams frames continuously, so 10s of silence
@@ -63,20 +69,26 @@
 
 struct app {
     struct tb_display *disp;
-    struct tb_decoder *dec;
+    struct tb_video *video;
     struct tb_parser   parser;
+    struct tb_parser video_slices;
 
     /* Newest decoded VideoToolbox frame not yet presented (retained).
      * Every frame is decoded so the reference chain stays intact, but only
      * the newest is uploaded and presented. When the receiver falls behind
      * (a keyframe burst, a slow present) it skips stale frames and catches
      * up instead of rendering a backlog one 5K upload at a time. */
-    CVPixelBufferRef pending_pixbuf;
+    int64_t video_stamp;
+    uint32_t next_cursor_stamp, cursor_stamp, next_audio_stamp, audio_stamp;
+    uint64_t audio_written, audio_sample;
+    int probes_enabled;
+    struct ids_latency keyboard_latency;
     uint64_t decoded_frames;
     uint64_t skipped_frames;
     uint64_t last_fps_decoded;
     uint64_t last_fps_skipped;
 
+    struct tb_return_link *outgoing;
     int      server_fd;
     int      client_fd;
 
@@ -127,42 +139,24 @@ struct app {
 
     DNSServiceRef bonjour_ref;
     char     bonjour_name[128];
-    CFMachPortRef input_tap;
-    CFRunLoopSourceRef input_tap_source;
     /* External keyboard: a HID-level tap sees Command+Space, Command+Tab and
      * other system shortcuts before this Mac acts on them. */
     CFMachPortRef keyboard_tap;
     CFRunLoopSourceRef keyboard_tap_source;
     int      keyboard_tap_forwarding;
     uint64_t last_keyboard_access_check_ms;
-    int      input_tap_consumes_events;
 
     SDL_AudioDeviceID audio_device;
     uint64_t audio_retry_after_ms;
 
     uint8_t audio_buf[AUDIO_BUF_CAP];
-    int     audio_buf_head;
-    int     audio_buf_tail;
-    int     audio_buf_size;
+    struct ids_playout speaker;
 
-    uint64_t input_events_sent;
-    uint64_t input_events_received;
-    uint64_t last_target_switch_ms;
-    uint64_t last_space_switch_ms;
-    uint64_t last_space_gesture_ms;
-    int      space_gesture_accum_x;
-    int      sent_command_down;
-    int      sent_shift_down;
-    int      sent_option_down;
-    int      sent_control_down;
-    int      sent_caps_down;
-    uint64_t last_clipboard_poll_ms;
-    char     last_clipboard_text[4096];
+    /* The capture callback enqueues PCM on the session writer. */
+    int     mic_requested;
+    SDL_AudioDeviceID mic_device;
+    uint64_t mic_retry_after_ms;
 };
-
-static int tb_should_log_input_event(uint64_t count) {
-    return count <= 20 || (count % 100) == 0;
-}
 
 static void tb_receiver_input_log(const char *fmt, ...) {
     char message[1024];
@@ -203,6 +197,14 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
+static void acknowledge(struct app *a, uint8_t type, uint32_t stamp) {
+    if (!stamp) return;
+    uint32_t be = htonl(stamp);
+    uint8_t packet[] = {0, 0, 0, 6, TB_PKT_PROBE_ACK, type, 0, 0, 0, 0};
+    memcpy(packet + 6, &be, 4);
+    tb_return_send(a->outgoing, packet, sizeof(packet));
+}
+
 static void tb_copy_i18n(char *dest, size_t size, const char *key);
 static void tb_format_i18n(char *dest,
                            size_t size,
@@ -227,12 +229,7 @@ static void tb_receiver_poll_permissions(struct app *a);
 static int tb_receiver_input_monitoring_trusted(void);
 static int tb_receiver_accessibility_trusted(void);
 static void send_receiver_info(struct app *a);
-static void tb_receiver_apply_input_event(const uint8_t *payload, size_t len);
 static void tb_receiver_apply_input_control_mode(struct app *a, const uint8_t *payload, size_t len);
-static void tb_receiver_refresh_input_capture(struct app *a);
-static void tb_receiver_set_clipboard_text(const char *text);
-static int tb_receiver_get_clipboard_text(char *dest, size_t size);
-static void tb_receiver_send_clipboard_if_changed(struct app *a);
 static void write_be32(uint8_t *dst, uint32_t value);
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a);
 
@@ -390,11 +387,25 @@ static void tb_receiver_refresh_permissions_text(struct app *a) {
     }
 }
 
+static atomic_int permission_snapshot = -1;
+static atomic_bool checking_permissions;
+
+static void read_permissions(void *unused) {
+    (void)unused;
+    int mask = tb_receiver_input_monitoring_trusted() | (tb_receiver_accessibility_trusted() << 1);
+    atomic_store(&permission_snapshot, mask);
+    atomic_store(&checking_permissions, false);
+}
+
 static void tb_receiver_poll_permissions(struct app *a) {
     if (!a) return;
 
-    const int input_monitoring = tb_receiver_input_monitoring_trusted();
-    const int accessibility = tb_receiver_accessibility_trusted();
+    if (!atomic_exchange(&checking_permissions, true))
+        dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, read_permissions);
+    int mask = atomic_load(&permission_snapshot);
+    if (mask < 0) return;
+    const int input_monitoring = mask & 1;
+    const int accessibility = (mask >> 1) & 1;
 
     const int changed =
         input_monitoring != a->last_input_monitoring_trusted ||
@@ -406,7 +417,6 @@ static void tb_receiver_poll_permissions(struct app *a) {
     if (!changed) return;
 
     tb_receiver_refresh_permissions_text(a);
-    tb_receiver_refresh_input_capture(a);
     if (a->client_fd >= 0) {
         send_receiver_info(a);
     }
@@ -476,87 +486,6 @@ static void tb_refresh_idle_localized_strings(struct app *a) {
 static void tb_copy_i18n(char *dest, size_t size, const char *key) {
     if (!dest || size == 0) return;
     snprintf(dest, size, "%s", tb_i18n_get(key));
-}
-
-static void tb_json_escape_string(const char *src, char *dest, size_t size) {
-    if (!dest || size == 0) return;
-    if (!src) {
-        dest[0] = '\0';
-        return;
-    }
-
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 1 < size; i++) {
-        char c = src[i];
-        const char *escape = NULL;
-        switch (c) {
-        case '\\': escape = "\\\\"; break;
-        case '"': escape = "\\\""; break;
-        case '\n': escape = "\\n"; break;
-        case '\r': escape = "\\r"; break;
-        case '\t': escape = "\\t"; break;
-        default: break;
-        }
-
-        if (escape) {
-            for (size_t k = 0; escape[k] != '\0' && j + 1 < size; k++) {
-                dest[j++] = escape[k];
-            }
-        } else {
-            dest[j++] = c;
-        }
-    }
-    dest[j] = '\0';
-}
-
-static void tb_receiver_set_clipboard_text(const char *text) {
-    FILE *pipe = popen("pbcopy", "w");
-    if (!pipe) return;
-    if (text && *text) {
-        fwrite(text, 1, strlen(text), pipe);
-    }
-    pclose(pipe);
-}
-
-static int tb_receiver_get_clipboard_text(char *dest, size_t size) {
-    if (!dest || size == 0) return 0;
-    dest[0] = '\0';
-
-    FILE *pipe = popen("pbpaste", "r");
-    if (!pipe) return 0;
-
-    size_t total = 0;
-    while (!feof(pipe) && total + 1 < size) {
-        size_t n = fread(dest + total, 1, size - total - 1, pipe);
-        total += n;
-        if (n == 0) break;
-    }
-    dest[total] = '\0';
-    pclose(pipe);
-    return 1;
-}
-
-static void tb_receiver_send_clipboard_if_changed(struct app *a) {
-    if (!a || strcmp(a->input_control_mode, "receiverMaster") != 0 || a->client_fd < 0) return;
-
-    char text[4096];
-    if (!tb_receiver_get_clipboard_text(text, sizeof(text))) return;
-    if (strcmp(text, a->last_clipboard_text) == 0) return;
-
-    snprintf(a->last_clipboard_text, sizeof(a->last_clipboard_text), "%s", text);
-
-    char escaped[8192];
-    tb_json_escape_string(text, escaped, sizeof(escaped));
-
-    char json[8300];
-    int len = snprintf(json, sizeof(json), "{\"text\":\"%s\"}", escaped);
-    if (len <= 0 || (size_t)len >= sizeof(json)) return;
-
-    uint8_t header[TB_HDR_BYTES];
-    write_be32(header, (uint32_t)(1 + len));
-    header[4] = TB_PKT_CLIPBOARD;
-    if (write(a->client_fd, header, TB_HDR_BYTES) != TB_HDR_BYTES) return;
-    (void)write(a->client_fd, json, (size_t)len);
 }
 
 static void tb_format_i18n(char *dest,
@@ -823,156 +752,21 @@ static int extract_json_double_field(const uint8_t *payload,
     return 1;
 }
 
-static CGPoint tb_receiver_current_mouse_location(void) {
-    CGPoint point = CGPointZero;
-    CGEventRef event = CGEventCreate(NULL);
-    if (event) {
-        point = CGEventGetLocation(event);
-        CFRelease(event);
-    }
-    return point;
-}
-
-static void tb_receiver_post_mouse_move(int dx, int dy, CGEventType type, CGMouseButton button) {
-    CGPoint current = tb_receiver_current_mouse_location();
-    CGPoint target = CGPointMake(current.x + dx, current.y + dy);
-    CGEventRef event = CGEventCreateMouseEvent(NULL, type, target, button);
-    if (!event) return;
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
-}
-
-static void tb_receiver_post_mouse_button(CGEventType type, CGMouseButton button) {
-    CGPoint current = tb_receiver_current_mouse_location();
-    CGEventRef event = CGEventCreateMouseEvent(NULL, type, current, button);
-    if (!event) return;
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
-}
-
-static void tb_receiver_post_scroll(int scroll_x, int scroll_y) {
-    CGEventRef event = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, scroll_y, scroll_x);
-    if (!event) return;
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
-}
-
-static void tb_receiver_post_key(uint16_t key_code, int is_down) {
-    CGEventRef event = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)key_code, is_down ? true : false);
-    if (!event) return;
-    CGEventPost(kCGHIDEventTap, event);
-    CFRelease(event);
-}
-
-static void tb_receiver_apply_input_event(const uint8_t *payload, size_t len) {
-    char kind[32];
-    kind[0] = '\0';
-    extract_json_string_field(payload, len, "\"kind\"", kind, sizeof(kind));
-    if (kind[0] == '\0') return;
-    tb_receiver_input_log("[input][sender->receiver] received kind=%s len=%zu", kind, len);
-
-    if (strcmp(kind, "move") == 0) {
-        int dx = 0;
-        int dy = 0;
-        (void)extract_json_int_field(payload, len, "\"dx\"", &dx);
-        (void)extract_json_int_field(payload, len, "\"dy\"", &dy);
-        tb_receiver_post_mouse_move(dx, dy, kCGEventMouseMoved, kCGMouseButtonLeft);
-        return;
-    }
-
-    if (strcmp(kind, "leftDrag") == 0) {
-        int dx = 0;
-        int dy = 0;
-        (void)extract_json_int_field(payload, len, "\"dx\"", &dx);
-        (void)extract_json_int_field(payload, len, "\"dy\"", &dy);
-        tb_receiver_post_mouse_move(dx, dy, kCGEventLeftMouseDragged, kCGMouseButtonLeft);
-        return;
-    }
-
-    if (strcmp(kind, "rightDrag") == 0) {
-        int dx = 0;
-        int dy = 0;
-        (void)extract_json_int_field(payload, len, "\"dx\"", &dx);
-        (void)extract_json_int_field(payload, len, "\"dy\"", &dy);
-        tb_receiver_post_mouse_move(dx, dy, kCGEventRightMouseDragged, kCGMouseButtonRight);
-        return;
-    }
-
-    if (strcmp(kind, "otherDrag") == 0) {
-        int dx = 0;
-        int dy = 0;
-        (void)extract_json_int_field(payload, len, "\"dx\"", &dx);
-        (void)extract_json_int_field(payload, len, "\"dy\"", &dy);
-        tb_receiver_post_mouse_move(dx, dy, kCGEventOtherMouseDragged, kCGMouseButtonCenter);
-        return;
-    }
-
-    if (strcmp(kind, "leftDown") == 0) {
-        tb_receiver_post_mouse_button(kCGEventLeftMouseDown, kCGMouseButtonLeft);
-        return;
-    }
-    if (strcmp(kind, "leftUp") == 0) {
-        tb_receiver_post_mouse_button(kCGEventLeftMouseUp, kCGMouseButtonLeft);
-        return;
-    }
-    if (strcmp(kind, "rightDown") == 0) {
-        tb_receiver_post_mouse_button(kCGEventRightMouseDown, kCGMouseButtonRight);
-        return;
-    }
-    if (strcmp(kind, "rightUp") == 0) {
-        tb_receiver_post_mouse_button(kCGEventRightMouseUp, kCGMouseButtonRight);
-        return;
-    }
-    if (strcmp(kind, "otherDown") == 0) {
-        tb_receiver_post_mouse_button(kCGEventOtherMouseDown, kCGMouseButtonCenter);
-        return;
-    }
-    if (strcmp(kind, "otherUp") == 0) {
-        tb_receiver_post_mouse_button(kCGEventOtherMouseUp, kCGMouseButtonCenter);
-        return;
-    }
-    if (strcmp(kind, "scroll") == 0) {
-        int scroll_x = 0;
-        int scroll_y = 0;
-        (void)extract_json_int_field(payload, len, "\"scrollX\"", &scroll_x);
-        (void)extract_json_int_field(payload, len, "\"scrollY\"", &scroll_y);
-        tb_receiver_post_scroll(scroll_x, scroll_y);
-        return;
-    }
-    if (strcmp(kind, "keyDown") == 0 || strcmp(kind, "keyUp") == 0) {
-        int key_code = 0;
-        if (extract_json_int_field(payload, len, "\"keyCode\"", &key_code)) {
-            tb_receiver_post_key((uint16_t)key_code, strcmp(kind, "keyDown") == 0);
-        }
-    }
-}
-
 static void tb_receiver_apply_input_control_mode(struct app *a, const uint8_t *payload, size_t len) {
     char mode[32];
     mode[0] = '\0';
     extract_json_string_field(payload, len, "\"mode\"", mode, sizeof(mode));
-    if (mode[0] == '\0') {
-        snprintf(a->input_control_mode, sizeof(a->input_control_mode), "off");
-    } else {
-        snprintf(a->input_control_mode, sizeof(a->input_control_mode), "%s", mode);
-    }
-    tb_receiver_input_log("[input] control mode updated to %s", a->input_control_mode);
-    if (strcmp(a->input_control_mode, "receiverMaster") != 0) {
-        a->sent_command_down = 0;
-        a->sent_shift_down = 0;
-        a->sent_option_down = 0;
-        a->sent_control_down = 0;
-        a->sent_caps_down = 0;
-    }
-    tb_receiver_refresh_input_capture(a);
+    snprintf(a->input_control_mode, sizeof(a->input_control_mode), "%s",
+             strcmp(mode, "keyboardOnly") == 0 ? "keyboardOnly" : "off");
 }
 
 /* ---- Callbacks: decoder → display ------------------------------------ */
 
-static void on_frame(const uint8_t *y, int y_stride,
+static int on_frame(const uint8_t *y, int y_stride,
                      const uint8_t *uv, int uv_stride,
                      int w, int h, void *ud) {
     struct app *a = (struct app *)ud;
+    if (!tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h)) return 0;
     a->have_video_frame = 1;
     tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.stream_active");
     {
@@ -986,36 +780,16 @@ static void on_frame(const uint8_t *y, int y_stride,
         snprintf(height_text, sizeof(height_text), "%d", h);
         tb_format_i18n(a->mode_text, sizeof(a->mode_text), "receiver.mode.receiving", pairs, 2);
     }
-    tb_disp_render_nv12(a->disp, y, y_stride, uv, uv_stride, w, h);
     a->frames++;
-}
-
-static void on_pixbuf(void *cv_pixel_buffer, void *ud) {
-    struct app *a = (struct app *)ud;
-    CVPixelBufferRef pb = (CVPixelBufferRef)cv_pixel_buffer;
-    if (!pb) return;
-    a->decoded_frames++;
-    CVPixelBufferRetain(pb);
-    if (a->pending_pixbuf) {
-        CVPixelBufferRelease(a->pending_pixbuf);
-        a->skipped_frames++;
-    }
-    a->pending_pixbuf = pb;
-}
-
-static void drop_pending_frame(struct app *a) {
-    if (a->pending_pixbuf) {
-        CVPixelBufferRelease(a->pending_pixbuf);
-        a->pending_pixbuf = NULL;
-    }
+    return 1;
 }
 
 /* Upload + present the newest decoded frame, if any. Called once per main
  * loop iteration, after the socket has been drained. */
 static void present_pending_frame(struct app *a) {
-    CVPixelBufferRef pb = a->pending_pixbuf;
+    int64_t stamp;
+    CVPixelBufferRef pb = tb_video_take(a->video, &stamp, &a->decoded_frames, &a->skipped_frames);
     if (!pb) return;
-    a->pending_pixbuf = NULL;
     if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == 0) {
         const uint8_t *y  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
         size_t         ys =                  CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
@@ -1024,7 +798,8 @@ static void present_pending_frame(struct app *a) {
         int w = (int)CVPixelBufferGetWidth(pb);
         int h = (int)CVPixelBufferGetHeight(pb);
         if (y && uv && w > 0 && h > 0) {
-            on_frame(y, (int)ys, uv, (int)us, w, h, a);
+            if (on_frame(y, (int)ys, uv, (int)us, w, h, a))
+                acknowledge(a, TB_PKT_FRAME, (uint32_t)stamp);
         }
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     }
@@ -1071,26 +846,13 @@ static void handle_raw_frame(struct app *a, const uint8_t *p, size_t len) {
     a->frames++;
 }
 
-static void ring_read(struct app *a, Uint8 *dst, int len) {
-    int first = AUDIO_BUF_CAP - a->audio_buf_tail;
-    if (first >= len) {
-        memcpy(dst, a->audio_buf + a->audio_buf_tail, len);
-    } else {
-        memcpy(dst, a->audio_buf + a->audio_buf_tail, first);
-        memcpy(dst + first, a->audio_buf, len - first);
-    }
-    a->audio_buf_tail = (a->audio_buf_tail + len) % AUDIO_BUF_CAP;
-    a->audio_buf_size -= len;
-}
-
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
-    struct app *a = (struct app *)userdata;
-    if (a->audio_buf_size >= len) {
-        ring_read(a, stream, len);
-    } else {
-        int available = a->audio_buf_size;
-        if (available > 0) ring_read(a, stream, available);
-        memset(stream + available, 0, len - available);
+    struct app *a = userdata;
+    size_t n = ids_playout_read(&a->speaker, stream, (size_t)len / 4, 480);
+    uint64_t end = a->audio_written - a->speaker.count;
+    if (a->audio_stamp && a->audio_sample < end) {
+        if (a->audio_sample >= end - n) acknowledge(a, TB_PKT_AUDIO_FRAME, a->audio_stamp);
+        a->audio_stamp = 0;
     }
 }
 
@@ -1111,14 +873,15 @@ static int tb_audio_open_for_frame(struct app *a) {
     spec.freq = 48000;
     spec.format = AUDIO_S16LSB;
     spec.channels = 2;
-    spec.samples = 1024;
+    spec.samples = 512;
     spec.callback = audio_callback;
     spec.userdata = a;
 
     SDL_AudioSpec obtained;
     SDL_zero(obtained);
-    if (SDL_WasInit(SDL_INIT_AUDIO) || SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
         a->audio_device = SDL_OpenAudioDevice(NULL, 0, &spec, &obtained, 0);
+        if (!a->audio_device) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     if (a->audio_device == 0) {
         /* Audio packets arrive frequently.  Avoid retrying (and logging) for
@@ -1143,14 +906,71 @@ static void tb_audio_close_for_idle(struct app *a) {
     if (a->audio_device != 0) {
         SDL_CloseAudioDevice(a->audio_device);
         a->audio_device = 0;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
         fprintf(stderr, "[main] SDL audio device closed for idle Receiver\n");
     }
-    if (SDL_WasInit(SDL_INIT_AUDIO)) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 
-    a->audio_buf_head = 0;
-    a->audio_buf_tail = 0;
-    a->audio_buf_size = 0;
+    a->speaker = ids_playout_init(a->audio_buf, AUDIO_BUF_CAP / 4, 4);
     a->audio_retry_after_ms = 0;
+}
+
+/* ---- Microphone for the sender --------------------------------------- */
+
+static void mic_callback(void *userdata, Uint8 *stream, int len) {
+    struct app *a = (struct app *)userdata;
+    uint8_t packet[TB_HDR_BYTES + MIC_PACKET_BYTES];
+    packet[4] = TB_PKT_MIC_FRAME;
+    while (len >= 4) {
+        int bytes = len < MIC_PACKET_BYTES ? len - len % 4 : MIC_PACKET_BYTES;
+        write_be32(packet, (uint32_t)(bytes + 1));
+        memcpy(packet + TB_HDR_BYTES, stream, (size_t)bytes);
+        if (tb_return_send(a->outgoing, packet, TB_HDR_BYTES + (size_t)bytes) < 0) break;
+        stream += bytes;
+        len -= bytes;
+    }
+}
+
+static void tb_mic_close(struct app *a) {
+    if (a->mic_device == 0) return;
+    SDL_CloseAudioDevice(a->mic_device);
+    a->mic_device = 0;
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    fprintf(stderr, "[mic] microphone closed\n");
+}
+
+/* Opening the default input the first time asks macOS for microphone
+ * access; until the user allows it the device delivers silence. */
+static void tb_mic_open(struct app *a) {
+    if (a->mic_device != 0) return;
+    const uint64_t now = now_ms();
+    if (now < a->mic_retry_after_ms) return;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        a->mic_retry_after_ms = now + 5000;
+        return;
+    }
+    SDL_AudioSpec spec;
+    SDL_zero(spec);
+    spec.freq = 48000;
+    spec.format = AUDIO_S16LSB;
+    spec.channels = 2;
+    spec.samples = 480;
+    spec.callback = mic_callback;
+    spec.userdata = a;
+    a->mic_device = SDL_OpenAudioDevice(NULL, 1, &spec, NULL, 0);
+    if (a->mic_device == 0) {
+        fprintf(stderr, "[mic] could not open the microphone: %s; retrying in 5s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        a->mic_retry_after_ms = now + 5000;
+        return;
+    }
+    SDL_PauseAudioDevice(a->mic_device, 0);
+    fprintf(stderr, "[mic] microphone open for the sender\n");
+}
+
+static void tb_mic_update(struct app *a) {
+    const int active = a->mic_requested && a->client_fd >= 0 && !a->monitor_only;
+    if (active) tb_mic_open(a);
+    else tb_mic_close(a);
 }
 
 /* Drive the receiver's master output volume knob (with the system volume HUD).
@@ -1212,6 +1032,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         case TB_PKT_INPUT_CONTROL:
         case TB_PKT_INPUT_EVENT:
         case TB_PKT_DISPLAY_TWEAKS:
+        case TB_PKT_MIC_CONTROL:
             return;
         }
     }
@@ -1233,6 +1054,7 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         }
         break;
     case TB_PKT_HELLO_RECEIVER:
+        (void)extract_json_bool_field(payload, len, "\"supportsProbes\"", &a->probes_enabled);
         extract_json_string_field(payload, len, "\"senderName\"", a->sender_text, sizeof(a->sender_text));
         {
             char ui_language[16];
@@ -1274,15 +1096,38 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         fprintf(stderr, "[main] sender session ack: %.*s\n", (int)len, (const char *)payload);
         tb_copy_i18n(a->status_text, sizeof(a->status_text), "receiver.status.session_accepted_waiting_frames");
         break;
-    case TB_PKT_PARAM_SETS:
-        a->session_active = 1;
-        /* tb_dec_set_param_sets is now a no-op if the sets are unchanged,
-         * so we don't spam a log line per keyframe. */
-        tb_dec_set_param_sets(a->dec, payload, len);
+    case TB_PKT_PROBE:
+    case TB_PKT_PROBE_ACK:
+        if (a->probes_enabled && len == 5) {
+            uint32_t be;
+            memcpy(&be, payload + 1, sizeof(be));
+            uint32_t stamp = ntohl(be);
+            if (type == TB_PKT_PROBE_ACK && payload[0] == TB_PKT_KEYBOARD_EVENT) {
+                struct ids_latency *p = &a->keyboard_latency;
+                if (ids_probe_echo(p, stamp, (uint32_t)now_ms()) &&
+                    (p->acknowledged == 1 || p->acknowledged % 20 == 0))
+                    fprintf(stderr, "[input] effect+ack keyboard p50=%u p95=%u ms samples=%llu/%llu\n",
+                            ids_probe_percentile(p, 50), ids_probe_percentile(p, 95),
+                            (unsigned long long)p->acknowledged, (unsigned long long)p->offered);
+            } else if (type == TB_PKT_PROBE) {
+                switch (payload[0]) {
+                case TB_PKT_CURSOR: a->next_cursor_stamp = stamp; break;
+                case TB_PKT_FRAME: a->video_stamp = stamp; break;
+                case TB_PKT_AUDIO_FRAME: a->next_audio_stamp = stamp; break;
+                }
+            }
+        }
         break;
+    case TB_PKT_VIDEO_SLICE:
+        if (!len || len > IDS_VIDEO_SLICE_SIZE || tb_parser_feed(&a->video_slices, payload, len) < 0)
+            a->close_requested = 1;
+        break;
+    case TB_PKT_PARAM_SETS:
     case TB_PKT_FRAME:
         a->session_active = 1;
-        tb_dec_feed_frame(a->dec, payload, len);
+        if (tb_video_submit(a->video, type, payload, len, a->video_stamp) < 0)
+            a->close_requested = 1;
+        if (type == TB_PKT_FRAME) a->video_stamp = 0;
         break;
     case TB_PKT_RAW_FRAME:
         a->session_active = 1;
@@ -1304,7 +1149,22 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             (void)extract_json_bool_field(payload, len, "\"visible\"", &visible);
             (void)extract_json_int_field(payload, len, "\"type\"", &type);
             (void)extract_json_bool_field(payload, len, "\"large\"", &large);
+            a->cursor_stamp = a->next_cursor_stamp;
+            a->next_cursor_stamp = 0;
             tb_disp_set_cursor(a->disp, x, y, w, h, visible, type, large);
+        }
+        break;
+    case TB_PKT_CURSOR_IMAGE:
+        if (len >= 10) {
+            const int w = (payload[0] << 8) | payload[1];
+            const int h = (payload[2] << 8) | payload[3];
+            const int hot_x = (payload[4] << 8) | payload[5];
+            const int hot_y = (payload[6] << 8) | payload[7];
+            const int scale = (payload[8] << 8) | payload[9];
+            if (w > 0 && h > 0 && w <= 1024 && h <= 1024 &&
+                len == 10 + (size_t)w * (size_t)h * 4) {
+                tb_disp_set_cursor_image(a->disp, payload + 10, w, h, hot_x, hot_y, scale);
+            }
         }
         break;
     case TB_PKT_BRIGHTNESS:
@@ -1327,13 +1187,6 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             }
         }
         break;
-    case TB_PKT_CLIPBOARD:
-        {
-            char text[4096];
-            extract_json_string_field(payload, len, "\"text\"", text, sizeof(text));
-            tb_receiver_set_clipboard_text(text);
-        }
-        break;
     case TB_PKT_VOLUME:
         {
             double level = 1.0;
@@ -1343,33 +1196,19 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         break;
     case TB_PKT_AUDIO_FRAME:
         {
+            if (!len || len % 4) break;
             int opened_for_frame = a->audio_device == 0;
             if (!tb_audio_open_for_frame(a)) break;
 
             SDL_LockAudioDevice(a->audio_device);
 
-            // Limit audio backlog to 150ms (150 * 192 = 28800 bytes) to cushion
-            // against network / scheduling jitter while still keeping playout tight.
-            const int cap_bytes = 28800;
-            if (a->audio_buf_size + len > cap_bytes) {
-                int excess = (a->audio_buf_size + len) - cap_bytes;
-                a->audio_buf_tail = (a->audio_buf_tail + excess) % AUDIO_BUF_CAP;
-                a->audio_buf_size -= excess;
+            if (a->next_audio_stamp) {
+                a->audio_sample = a->audio_written;
+                a->audio_stamp = a->next_audio_stamp;
+                a->next_audio_stamp = 0;
             }
-
-            // Write payload to circular buffer
-            if (a->audio_buf_size + (int)len <= AUDIO_BUF_CAP) {
-                int first = AUDIO_BUF_CAP - a->audio_buf_head;
-                if (first >= (int)len) {
-                    memcpy(a->audio_buf + a->audio_buf_head, payload, len);
-                } else {
-                    memcpy(a->audio_buf + a->audio_buf_head, payload, first);
-                    memcpy(a->audio_buf, payload + first, len - first);
-                }
-                a->audio_buf_head = (a->audio_buf_head + (int)len) % AUDIO_BUF_CAP;
-                a->audio_buf_size += (int)len;
-            }
-
+            a->audio_written += len / 4;
+            ids_playout_write(&a->speaker, payload, len / 4);
             SDL_UnlockAudioDevice(a->audio_device);
 
             /* SDL opens devices paused.  Queue the first packet before
@@ -1377,11 +1216,18 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
             if (opened_for_frame) SDL_PauseAudioDevice(a->audio_device, 0);
         }
         break;
-    case TB_PKT_INPUT_EVENT:
-        tb_receiver_apply_input_event(payload, len);
-        break;
     case TB_PKT_INPUT_CONTROL:
         tb_receiver_apply_input_control_mode(a, payload, len);
+        break;
+    case TB_PKT_MIC_CONTROL:
+        {
+            int enabled;
+            if (!extract_json_bool_field(payload, len, "\"enabled\"", &enabled)) break;
+            if (enabled != a->mic_requested) {
+                a->mic_requested = enabled;
+                fprintf(stderr, "[mic] sender %s the microphone\n", enabled ? "requested" : "released");
+            }
+        }
         break;
     case TB_PKT_HEARTBEAT:
         break;
@@ -1405,11 +1251,17 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
     }
 }
 
+/* Only codec parameters and compressed pictures may be fragmented. */
+static void on_sliced_video(uint8_t type, const uint8_t *payload, size_t len, void *ud) {
+    struct app *a = ud;
+    if (type == TB_PKT_FRAME || type == TB_PKT_PARAM_SETS) on_packet(type, payload, len, a);
+    else a->close_requested = 1;
+}
+
 /* ---- Networking helpers ---------------------------------------------- */
 
-/* Yield between packets after this budget. A single synchronous decode may
- * take longer; never discard encoded frames to meet the deadline. */
-#define TB_DRAIN_BUDGET_MS 8
+/* Process a bounded batch before SDL presents and handles input. */
+#define TB_DRAIN_BUDGET_MS 2
 
 struct tb_drain_budget {
     struct app *app;
@@ -1418,14 +1270,14 @@ struct tb_drain_budget {
 
 static int drain_should_yield(void *ud) {
     struct tb_drain_budget *budget = ud;
-    return budget->app->close_requested || now_ms() >= budget->deadline_ms;
+    return budget->app->close_requested || tb_video_full(budget->app->video) || now_ms() >= budget->deadline_ms;
 }
 
 static int drain_socket(struct app *a) {
     uint8_t buf[1024 * 1024];
     int saw_data = 0;
     struct tb_drain_budget budget = { a, now_ms() + TB_DRAIN_BUDGET_MS };
-    if (a->close_requested) return 0;
+    if (a->close_requested || tb_video_full(a->video)) return 0;
     size_t buffered = a->parser.len;
     int parsed = tb_parser_feed_until(&a->parser, NULL, 0, drain_should_yield, &budget);
     if (parsed < 0) return -1;
@@ -1457,477 +1309,6 @@ static void write_be32(uint8_t *dst, uint32_t value) {
     dst[3] = (uint8_t)(value & 0xff);
 }
 
-static int send_all(int fd, const uint8_t *buf, size_t len) {
-    /* Bound the EAGAIN retry loop: this runs on the event-loop thread, so an
-     * unresponsive reader (half-open peer, saturated link) must not wedge
-     * rendering and quit handling forever. 2s of zero progress means the
-     * session is effectively dead; give up and let the caller/watchdog
-     * tear it down. */
-    const uint64_t deadline_ms = now_ms() + 2000;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (now_ms() >= deadline_ms) {
-                fprintf(stderr, "[net] send stalled for 2s; dropping write\n");
-                return -1;
-            }
-            usleep(1000);
-            continue;
-        }
-        return -1;
-    }
-    return 0;
-}
-
-static void tb_receiver_send_input_event(struct app *a,
-                                         const char *kind,
-                                         int has_dx, int dx,
-                                         int has_dy, int dy,
-                                         int has_scroll_x, int scroll_x,
-                                         int has_scroll_y, int scroll_y,
-                                         int has_key_code, uint16_t key_code) {
-    if (!a || a->client_fd < 0) return;
-    if (strcmp(a->input_control_mode, "receiverMaster") != 0) return;
-
-    char json[256];
-    int len = snprintf(json, sizeof(json), "{\"kind\":\"%s\"", kind ? kind : "");
-    if (len <= 0 || (size_t)len >= sizeof(json)) return;
-
-    if (has_dx) len += snprintf(json + len, sizeof(json) - (size_t)len, ",\"dx\":%d", dx);
-    if (has_dy) len += snprintf(json + len, sizeof(json) - (size_t)len, ",\"dy\":%d", dy);
-    if (has_scroll_x) len += snprintf(json + len, sizeof(json) - (size_t)len, ",\"scrollX\":%d", scroll_x);
-    if (has_scroll_y) len += snprintf(json + len, sizeof(json) - (size_t)len, ",\"scrollY\":%d", scroll_y);
-    if (has_key_code) len += snprintf(json + len, sizeof(json) - (size_t)len, ",\"keyCode\":%u", (unsigned int)key_code);
-    len += snprintf(json + len, sizeof(json) - (size_t)len, "}");
-    if (len <= 0 || (size_t)len >= sizeof(json)) return;
-
-    uint8_t pkt[4 + 1 + sizeof(json)];
-    write_be32(pkt, (uint32_t)(1 + len));
-    pkt[4] = TB_PKT_INPUT_EVENT;
-    memcpy(pkt + 5, json, (size_t)len);
-    a->input_events_sent += 1;
-    if (tb_should_log_input_event(a->input_events_sent)) {
-        tb_receiver_input_log("[input][receiver->sender] send #%llu kind=%s dx=%d dy=%d sx=%d sy=%d key=%u mode=%s",
-                              (unsigned long long)a->input_events_sent,
-                              kind ? kind : "?",
-                              has_dx ? dx : 0,
-                              has_dy ? dy : 0,
-                              has_scroll_x ? scroll_x : 0,
-                              has_scroll_y ? scroll_y : 0,
-                              has_key_code ? (unsigned int)key_code : 0,
-                              a->input_control_mode);
-    }
-    (void)send_all(a->client_fd, pkt, 5 + (size_t)len);
-}
-
-static void tb_receiver_send_input_button_event(struct app *a,
-                                                const char *kind,
-                                                int click_count) {
-    if (!a || a->client_fd < 0) return;
-    if (strcmp(a->input_control_mode, "receiverMaster") != 0) return;
-
-    if (click_count < 1) click_count = 1;
-    if (click_count > 3) click_count = 3;
-
-    char json[128];
-    int len = snprintf(json, sizeof(json),
-                       "{\"kind\":\"%s\",\"clickCount\":%d}",
-                       kind ? kind : "",
-                       click_count);
-    if (len <= 0 || (size_t)len >= sizeof(json)) return;
-
-    uint8_t pkt[4 + 1 + sizeof(json)];
-    write_be32(pkt, (uint32_t)(1 + len));
-    pkt[4] = TB_PKT_INPUT_EVENT;
-    memcpy(pkt + 5, json, (size_t)len);
-    a->input_events_sent += 1;
-    if (tb_should_log_input_event(a->input_events_sent)) {
-        tb_receiver_input_log("[input][receiver->sender] send #%llu kind=%s dx=%d dy=%d sx=%d sy=%d key=%u mode=%s",
-                              (unsigned long long)a->input_events_sent,
-                              kind ? kind : "?",
-                              0,
-                              0,
-                              0,
-                              0,
-                              0,
-                              a->input_control_mode);
-    }
-    (void)send_all(a->client_fd, pkt, 5 + (size_t)len);
-}
-
-static void tb_receiver_send_target_switch(struct app *a, int direction) {
-    tb_receiver_send_input_event(a,
-                                 direction < 0 ? "switchPrevTarget" : "switchNextTarget",
-                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-}
-
-static void tb_receiver_sync_modifier_state(struct app *a,
-                                            int command_down,
-                                            int shift_down,
-                                            int option_down,
-                                            int control_down,
-                                            int caps_down) {
-    if (!a) return;
-
-    struct {
-        int *state;
-        int desired;
-        uint16_t key_code;
-    } modifiers[] = {
-        { &a->sent_command_down, command_down, 55 },
-        { &a->sent_shift_down,   shift_down,   56 },
-        { &a->sent_option_down,  option_down,  58 },
-        { &a->sent_control_down, control_down, 59 },
-        { &a->sent_caps_down,    caps_down,    57 }
-    };
-
-    for (size_t i = 0; i < sizeof(modifiers) / sizeof(modifiers[0]); i++) {
-        if (*modifiers[i].state == modifiers[i].desired) continue;
-        tb_receiver_send_input_event(a,
-                                     modifiers[i].desired ? "keyDown" : "keyUp",
-                                     0, 0, 0, 0, 0, 0, 0, 0, 1, modifiers[i].key_code);
-        *modifiers[i].state = modifiers[i].desired;
-    }
-}
-
-static void tb_receiver_send_space_switch(struct app *a, int direction) {
-    tb_receiver_send_input_event(a,
-                                 direction < 0 ? "switchPrevSpace" : "switchNextSpace",
-                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-}
-
-static void tb_receiver_space_switch_callback(int direction, void *context) {
-    struct app *a = (struct app *)context;
-    if (!a || strcmp(a->input_control_mode, "receiverMaster") != 0 || a->client_fd < 0) return;
-    tb_receiver_send_space_switch(a, direction);
-}
-
-static void tb_receiver_send_deactivate_control(struct app *a) {
-    tb_receiver_send_input_event(a,
-                                 "deactivateInputControl",
-                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-}
-
-static CGEventRef tb_receiver_input_tap_callback(CGEventTapProxy proxy,
-                                                 CGEventType type,
-                                                 CGEventRef event,
-                                                 void *user_info) {
-    (void)proxy;
-    struct app *a = (struct app *)user_info;
-    if (!a) return event;
-
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (a->input_tap) CGEventTapEnable(a->input_tap, true);
-        return event;
-    }
-
-    if (strcmp(a->input_control_mode, "receiverMaster") != 0) return event;
-
-    /* Only drive the sender while the user is actually on the shared display
-     * window's Space. The global tap also sees events from other receiver
-     * Spaces; forwarding those would make the sender's cursor jump while the
-     * user is doing local work on the receiver. When the window is on a
-     * different Space, pass the event through untouched and forward nothing. */
-    if (!tb_disp_window_on_active_space(a->disp)) return event;
-
-    int should_consume = 0;
-
-    switch (type) {
-    case kCGEventMouseMoved:
-    case kCGEventLeftMouseDragged:
-    case kCGEventRightMouseDragged:
-    case kCGEventOtherMouseDragged: {
-        int dx = (int)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
-        int dy = (int)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-        CGPoint location = CGEventGetLocation(event);
-        CGRect bounds = CGDisplayBounds(CGMainDisplayID());
-        uint64_t now = now_ms();
-        if (now - a->last_target_switch_ms > 450) {
-            if (location.x <= CGRectGetMinX(bounds) + 2.0 && dx < 0) {
-                a->last_target_switch_ms = now;
-                tb_receiver_send_target_switch(a, -1);
-                should_consume = a->input_tap_consumes_events;
-                break;
-            }
-            if (location.x >= CGRectGetMaxX(bounds) - 2.0 && dx > 0) {
-                a->last_target_switch_ms = now;
-                tb_receiver_send_target_switch(a, 1);
-                should_consume = a->input_tap_consumes_events;
-                break;
-            }
-        }
-        const char *kind = "move";
-        if (type == kCGEventLeftMouseDragged) kind = "leftDrag";
-        else if (type == kCGEventRightMouseDragged) kind = "rightDrag";
-        else if (type == kCGEventOtherMouseDragged) kind = "otherDrag";
-        tb_receiver_send_input_event(a, kind, 1, dx, 1, dy, 0, 0, 0, 0, 0, 0);
-        should_consume = a->input_tap_consumes_events;
-        break;
-    }
-    case kCGEventLeftMouseDown:
-        tb_receiver_send_input_button_event(
-            a,
-            "leftDown",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventLeftMouseUp:
-        tb_receiver_send_input_button_event(
-            a,
-            "leftUp",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventRightMouseDown:
-        tb_receiver_send_input_button_event(
-            a,
-            "rightDown",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventRightMouseUp:
-        tb_receiver_send_input_button_event(
-            a,
-            "rightUp",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventOtherMouseDown:
-        tb_receiver_send_input_button_event(
-            a,
-            "otherDown",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventOtherMouseUp:
-        tb_receiver_send_input_button_event(
-            a,
-            "otherUp",
-            (int)CGEventGetIntegerValueField(event, kCGMouseEventClickState));
-        should_consume = a->input_tap_consumes_events;
-        break;
-    case kCGEventScrollWheel: {
-        int sx = (int)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
-        int sy = (int)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
-        int point_sx = (int)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2);
-        int point_sy = (int)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1);
-        int is_continuous = (int)CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous);
-        CGEventFlags flags = CGEventGetFlags(event);
-        const CGEventFlags effective_flags = flags & ~kCGEventFlagMaskSecondaryFn;
-        uint64_t now = now_ms();
-        if ((effective_flags & kCGEventFlagMaskAlternate) &&
-            (llabs((long long)point_sx) > llabs((long long)point_sy) * 2 || llabs((long long)sx) > llabs((long long)sy) * 2) &&
-            now - a->last_space_switch_ms > 300) {
-            int direction = 0;
-            if (point_sx != 0) direction = point_sx > 0 ? 1 : -1;
-            else if (sx != 0) direction = sx > 0 ? 1 : -1;
-            if (direction != 0) {
-                a->last_space_switch_ms = now;
-                a->space_gesture_accum_x = 0;
-                tb_receiver_send_space_switch(a, direction);
-                should_consume = a->input_tap_consumes_events;
-                break;
-            }
-        }
-        if (is_continuous &&
-            (point_sx != 0 || point_sy != 0) &&
-            llabs((long long)point_sx) > llabs((long long)point_sy) * 2) {
-            if (now - a->last_space_gesture_ms > 250) {
-                a->space_gesture_accum_x = 0;
-            }
-            a->last_space_gesture_ms = now;
-            a->space_gesture_accum_x += point_sx;
-            if (llabs((long long)a->space_gesture_accum_x) >= 45 &&
-                now - a->last_space_switch_ms > 450) {
-                a->last_space_switch_ms = now;
-                tb_receiver_send_space_switch(a, a->space_gesture_accum_x > 0 ? 1 : -1);
-                a->space_gesture_accum_x = 0;
-            }
-            should_consume = a->input_tap_consumes_events;
-            break;
-        }
-        if (now - a->last_space_gesture_ms > 250) {
-            a->space_gesture_accum_x = 0;
-        }
-        tb_receiver_send_input_event(a, "scroll", 0, 0, 0, 0, 1, sx, 1, sy, 0, 0);
-        should_consume = a->input_tap_consumes_events;
-        break;
-    }
-    case kCGEventKeyDown: {
-        uint16_t key_code = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        CGEventFlags flags = CGEventGetFlags(event);
-        const CGEventFlags effective_flags = flags & ~kCGEventFlagMaskSecondaryFn;
-        tb_receiver_sync_modifier_state(a,
-                                        (effective_flags & kCGEventFlagMaskCommand) != 0,
-                                        (effective_flags & kCGEventFlagMaskShift) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlternate) != 0,
-                                        (effective_flags & kCGEventFlagMaskControl) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlphaShift) != 0);
-        if ((flags & kCGEventFlagMaskControl) &&
-            (flags & kCGEventFlagMaskAlternate) &&
-            (flags & kCGEventFlagMaskCommand) &&
-            key_code == 40) {
-            tb_receiver_send_deactivate_control(a);
-            should_consume = a->input_tap_consumes_events;
-            break;
-        }
-        if ((effective_flags & kCGEventFlagMaskControl) && (effective_flags & kCGEventFlagMaskCommand)) {
-            if (key_code == 123) {
-                tb_receiver_send_target_switch(a, -1);
-                should_consume = a->input_tap_consumes_events;
-                break;
-            }
-            if (key_code == 124) {
-                tb_receiver_send_target_switch(a, 1);
-                should_consume = a->input_tap_consumes_events;
-                break;
-            }
-        }
-        tb_receiver_send_input_event(a, "keyDown", 0, 0, 0, 0, 0, 0, 0, 0, 1, key_code);
-        should_consume = a->input_tap_consumes_events;
-        break;
-    }
-    case kCGEventKeyUp:
-    {
-        uint16_t key_code = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        CGEventFlags flags = CGEventGetFlags(event);
-        const CGEventFlags effective_flags = flags & ~kCGEventFlagMaskSecondaryFn;
-        tb_receiver_sync_modifier_state(a,
-                                        (effective_flags & kCGEventFlagMaskCommand) != 0,
-                                        (effective_flags & kCGEventFlagMaskShift) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlternate) != 0,
-                                        (effective_flags & kCGEventFlagMaskControl) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlphaShift) != 0);
-        if ((flags & kCGEventFlagMaskControl) &&
-            (flags & kCGEventFlagMaskAlternate) &&
-            (flags & kCGEventFlagMaskCommand) &&
-            key_code == 40) {
-            should_consume = a->input_tap_consumes_events;
-            break;
-        }
-        if ((effective_flags & kCGEventFlagMaskControl) && (effective_flags & kCGEventFlagMaskCommand) &&
-            (key_code == 123 || key_code == 124)) {
-            should_consume = a->input_tap_consumes_events;
-            break;
-        }
-        tb_receiver_send_input_event(a, "keyUp", 0, 0, 0, 0, 0, 0, 0, 0, 1, key_code);
-        should_consume = a->input_tap_consumes_events;
-        break;
-    }
-    case kCGEventFlagsChanged: {
-        CGEventFlags flags = CGEventGetFlags(event);
-        const CGEventFlags effective_flags = flags & ~kCGEventFlagMaskSecondaryFn;
-        should_consume = a->input_tap_consumes_events;
-        tb_receiver_sync_modifier_state(a,
-                                        (effective_flags & kCGEventFlagMaskCommand) != 0,
-                                        (effective_flags & kCGEventFlagMaskShift) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlternate) != 0,
-                                        (effective_flags & kCGEventFlagMaskControl) != 0,
-                                        (effective_flags & kCGEventFlagMaskAlphaShift) != 0);
-        break;
-    }
-    default:
-        break;
-    }
-
-    return should_consume ? NULL : event;
-}
-
-static void tb_receiver_stop_input_tap(struct app *a) {
-    if (!a) return;
-    if (a->input_tap_source) {
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), a->input_tap_source, kCFRunLoopCommonModes);
-        CFRelease(a->input_tap_source);
-        a->input_tap_source = NULL;
-    }
-    if (a->input_tap) {
-        CFMachPortInvalidate(a->input_tap);
-        CFRelease(a->input_tap);
-        a->input_tap = NULL;
-    }
-    a->input_tap_consumes_events = 0;
-}
-
-static void tb_receiver_start_input_tap(struct app *a) {
-    if (!a || a->input_tap) return;
-
-    if (!tb_receiver_input_monitoring_trusted()) {
-        return;
-    }
-
-    const int can_consume = tb_receiver_accessibility_trusted() ? 1 : 0;
-    CGEventTapOptions tap_options = can_consume ? kCGEventTapOptionDefault : kCGEventTapOptionListenOnly;
-
-    CGEventMask mask =
-        CGEventMaskBit(kCGEventMouseMoved) |
-        CGEventMaskBit(kCGEventLeftMouseDragged) |
-        CGEventMaskBit(kCGEventRightMouseDragged) |
-        CGEventMaskBit(kCGEventOtherMouseDragged) |
-        CGEventMaskBit(kCGEventLeftMouseDown) |
-        CGEventMaskBit(kCGEventLeftMouseUp) |
-        CGEventMaskBit(kCGEventRightMouseDown) |
-        CGEventMaskBit(kCGEventRightMouseUp) |
-        CGEventMaskBit(kCGEventOtherMouseDown) |
-        CGEventMaskBit(kCGEventOtherMouseUp) |
-        CGEventMaskBit(kCGEventScrollWheel) |
-        CGEventMaskBit(kCGEventKeyDown) |
-        CGEventMaskBit(kCGEventKeyUp) |
-        CGEventMaskBit(kCGEventFlagsChanged);
-
-    a->input_tap = CGEventTapCreate(
-        kCGHIDEventTap,
-        kCGHeadInsertEventTap,
-        tap_options,
-        mask,
-        tb_receiver_input_tap_callback,
-        a
-    );
-    if (!a->input_tap) {
-        tb_receiver_input_log("[input] global event tap unavailable; will fall back to SDL window input");
-        return;
-    }
-
-    a->input_tap_source = CFMachPortCreateRunLoopSource(NULL, a->input_tap, 0);
-    if (!a->input_tap_source) {
-        tb_receiver_stop_input_tap(a);
-        tb_receiver_input_log("[input] failed to create runloop source for event tap; using SDL fallback");
-        return;
-    }
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), a->input_tap_source, kCFRunLoopCommonModes);
-    CGEventTapEnable(a->input_tap, true);
-    a->input_tap_consumes_events = can_consume;
-    tb_receiver_input_log("[input] global event tap enabled for receiverMaster mode (consume=%s)",
-                          can_consume ? "true" : "false");
-}
-
-static void tb_receiver_refresh_input_capture(struct app *a) {
-    if (!a || a->monitor_only) return;
-    if (strcmp(a->input_control_mode, "receiverMaster") == 0 && a->client_fd >= 0) {
-        const int wants_global_tap = tb_receiver_input_monitoring_trusted() ? 1 : 0;
-        const int wants_consume = tb_receiver_accessibility_trusted() ? 1 : 0;
-        if (a->input_tap && (!wants_global_tap || a->input_tap_consumes_events != wants_consume)) {
-            tb_receiver_stop_input_tap(a);
-        }
-        tb_receiver_start_input_tap(a);
-        tb_disp_set_input_intercept_active(a->disp, 1);
-        tb_disp_set_input_capture_active(a->disp, a->input_tap == NULL ? 1 : 0);
-        tb_gesture_bridge_set_active(1);
-        tb_receiver_input_log("[input] receiverMaster capture path = %s",
-                              a->input_tap ? "global-tap" : "sdl-fallback");
-    } else {
-        tb_receiver_stop_input_tap(a);
-        tb_disp_set_input_intercept_active(a->disp, 0);
-        tb_disp_set_input_capture_active(a->disp, 0);
-        tb_gesture_bridge_set_active(0);
-        tb_receiver_input_log("[input] input capture disabled");
-    }
-}
-
 static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip) {
     struct sockaddr_in local, peer;
     socklen_t local_size = sizeof(local), peer_size = sizeof(peer);
@@ -1943,9 +1324,16 @@ static int tb_receiver_client_on_thunderbolt(int fd, const char *thunderbolt_ip)
 static void tb_receiver_send_keyboard_packet(struct app *a, uint8_t action,
                                              uint16_t key, uint8_t modifiers) {
     if (a->client_fd < 0 || a->close_requested) return;
-    const uint8_t packet[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action,
-                               (uint8_t)key, modifiers };
-    if (send_all(a->client_fd, packet, sizeof(packet)) < 0) a->close_requested = 1;
+    uint8_t packet[12] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action, (uint8_t)key, modifiers };
+    size_t size = 8;
+    uint32_t stamp = a->probes_enabled ? ids_probe_start(&a->keyboard_latency, (uint32_t)now_ms()) : 0;
+    if (stamp) {
+        uint32_t be = htonl(stamp);
+        memcpy(packet + 8, &be, 4);
+        packet[3] = 8;
+        size = 12;
+    }
+    if (tb_return_send(a->outgoing, packet, size) < 0) a->close_requested = 1;
 }
 
 static uint8_t tb_receiver_keyboard_modifiers(CGEventFlags flags) {
@@ -1994,6 +1382,7 @@ static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
     struct app *a = (struct app *)user_info;
     if (!a) return event;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        tb_receiver_keyboard_release_all(a);
         if (a->keyboard_tap) CGEventTapEnable(a->keyboard_tap, true);
         return event;
     }
@@ -2003,9 +1392,20 @@ static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
     }
     a->keyboard_tap_forwarding = 1;
 
-    const uint16_t key = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     const CGEventFlags flags = CGEventGetFlags(event);
     const uint8_t modifiers = tb_receiver_keyboard_modifiers(flags);
+
+    if (type == NX_SYSDEFINED) {
+        int media_key = 0, media_down = 0;
+        if (!tb_media_key_from_event(event, &media_key, &media_down) ||
+            media_key < 0 || media_key > 127) {
+            return event;
+        }
+        tb_receiver_send_keyboard_packet(a, media_down ? 4 : 5, (uint16_t)media_key, modifiers);
+        return NULL;
+    }
+
+    const uint16_t key = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
 
     switch (type) {
     case kCGEventKeyDown: {
@@ -2023,9 +1423,8 @@ static CGEventRef tb_receiver_keyboard_tap_callback(CGEventTapProxy proxy,
             tb_receiver_send_keyboard_packet(a, 0, key, modifiers);
         } else {
             const CGEventFlags mask = tb_receiver_modifier_device_mask(key);
-            if (mask) {
-                tb_receiver_send_keyboard_packet(a, (flags & mask) ? 1 : 0, key, modifiers);
-            }
+            if (!mask) return event;
+            tb_receiver_send_keyboard_packet(a, (flags & mask) ? 1 : 0, key, modifiers);
         }
         break;
     default:
@@ -2053,7 +1452,7 @@ static void tb_receiver_stop_keyboard_tap(struct app *a) {
  * forwards ordinary keys, but this Mac keeps its own system shortcuts. */
 static void tb_receiver_start_keyboard_tap(struct app *a) {
     if (a->keyboard_tap) return;
-    if (!tb_receiver_accessibility_trusted()) {
+    if (a->last_accessibility_trusted != 1) {
         static int asked = 0;
         if (!asked) {
             asked = 1;
@@ -2070,7 +1469,8 @@ static void tb_receiver_start_keyboard_tap(struct app *a) {
     }
     const CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) |
                              CGEventMaskBit(kCGEventKeyUp) |
-                             CGEventMaskBit(kCGEventFlagsChanged);
+                             CGEventMaskBit(kCGEventFlagsChanged) |
+                             CGEventMaskBit(NX_SYSDEFINED);
     a->keyboard_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
                                        kCGEventTapOptionDefault, mask,
                                        tb_receiver_keyboard_tap_callback, a);
@@ -2119,8 +1519,7 @@ static void tb_receiver_update_keyboard_capture(struct app *a) {
             active ? "enabled" : "disabled",
             a->keyboard_tap ? "event tap" : "window keys");
     if (!active && a->client_fd >= 0) {
-        const uint8_t release[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, 3, 0, 0 };
-        (void)send_all(a->client_fd, release, sizeof(release));
+        tb_receiver_send_keyboard_packet(a, 3, 0, 0);
     }
 }
 
@@ -2135,12 +1534,7 @@ static void tb_receiver_flush_keyboard(struct app *a) {
         case TB_INPUT_EVENT_DEACTIVATE_CONTROL: action = 3; break;
         default: continue;
         }
-        uint8_t packet[] = { 0, 0, 0, 4, TB_PKT_KEYBOARD_EVENT, action,
-                             (uint8_t)input.key_code, input.key_modifiers };
-        if (send_all(a->client_fd, packet, sizeof(packet)) < 0) {
-            a->close_requested = 1;
-            break;
-        }
+        tb_receiver_send_keyboard_packet(a, action, input.key_code, input.key_modifiers);
     }
 }
 
@@ -2167,7 +1561,7 @@ static void tb_receiver_send_display_tweaks_if_changed(struct app *a) {
     write_be32(pkt, (uint32_t)(1 + len));
     pkt[4] = TB_PKT_DISPLAY_TWEAKS;
     memcpy(pkt + 5, json, (size_t)len);
-    (void)send_all(a->client_fd, pkt, 5 + (size_t)len);
+    (void)tb_return_send(a->outgoing, pkt, 5 + (size_t)len);
 }
 
 static void send_receiver_info(struct app *a) {
@@ -2202,7 +1596,8 @@ static void send_receiver_info(struct app *a) {
         "\"modeWidth\":%u,\"modeHeight\":%u,\"refreshRate\":60,"
         "\"hiDPI\":%s,\"captureWidth\":%u,\"captureHeight\":%u,"
         "\"supportsHEVCDecode\":%s,\"supportsHEVCSoftwareDecode\":%s,\"supportsRawNV12\":true,\"supportsAudio\":%s,\"inputMonitoringTrusted\":%s,\"accessibilityTrusted\":%s,"
-        "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s}",
+        "\"supportsNightShift\":%s,\"supportsTrueTone\":%s,\"supportsKeyboard\":%s,"
+        "\"supportsVideoSlices\":true,\"supportsProbes\":true,\"supportsMicrophone\":%s}",
         escaped_name,
         profile.panel_w,
         profile.panel_h,
@@ -2214,11 +1609,12 @@ static void send_receiver_info(struct app *a) {
         tb_dec_supports_hevc_hwdecode() ? "true" : "false",
         tb_dec_supports_hevc_softwaredecode() ? "true" : "false",
         a->monitor_only ? "false" : "true",
-        !a->monitor_only && tb_receiver_input_monitoring_trusted() ? "true" : "false",
-        !a->monitor_only && tb_receiver_accessibility_trusted() ? "true" : "false",
+        !a->monitor_only && a->last_input_monitoring_trusted == 1 ? "true" : "false",
+        !a->monitor_only && a->last_accessibility_trusted == 1 ? "true" : "false",
         !a->monitor_only && tb_night_shift_supported() ? "true" : "false",
         !a->monitor_only && tb_true_tone_supported() ? "true" : "false",
-        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false");
+        !a->monitor_only && a->client_on_thunderbolt ? "true" : "false",
+        a->monitor_only ? "false" : "true");
     if (json_len <= 0 || (size_t)json_len >= sizeof(json)) return;
 
     const size_t packet_len = 4 + 1 + (size_t)json_len;
@@ -2229,7 +1625,7 @@ static void send_receiver_info(struct app *a) {
     pkt[4] = TB_PKT_DISPLAY_PROFILE;
     memcpy(pkt + 5, json, (size_t)json_len);
 
-    if (send_all(a->client_fd, pkt, packet_len) == 0) {
+    if (tb_return_send(a->outgoing, pkt, packet_len) == 0) {
         fprintf(stderr,
                 "[main] sent display profile: panel=%ux%u mode=%ux%u hidpi=%d name=%s\n",
                 profile.panel_w, profile.panel_h, profile.mode_w, profile.mode_h,
@@ -2239,6 +1635,14 @@ static void send_receiver_info(struct app *a) {
 }
 
 static void close_client(struct app *a) {
+    tb_mic_close(a);
+    tb_audio_close_for_idle(a);
+    a->audio_written = a->audio_sample = 0;
+    a->video_stamp = a->next_cursor_stamp = a->cursor_stamp = a->next_audio_stamp = a->audio_stamp = 0;
+    a->keyboard_latency = (struct ids_latency){0};
+    a->probes_enabled = 0;
+    tb_return_stop(a->outgoing);
+    a->outgoing = NULL;
     if (a->client_fd >= 0) close(a->client_fd);
     a->client_fd = -1;
     a->client_on_thunderbolt = 0;
@@ -2248,7 +1652,6 @@ static void close_client(struct app *a) {
     a->have_video_frame = 0;
     snprintf(a->input_control_mode, sizeof(a->input_control_mode), "off");
     SDL_EnableScreenSaver();
-    tb_receiver_refresh_input_capture(a);
     tb_disp_set_connection_state(a->disp, 0);
     tb_disp_set_cursor(a->disp, 0, 0, 1, 1, 0, 0, 0);
     tb_refresh_idle_localized_strings(a);
@@ -2257,11 +1660,13 @@ static void close_client(struct app *a) {
         tb_copy_i18n(a->status_text, sizeof(a->status_text), a->stop_reason_key);
         a->stop_reason_key[0] = '\0';
     }
-    a->last_clipboard_text[0] = '\0';
+    tb_parser_free(&a->video_slices);
     tb_parser_free(&a->parser);
     tb_parser_init(&a->parser, on_packet, a);
-    drop_pending_frame(a);
-    tb_dec_reset(a->dec);   /* fresh decoder for next session */
+    tb_video_reset(a->video);   /* fresh decoder for next session */
+    a->mic_requested = 0;
+    tb_mic_close(a);
+    tb_disp_set_cursor_image(a->disp, NULL, 0, 0, 0, 0, 0);
     tb_audio_close_for_idle(a);
     fprintf(stderr, "[main] client disconnected\n");
 }
@@ -2352,6 +1757,7 @@ int main(int argc, char **argv) {
 
     struct app a;
     memset(&a, 0, sizeof(a));
+    a.speaker = ids_playout_init(a.audio_buf, AUDIO_BUF_CAP / 4, 4);
     a.monitor_only = monitor_only;
     a.server_fd = -1;
     a.client_fd = -1;
@@ -2385,10 +1791,7 @@ int main(int argc, char **argv) {
     build_display_host(a.display_host, sizeof(a.display_host), a.ip_text,
                        tb_ip[0] || usb_ip[0] || net_ip[0]);
     tb_receiver_apply_language_preference(&a);
-    if (!a.monitor_only) {
-        tb_gesture_bridge_install(tb_receiver_space_switch_callback, &a);
-        tb_gesture_bridge_set_active(0);
-    }
+
 
     a.disp = tb_disp_create(fullscreen);
     if (!a.disp) { fprintf(stderr, "tb_disp_create failed\n"); return 1; }
@@ -2408,11 +1811,11 @@ int main(int argc, char **argv) {
     }
     bonjour_update(&a, TB_PORT);
 
-    a.dec = tb_dec_create(on_frame, &a);
-    if (a.dec) tb_dec_set_pixbuf_cb(a.dec, on_pixbuf);
-    if (!a.dec) { fprintf(stderr, "tb_dec_create failed\n"); tb_disp_destroy(a.disp); return 1; }
+    a.video = tb_video_create();
+    if (!a.video) { tb_disp_destroy(a.disp); return 1; }
 
     tb_parser_init(&a.parser, on_packet, &a);
+    tb_parser_init(&a.video_slices, on_sliced_video, &a);
 
     a.server_fd = tb_net_listen(TB_PORT);
     if (a.server_fd < 0) { fprintf(stderr, "tb_net_listen failed\n"); return 1; }
@@ -2425,6 +1828,7 @@ int main(int argc, char **argv) {
         /* Send sampled keys before decoding or presenting another video frame. */
         tb_receiver_update_keyboard_capture(&a);
         tb_receiver_flush_keyboard(&a);
+        tb_mic_update(&a);
         int socket_activity = 0;
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
         if (disp_actions & TB_DISP_ACTION_QUIT) break;
@@ -2434,7 +1838,7 @@ int main(int argc, char **argv) {
 
         uint64_t t = now_ms();
 
-        if ((!a.monitor_only || a.client_fd < 0) && t - a.last_ip_check_ms >= 1000) {
+        if (a.client_fd < 0 && t - a.last_ip_check_ms >= 1000) {
             char refreshed_tb_ip[64] = {0};
             char refreshed_usb_ip[64] = {0};
             char refreshed_net_ip[64] = {0};
@@ -2489,6 +1893,8 @@ int main(int argc, char **argv) {
         if (a.client_fd < 0) {
             int c = tb_net_accept(a.server_fd);
             if (c >= 0) {
+                a.outgoing = tb_return_start(c);
+                if (!a.outgoing) { close(c); continue; }
                 a.client_fd = c;
                 a.client_on_thunderbolt = tb_receiver_client_on_thunderbolt(c, a.tb_ip_text);
                 a.have_video_frame = 0;
@@ -2500,7 +1906,6 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[main] client connected\n");
                 tb_parser_free(&a.parser);
                 tb_parser_init(&a.parser, on_packet, &a);
-                tb_receiver_refresh_input_capture(&a);
                 send_receiver_info(&a);
             }
         } else {
@@ -2545,13 +1950,15 @@ int main(int argc, char **argv) {
         }
 
         if (a.client_fd >= 0) {
+            uint64_t before_present = a.frames;
             present_pending_frame(&a);
-            tb_disp_present_cursor(a.disp);
-        } else {
-            drop_pending_frame(&a);
+            if (tb_disp_present_cursor(a.disp) || before_present != a.frames) {
+                acknowledge(&a, TB_PKT_CURSOR, a.cursor_stamp);
+                a.cursor_stamp = 0;
+            }
         }
 
-        if (!a.monitor_only && t - a.last_permissions_poll_ms >= 250) {
+        if (!a.monitor_only && t - a.last_permissions_poll_ms >= 500) {
             a.last_permissions_poll_ms = t;
             tb_receiver_poll_permissions(&a);
         }
@@ -2572,75 +1979,6 @@ int main(int argc, char **argv) {
         }
 
         tb_receiver_update_keyboard_capture(&a);
-        if (strcmp(a.input_control_mode, "receiverMaster") == 0 && a.client_fd >= 0) {
-            if (t - a.last_clipboard_poll_ms >= 100) {
-                a.last_clipboard_poll_ms = t;
-                tb_receiver_send_clipboard_if_changed(&a);
-            }
-            struct tb_input_event input_event;
-            while (tb_disp_pop_input_event(a.disp, &input_event)) {
-                switch (input_event.kind) {
-                case TB_INPUT_EVENT_MOVE:
-                    tb_receiver_send_input_event(&a, "move", 1, input_event.dx, 1, input_event.dy, 0, 0, 0, 0, 0, 0);
-                    break;
-                case TB_INPUT_EVENT_LEFT_DRAG:
-                    tb_receiver_send_input_event(&a, "leftDrag", 1, input_event.dx, 1, input_event.dy, 0, 0, 0, 0, 0, 0);
-                    break;
-                case TB_INPUT_EVENT_RIGHT_DRAG:
-                    tb_receiver_send_input_event(&a, "rightDrag", 1, input_event.dx, 1, input_event.dy, 0, 0, 0, 0, 0, 0);
-                    break;
-                case TB_INPUT_EVENT_OTHER_DRAG:
-                    tb_receiver_send_input_event(&a, "otherDrag", 1, input_event.dx, 1, input_event.dy, 0, 0, 0, 0, 0, 0);
-                    break;
-                case TB_INPUT_EVENT_SCROLL:
-                    tb_receiver_send_input_event(&a, "scroll", 0, 0, 0, 0, 1, input_event.scroll_x, 1, input_event.scroll_y, 0, 0);
-                    break;
-                case TB_INPUT_EVENT_LEFT_DOWN:
-                    tb_receiver_send_input_button_event(&a, "leftDown", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_LEFT_UP:
-                    tb_receiver_send_input_button_event(&a, "leftUp", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_RIGHT_DOWN:
-                    tb_receiver_send_input_button_event(&a, "rightDown", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_RIGHT_UP:
-                    tb_receiver_send_input_button_event(&a, "rightUp", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_OTHER_DOWN:
-                    tb_receiver_send_input_button_event(&a, "otherDown", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_OTHER_UP:
-                    tb_receiver_send_input_button_event(&a, "otherUp", input_event.click_count);
-                    break;
-                case TB_INPUT_EVENT_KEY_DOWN:
-                    tb_receiver_send_input_event(&a, "keyDown", 0, 0, 0, 0, 0, 0, 0, 0, 1, input_event.key_code);
-                    break;
-                case TB_INPUT_EVENT_KEY_UP:
-                    tb_receiver_send_input_event(&a, "keyUp", 0, 0, 0, 0, 0, 0, 0, 0, 1, input_event.key_code);
-                    break;
-                case TB_INPUT_EVENT_SWITCH_PREV_TARGET:
-                    tb_receiver_send_target_switch(&a, -1);
-                    break;
-                case TB_INPUT_EVENT_SWITCH_NEXT_TARGET:
-                    tb_receiver_send_target_switch(&a, 1);
-                    break;
-                case TB_INPUT_EVENT_SWITCH_PREV_SPACE:
-                    tb_receiver_send_space_switch(&a, -1);
-                    break;
-                case TB_INPUT_EVENT_SWITCH_NEXT_SPACE:
-                    tb_receiver_send_space_switch(&a, 1);
-                    break;
-                case TB_INPUT_EVENT_DEACTIVATE_CONTROL:
-                    tb_receiver_send_deactivate_control(&a);
-                    break;
-                case TB_INPUT_EVENT_NONE:
-                default:
-                    break;
-                }
-            }
-        }
-
         /* FPS log */
         if (t - a.last_fps_tick_ms >= 1000) {
             uint64_t df = a.frames - a.last_fps_count;
@@ -2666,21 +2004,18 @@ int main(int argc, char **argv) {
                 .fd = a.client_fd >= 0 ? a.client_fd : a.server_fd,
                 .events = POLLIN
             };
-            const int input_active = a.keyboard_capture_active ||
-                strcmp(a.input_control_mode, "receiverMaster") == 0;
+            const int input_active = a.keyboard_capture_active;
             const int timeout_ms = a.client_fd >= 0 ? (input_active ? 1 : 8) : 16;
             (void)poll(&ready, 1, timeout_ms);
         }
     }
 
-    if (a.client_fd >= 0) close(a.client_fd);
-    tb_receiver_stop_input_tap(&a);
+    if (a.client_fd >= 0) close_client(&a);
     tb_receiver_stop_keyboard_tap(&a);
     if (a.server_fd >= 0) close(a.server_fd);
     bonjour_deinit(&a);
     tb_parser_free(&a.parser);
-    drop_pending_frame(&a);
-    tb_dec_destroy(a.dec);
+    tb_video_destroy(a.video);
     tb_audio_close_for_idle(&a);
     tb_disp_destroy(a.disp);
     fprintf(stderr, "[main] bye\n");

@@ -14,7 +14,7 @@ use std::process::{Child, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const DEFAULT_INTERFACE: &str = "thunderbolt0";
-const DEFAULT_BIND: &str = "[::]:59202";
+const DEFAULT_BIND: &str = concat!("[::]:", env!("IDS_VIDEO_PORT"));
 const DRM_SYSFS_ROOT: &str = "/sys/class/drm";
 const DEFAULT_VIDEO_WORKER: &str = "/usr/lib/idisplay/imac5k-stream";
 const RETRY_DELAY: Duration = Duration::from_secs(1);

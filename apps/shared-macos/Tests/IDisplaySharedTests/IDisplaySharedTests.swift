@@ -26,12 +26,9 @@ struct IDisplaySharedTests {
         defer { discard(store) }
         let settings = IDisplaySettings(
             streamingEnabled: false,
-            displayMode: .mirror,
-            position: .above,
             allowWiFi: true,
             codec: .h264,
             keepAwake: false,
-            macReceiverSpeakerAudioEnabled: false,
             macReceiverKeyboardEnabled: true
         )
         try store.saveSettings(settings)
@@ -45,13 +42,14 @@ struct IDisplaySharedTests {
             at: store.supportDirectory,
             withIntermediateDirectories: true
         )
-        try Data(#"{"position":"left","displayMode":"bogus"}"#.utf8)
+        // A 0.4 file still carries displayMode and position; they are
+        // ignored now that macOS owns the arrangement.
+        try Data(#"{"allowWiFi":true,"codec":"bogus","displayMode":"mirror","position":"left"}"#.utf8)
             .write(to: store.settingsURL)
         let settings = store.loadSettings()
-        #expect(settings.position == .left)
-        #expect(settings.displayMode == .extended)
+        #expect(settings.allowWiFi)
+        #expect(settings.codec == .automatic)
         #expect(settings.streamingEnabled)
-        #expect(settings.macReceiverSpeakerAudioEnabled)
         #expect(!settings.macReceiverKeyboardEnabled)
     }
 
@@ -78,5 +76,18 @@ struct IDisplaySharedTests {
             status.detailLine
                 == "Thunderbolt · 5120×2880 · 60 fps · 142 Mb/s · 2 ms · HEVC"
         )
+    }
+
+    @Test func sideOfMainDisplay() {
+        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let own = CGRect(x: 3000, y: 0, width: 2560, height: 1440)
+        for side in IDisplayDisplaySide.allCases {
+            let origin = IDisplayNativeDisplay.origin(for: side, main: main, own: own)
+            let placed = CGRect(origin: origin, size: own.size)
+            #expect(IDisplayNativeDisplay.side(own: placed, main: main) == side)
+        }
+        #expect(IDisplayNativeDisplay.origin(for: .right, main: main, own: own) == CGPoint(x: 1512, y: -229))
+        #expect(IDisplayNativeDisplay.origin(for: .above, main: main, own: own) == CGPoint(x: -524, y: -1440))
+        #expect(IDisplayNativeDisplay.side(own: own, main: main) == nil)
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import Combine
 import Foundation
 import IDisplayShared
@@ -87,20 +88,22 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         ))
         menu.addItem(.separator())
 
-        menu.addItem(submenuItem("Mode", choices: [
-            ("Extended Display", IDisplayDisplayMode.extended),
-            ("Mirror Main Display", IDisplayDisplayMode.mirror),
-        ], selected: settings.displayMode, action: #selector(chooseMode(_:))))
-
-        let position = submenuItem("Position", choices: [
-            ("As Arranged in System Settings", IDisplayDisplayPosition.system),
-            ("Right of Main Display", .right),
-            ("Left of Main Display", .left),
-            ("Above Main Display", .above),
-            ("Below Main Display", .below),
-        ], selected: settings.position, action: #selector(choosePosition(_:)))
-        position.isEnabled = settings.displayMode == .extended
-        menu.addItem(position)
+        if let display = model.display {
+            menu.addItem(checkItem("Mirror Displays", on: display.mirrored, #selector(toggleMirror)))
+            let position = NSMenuItem(title: "Position", action: nil, keyEquivalent: "")
+            let sides = NSMenu()
+            sides.autoenablesItems = false
+            for side in IDisplayDisplaySide.allCases {
+                let item = checkItem(sideTitle(side), on: display.side == side, #selector(chooseSide(_:)))
+                item.representedObject = side.rawValue
+                sides.addItem(item)
+            }
+            sides.addItem(.separator())
+            sides.addItem(actionItem("Arrange in Displays Settings…", #selector(openDisplaySettings)))
+            position.submenu = sides
+            position.isEnabled = !display.mirrored
+            menu.addItem(position)
+        }
 
         menu.addItem(submenuItem("Video Codec (Mac Receivers)", choices: [
             ("Automatic", IDisplayCodecPreference.automatic),
@@ -108,11 +111,8 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
             ("H.264", .h264),
         ], selected: settings.codec, action: #selector(chooseCodec(_:))))
 
-        menu.addItem(checkItem(
-            "Send Audio to Mac Receiver",
-            on: settings.macReceiverSpeakerAudioEnabled,
-            #selector(toggleMacReceiverSpeakerAudio)
-        ))
+        menu.addItem(audioItem("Sound Output", model.audio.outputs, model.audio.output, #selector(chooseOutput(_:))))
+        menu.addItem(audioItem("Sound Input", model.audio.inputs, model.audio.input, #selector(chooseInput(_:))))
         menu.addItem(checkItem(
             "Use External Keyboard",
             on: settings.macReceiverKeyboardEnabled,
@@ -150,16 +150,28 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         model.toggleStreaming()
     }
 
-    @objc private func chooseMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = IDisplayDisplayMode(rawValue: raw) else { return }
-        model.update { $0.displayMode = mode }
+    @objc private func toggleMirror() {
+        model.setMirrored(!(model.display?.mirrored ?? false))
     }
 
-    @objc private func choosePosition(_ sender: NSMenuItem) {
+    @objc private func chooseSide(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let position = IDisplayDisplayPosition(rawValue: raw) else { return }
-        model.update { $0.position = position }
+              let side = IDisplayDisplaySide(rawValue: raw) else { return }
+        model.place(side)
+    }
+
+    @objc private func openDisplaySettings() {
+        model.openDisplaySettings()
+    }
+
+    @objc private func chooseOutput(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? AudioObjectID else { return }
+        model.setDefaultAudio(id, .output)
+    }
+
+    @objc private func chooseInput(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? AudioObjectID else { return }
+        model.setDefaultAudio(id, .input)
     }
 
     @objc private func chooseCodec(_ sender: NSMenuItem) {
@@ -170,10 +182,6 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
 
     @objc private func toggleWiFi() {
         model.update { $0.allowWiFi.toggle() }
-    }
-
-    @objc private func toggleMacReceiverSpeakerAudio() {
-        model.update { $0.macReceiverSpeakerAudioEnabled.toggle() }
     }
 
     @objc private func toggleMacReceiverKeyboard() {
@@ -222,6 +230,34 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         let item = actionItem(title, action)
         item.state = on ? .on : .off
         return item
+    }
+
+    private func sideTitle(_ side: IDisplayDisplaySide) -> String {
+        switch side {
+        case .left: return "Left of Main Display"
+        case .right: return "Right of Main Display"
+        case .above: return "Above Main Display"
+        case .below: return "Below Main Display"
+        }
+    }
+
+    /// The same choices as the Sound settings menus.
+    private func audioItem(
+        _ title: String,
+        _ devices: [IDisplayAudioDevice],
+        _ selected: AudioObjectID?,
+        _ action: Selector
+    ) -> NSMenuItem {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for device in devices {
+            let item = checkItem(device.name, on: device.id == selected, action)
+            item.representedObject = device.id
+            submenu.addItem(item)
+        }
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        parent.submenu = submenu
+        return parent
     }
 
     private func submenuItem<Value: RawRepresentable & Equatable>(

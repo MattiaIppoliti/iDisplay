@@ -116,149 +116,20 @@ final class HelperSleepWatch: @unchecked Sendable {
     }
 }
 
-@MainActor
-enum HelperDisplayArrangement {
-    /// Places `displayID` next to the main display, centered on the shared
-    /// edge. `.system` keeps whatever macOS remembers.
-    static func apply(_ position: IDisplayDisplayPosition, displayID: CGDirectDisplayID) {
-        let mainID = CGMainDisplayID()
-        guard position != .system, displayID != mainID else {
-            return
-        }
-        let main = CGDisplayBounds(mainID)
-        let own = CGDisplayBounds(displayID)
-        let origin = origin(for: position, main: main, own: own)
-        guard origin != own.origin else {
-            return
-        }
-
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            return
-        }
-        CGConfigureDisplayOrigin(config, displayID, Int32(origin.x), Int32(origin.y))
-        let result = CGCompleteDisplayConfiguration(config, .forSession)
-        print(
-            "iDisplay Helper: placed display id=\(displayID) \(position.rawValue) " +
-            "of the main display at \(Int(origin.x)),\(Int(origin.y)) (\(result.rawValue))"
-        )
-    }
-
-    static func mirrorMacScreen(onto virtualID: CGDirectDisplayID, width: Int, height: Int) throws -> CGDirectDisplayID {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else {
-            throw IDisplayCaptureError("could not enumerate displays for mirroring")
-        }
-        let physical = ids.prefix(Int(count)).filter { !IDisplayDisplayIdentity.matches($0) }
-        let mainID = CGMainDisplayID()
-        guard let source = physical.contains(mainID) ? mainID
-                : physical.first(where: { CGDisplayIsBuiltin($0) != 0 }) ?? physical.first else {
-            throw IDisplayCaptureError("no physical display to mirror")
-        }
-        let formerMirror = CGDisplayMirrorsDisplay(source)
-        let formerMode = CGDisplayCopyDisplayMode(virtualID)
-        func matches(_ mode: CGDisplayMode) -> Bool {
-            mode.width == width && mode.height == height
-                && mode.pixelWidth == width * 2 && mode.pixelHeight == height * 2
-        }
-        if formerMirror == virtualID, let formerMode, matches(formerMode) { return source }
-
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else {
-            throw IDisplayCaptureError("could not begin mirror configuration")
-        }
-        let modes = CGDisplayCopyAllDisplayModes(virtualID, nil) as? [CGDisplayMode] ?? []
-        guard let mode = modes.first(where: matches),
-              CGConfigureDisplayWithDisplayMode(config, virtualID, mode, nil) == .success else {
-            CGCancelDisplayConfiguration(config)
-            throw IDisplayCaptureError("receiver's Retina display mode is unavailable")
-        }
-        let mirror = CGConfigureDisplayMirrorOfDisplay(config, source, virtualID)
-        guard mirror == .success else {
-            CGCancelDisplayConfiguration(config)
-            throw IDisplayCaptureError("macOS rejected mirroring (\(mirror.rawValue))")
-        }
-        let result = CGCompleteDisplayConfiguration(config, .forSession)
-        guard result == .success else {
-            throw IDisplayCaptureError("could not activate mirroring (\(result.rawValue))")
-        }
-        guard CGDisplayMirrorsDisplay(source) == virtualID,
-              let activeMode = CGDisplayCopyDisplayMode(virtualID), matches(activeMode) else {
-            var rollback: CGDisplayConfigRef?
-            if CGBeginDisplayConfiguration(&rollback) == .success, let rollback {
-                if let formerMode {
-                    CGConfigureDisplayWithDisplayMode(rollback, virtualID, formerMode, nil)
-                }
-                CGConfigureDisplayMirrorOfDisplay(rollback, source, formerMirror)
-                CGCompleteDisplayConfiguration(rollback, .forSession)
-            }
-            throw IDisplayCaptureError("macOS did not activate the receiver's Retina mirror mode")
-        }
-        return source
-    }
-
-    static func stopMirroring(_ displayID: CGDirectDisplayID, of virtualID: CGDirectDisplayID) {
-        guard CGDisplayMirrorsDisplay(displayID) == virtualID else { return }
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
-        guard CGConfigureDisplayMirrorOfDisplay(config, displayID, kCGNullDirectDisplay) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return
-        }
-        CGCompleteDisplayConfiguration(config, .forSession)
-    }
-
-    static func origin(
-        for position: IDisplayDisplayPosition,
-        main: CGRect,
-        own: CGRect
-    ) -> CGPoint {
-        switch position {
-        case .system:
-            return own.origin
-        case .right:
-            return CGPoint(x: main.maxX, y: (main.midY - own.height / 2).rounded())
-        case .left:
-            return CGPoint(x: main.minX - own.width, y: (main.midY - own.height / 2).rounded())
-        case .above:
-            return CGPoint(x: (main.midX - own.width / 2).rounded(), y: main.minY - own.height)
-        case .below:
-            return CGPoint(x: (main.midX - own.width / 2).rounded(), y: main.maxY)
-        }
-    }
-
-    static func selfTest() -> Bool {
-        let main = CGRect(x: 0, y: 0, width: 1512, height: 982)
-        let own = CGRect(x: 3000, y: 0, width: 2560, height: 1440)
-        return origin(for: .right, main: main, own: own) == CGPoint(x: 1512, y: -229)
-            && origin(for: .left, main: main, own: own) == CGPoint(x: -2560, y: -229)
-            && origin(for: .above, main: main, own: own) == CGPoint(x: -524, y: -1440)
-            && origin(for: .below, main: main, own: own) == CGPoint(x: -524, y: 982)
-            && origin(for: .system, main: main, own: own) == own.origin
-    }
-}
-
+/// Per-session state the helper owns. Mirroring, arrangement and
+/// resolution are macOS's: the user sets them in iDisplay or in System
+/// Settings > Displays, and the helper leaves them as they are.
 @MainActor
 final class HelperDisplaySession {
     private let displayID: CGDirectDisplayID
-    private let mirroredDisplayID: CGDirectDisplayID?
     private let keepAwake = HelperKeepAwake()
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, settings: IDisplaySettings) throws {
+    init(displayID: CGDirectDisplayID, settings: IDisplaySettings) {
         self.displayID = displayID
-        if settings.displayMode == .mirror {
-            mirroredDisplayID = try HelperDisplayArrangement.mirrorMacScreen(onto: displayID, width: width, height: height)
-        } else {
-            mirroredDisplayID = nil
-            HelperDisplayArrangement.apply(settings.position, displayID: displayID)
-        }
+        keepAwake.set(settings.keepAwake)
     }
 
-    func apply(_ settings: IDisplaySettings, previous: IDisplaySettings? = nil) {
-        if mirroredDisplayID == nil, let previous, settings.position != previous.position {
-            HelperDisplayArrangement.apply(settings.position, displayID: displayID)
-        }
+    func apply(_ settings: IDisplaySettings) {
         keepAwake.set(settings.keepAwake)
     }
 
@@ -274,9 +145,6 @@ final class HelperDisplaySession {
 
     func finish() {
         keepAwake.set(false)
-        if let mirroredDisplayID {
-            HelperDisplayArrangement.stopMirroring(mirroredDisplayID, of: displayID)
-        }
     }
 }
 
@@ -315,115 +183,6 @@ final class HelperQuit: @unchecked Sendable {
         }
         source.resume()
         self.source = source
-    }
-}
-
-/// Samples pointer changes separately from video capture.
-@MainActor
-final class HelperCursorRelay {
-    struct State: Equatable {
-        var x: Int
-        var y: Int
-        var width: Int
-        var height: Int
-        var visible: Bool
-        var type: Int
-        var large: Bool
-    }
-
-    private let displayID: CGDirectDisplayID
-    private let sendsAppearance: Bool
-    private let send: (State) -> Void
-    private var timer: Timer?
-    private var last: State?
-    private var typeCache: [String: Int] = [:]
-    private var large = false
-    private var largeCheckedAt = Date.distantPast
-
-    // Receiver cursor types (display.c): 0 arrow, 1 I-beam, 2 pointing hand,
-    // 3 horizontal resize, 4 vertical resize, 6 crosshair.
-    private lazy var standardCursors: [(Data, Int)] = [
-        (NSCursor.arrow, 0),
-        (NSCursor.iBeam, 1),
-        (NSCursor.pointingHand, 2),
-        (NSCursor.resizeLeftRight, 3),
-        (NSCursor.resizeUpDown, 4),
-        (NSCursor.crosshair, 6),
-    ].compactMap { cursor, type in
-        cursor.image.tiffRepresentation.map { ($0, type) }
-    }
-
-    init(displayID: CGDirectDisplayID, sendsAppearance: Bool = true, send: @escaping (State) -> Void) {
-        self.displayID = displayID
-        self.sendsAppearance = sendsAppearance
-        self.send = send
-    }
-
-    func start() {
-        // 120 Hz: the receiver draws the pointer from these packets, so the
-        // poll rate is pointer latency. Unchanged positions send nothing.
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.tick()
-            }
-        }
-        timer.tolerance = 0.001
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-    }
-
-    func stop() {
-        timer?.invalidate()
-        timer = nil
-    }
-
-    private func tick() {
-        guard let location = CGEvent(source: nil)?.location else {
-            return
-        }
-        let bounds = CGDisplayBounds(displayID)
-        guard bounds.width > 0, bounds.height > 0 else {
-            return
-        }
-        let visible = bounds.contains(location)
-        if !visible, last?.visible == false { return }
-        if visible, sendsAppearance, Date().timeIntervalSince(largeCheckedAt) > 2 {
-            largeCheckedAt = Date()
-            let size = CFPreferencesCopyAppValue(
-                "mouseDriverCursorSize" as CFString,
-                "com.apple.universalaccess" as CFString
-            ) as? Double
-            large = (size ?? 1) >= 1.5
-        }
-
-        let state = State(
-            x: Int((location.x - bounds.minX).rounded()),
-            y: Int((location.y - bounds.minY).rounded()),
-            width: Int(bounds.width.rounded()),
-            height: Int(bounds.height.rounded()),
-            visible: visible,
-            type: visible && sendsAppearance ? currentType() : 0,
-            large: visible && sendsAppearance && large
-        )
-        guard state != last else {
-            return
-        }
-        last = state
-        send(state)
-    }
-
-    private func currentType() -> Int {
-        guard let cursor = NSCursor.currentSystem else {
-            return 0
-        }
-        let key = "\(cursor.hotSpot.x),\(cursor.hotSpot.y),\(cursor.image.size.width),\(cursor.image.size.height)"
-        if let cached = typeCache[key] {
-            return cached
-        }
-        let data = cursor.image.tiffRepresentation
-        let type = standardCursors.first { $0.0 == data }?.1 ?? 0
-        typeCache[key] = type
-        return type
     }
 }
 
@@ -565,10 +324,9 @@ func runMacReceiverSession(
         "at \(size.bitrate / 1_000_000) Mb/s target"
     )
 
-    // 3. A virtual display shaped like the receiver. In mirror mode the
-    //    Mac's own screen mirrors it, so the desktop takes the receiver's
-    //    exact shape.
-    let mirror = settings.displayMode == .mirror
+    // 3. A virtual display shaped like the receiver. Whether it extends or
+    //    mirrors the Mac's screen, where it sits and its resolution are
+    //    whatever macOS has for it (Displays settings or the iDisplay app).
     let logical = profile.logicalSize
     let display = try await displayController.displayForSession(
         configuration: IDisplayVirtualDisplayConfiguration(
@@ -582,7 +340,7 @@ func runMacReceiverSession(
         )
     )
     let captureDisplayID = display.displayID
-    let displaySession = try HelperDisplaySession(displayID: captureDisplayID, width: logical.width, height: logical.height, settings: settings)
+    let displaySession = HelperDisplaySession(displayID: captureDisplayID, settings: settings)
     defer { displaySession.finish() }
 
     // 4. HELLO tells the receiver what is coming; it shows it on its idle
@@ -591,7 +349,8 @@ func runMacReceiverSession(
         "senderName": Host.current().localizedName ?? "Mac",
         "uiLanguage": String((Locale.preferredLanguages.first ?? "en").prefix(2)),
         "capturePreset": "iDisplay",
-        "captureSource": mirror ? "mirror" : "extended",
+        "supportsProbes": profile.supportsProbes == true,
+        "captureSource": IDisplayNativeDisplay.isMirrored(captureDisplayID) ? "mirror" : "extended",
         "codec": codec.rawValue,
         "captureWidth": size.width,
         "captureHeight": size.height,
@@ -612,8 +371,15 @@ func runMacReceiverSession(
         encoderSlot.replace(with: nil)?.finish()
     }
 
-    connection.setSpeakerAudioEnabled(settings.macReceiverSpeakerAudioEnabled)
-    connection.setKeyboardEnabled(profile.supportsKeyboard == true && settings.macReceiverKeyboardEnabled)
+    let keyboardSettings = DispatchQueue(label: "idisplay.keyboard.settings", qos: .userInitiated)
+    let refreshKeyboard = {
+        connection.setKeyboardEnabled(profile.supportsKeyboard == true && store.loadSettings().macReceiverKeyboardEnabled)
+    }
+    keyboardSettings.async(execute: refreshKeyboard)
+    let keyboardObserver = DistributedNotificationCenter.default().addObserver(
+        forName: IDisplaySharedStore.settingsChangedNotification, object: nil, queue: nil
+    ) { _ in keyboardSettings.async(execute: refreshKeyboard) }
+    defer { DistributedNotificationCenter.default().removeObserver(keyboardObserver) }
     let audioRelay: IDisplayAudioRelay?
     if profile.supportsAudio == false {
         audioRelay = nil
@@ -627,6 +393,29 @@ func runMacReceiverSession(
     }
     defer {
         audioRelay?.stop()
+    }
+
+    // The receiver's microphone runs only while the user picked iDisplay
+    // Audio as the Mac's input, in Sound settings or in the iDisplay app.
+    var microphone: IDisplayMicrophoneRelay?
+    func updateMicrophone() {
+        let input = profile.supportsMicrophone == true && IDisplayAudioDevices.iDisplayIsDefaultInput
+        if input && microphone == nil {
+            do {
+                microphone = try IDisplayMicrophoneRelay()
+            } catch {
+                fputs("iDisplay Helper: microphone relay unavailable: \(error)\n", stderr)
+            }
+        } else if !input, let open = microphone {
+            open.stop()
+            microphone = nil
+        }
+        connection.setMicrophone(microphone)
+    }
+    updateMicrophone()
+    defer {
+        connection.setMicrophone(nil)
+        microphone?.stop()
     }
 
     // 5. Capture.
@@ -664,7 +453,10 @@ func runMacReceiverSession(
 
     displaySession.apply(settings)
 
-    let cursorRelay = HelperCursorRelay(displayID: captureDisplayID) { state in
+    let cursorRelay = HelperCursorRelay(
+        displayID: captureDisplayID,
+        sendImage: { connection.send(MacReceiverWire.packet(.cursorImage, $0)) }
+    ) { state in
         connection.sendCursor(MacReceiverWire.jsonPacket(.cursor, [
             "x": state.x,
             "y": state.y,
@@ -712,14 +504,13 @@ func runMacReceiverSession(
             if !latest.streamingEnabled {
                 endReason = "stopped from the menu bar"
                 teardownReason = "stopped"
-            } else if latest.displayMode != settings.displayMode
-                        || latest.codec != settings.codec
+            } else if latest.codec != settings.codec
                         || latest.allowWiFi != settings.allowWiFi {
                 endReason = "settings changed; restarting session"
             } else {
-                connection.setSpeakerAudioEnabled(latest.macReceiverSpeakerAudioEnabled)
-                connection.setKeyboardEnabled(profile.supportsKeyboard == true && latest.macReceiverKeyboardEnabled)
-                displaySession.apply(latest, previous: settings)
+                updateMicrophone()
+                keyboardSettings.async(execute: refreshKeyboard)
+                displaySession.apply(latest)
                 settings = latest
             }
         }

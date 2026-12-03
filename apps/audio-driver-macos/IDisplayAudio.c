@@ -14,6 +14,8 @@ A minimal user-space driver.
 //==================================================================================================
 
 //	System Includes
+#include "../shared-c/playout.h"
+#include "../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
@@ -82,10 +84,14 @@ A minimal user-space driver.
 #pragma mark IDisplayAudio State
 //==================================================================================================
 
-//	iDisplay publishes one virtual output device: iDisplay Speakers.
-//	The device has a single stereo 32-bit float output stream fixed at 48 kHz,
-//	plus master output volume and mute controls. PCM and control changes are
-//	forwarded to idisplay-helper over a local nonblocking datagram socket.
+//	iDisplay publishes one virtual device, iDisplay Audio, with a stereo 32-bit
+//	float output stream and a stereo 32-bit float input stream, both fixed at
+//	48 kHz, plus master output volume and mute controls.
+//
+//	Output PCM and control changes go to idisplay-helper over a local
+//	nonblocking datagram socket. The input stream is the receiver Mac's
+//	microphone: idisplay-helper writes raw interleaved float frames to a local
+//	stream socket the driver connects to, and the IO path drains it.
 
 
 //	Declare the internal object ID numbers for all the objects this driver implements. Note that
@@ -99,6 +105,7 @@ enum
 	kObjectID_PlugIn					= kAudioObjectPlugInObject,
 	kObjectID_Box						= 2,
 	kObjectID_Device					= 3,
+	kObjectID_Stream_Input				= 4,
 	kObjectID_Stream_Output				= 8,
 	kObjectID_Volume_Output_Master		= 9,
 	kObjectID_Mute_Output_Master		= 10
@@ -124,12 +131,13 @@ static pthread_mutex_t						gDevice_IOMutex					= PTHREAD_MUTEX_INITIALIZER;
 static const Float64						gDevice_SampleRate				= 48000.0;
 static UInt64								gDevice_IOIsRunning				= 0;
 static const UInt32							kDevice_RingBufferSize			= 16384;
-static const UInt32                            kIDisplayAudioLatencyFrames      = 2880;
+static const UInt32                            kIDisplayAudioLatencyFrames      = IDS_AUDIO_TARGET;
 static Float64								gDevice_HostTicksPerFrame		= 0.0;
 static UInt64								gDevice_NumberTimeStamps		= 0;
 static Float64								gDevice_AnchorSampleTime		= 0.0;
 static UInt64								gDevice_AnchorHostTime			= 0;
 
+static bool									gStream_Input_IsActive			= true;
 static bool									gStream_Output_IsActive			= true;
 
 static const Float32						kVolume_MinDB					= -96.0;
@@ -139,9 +147,9 @@ static Float32								gVolume_Output_Master_Value		= 0.6;
 static bool									gMute_Output_Master_Value		= false;
 
 #define                                     kIDisplayAudioSocketPath          "/tmp/idisplay-audio.sock"
-#define                                     kIDisplayAudioLocalMagic          "IDSLOC02"
-#define                                     kIDisplayAudioLocalVolumeMagic    "IDSVOL02"
-#define                                     kIDisplayAudioLocalMuteMagic      "IDSMUT02"
+#define                                     kIDisplayAudioLocalMagic          IDS_LOCAL_AUDIO_MAGIC
+#define                                     kIDisplayAudioLocalVolumeMagic    IDS_VOLUME_MAGIC
+#define                                     kIDisplayAudioLocalMuteMagic      IDS_MUTE_MAGIC
 #define                                     kIDisplayAudioFramesPerDatagram   128
 
 typedef struct
@@ -157,6 +165,24 @@ typedef struct
     UInt8   magic[8];
     UInt32  value;
 } IDisplayAudioLocalControl;
+
+//	Microphone input: the helper listens here and writes raw interleaved
+//	little-endian float32 stereo 48 kHz frames, 8 bytes per frame, no header.
+#define                                     kIDisplayAudioMicSocketPath       "/tmp/idisplay-audio-mic.sock"
+#define                                     kIDisplayAudioMicRingFrames       9600
+//	Past 100 ms of backlog, drop to 20 ms so the receiver's clock drift never
+//	builds up latency.
+#define                                     kIDisplayAudioMicPrimeFrames      480
+
+static pthread_mutex_t                      gMic_Mutex                        = PTHREAD_MUTEX_INITIALIZER;
+static int                                  gMic_SocketFD                     = -1;
+static UInt64                               gMic_LastConnectNanos             = 0;
+static Float32                              gMic_Ring[kIDisplayAudioMicRingFrames * 2];
+static struct ids_playout                   gMic_Playout = { .storage = (unsigned char *)gMic_Ring,
+    .capacity = kIDisplayAudioMicRingFrames, .stride = sizeof(Float32) * 2 };
+static UInt8                                gMic_Partial[8];
+static UInt32                               gMic_PartialBytes                 = 0;
+
 
 static int                                  gIDisplayAudioSocketFD            = -1;
 static struct sockaddr_un                   gIDisplayAudioDestination;
@@ -300,6 +326,131 @@ static void IDisplayAudio_SendOutput(
         (void)sendmsg(gIDisplayAudioSocketFD, &message, MSG_DONTWAIT);
         offset += frames;
     }
+}
+
+//	The functions below expect gMic_Mutex to be held.
+
+static void IDisplayAudio_MicResetLocked(void)
+{
+    gMic_Playout = ids_playout_init(gMic_Ring, kIDisplayAudioMicRingFrames, sizeof(Float32) * 2);
+    gMic_PartialBytes = 0;
+}
+
+static void IDisplayAudio_MicDisconnectLocked(void)
+{
+    if(gMic_SocketFD >= 0)
+    {
+        close(gMic_SocketFD);
+        gMic_SocketFD = -1;
+    }
+    IDisplayAudio_MicResetLocked();
+}
+
+static void IDisplayAudio_MicConnectLocked(void)
+{
+    if(gMic_SocketFD >= 0)
+    {
+        return;
+    }
+    gMic_LastConnectNanos = IDisplayAudio_HostTimeToNanos(mach_absolute_time());
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if(fd < 0)
+    {
+        return;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if((flags < 0) || (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+    {
+        close(fd);
+        return;
+    }
+
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    address.sun_len = sizeof(address);
+    address.sun_family = AF_UNIX;
+    strncpy(address.sun_path, kIDisplayAudioMicSocketPath, sizeof(address.sun_path) - 1);
+
+    //	A local connect either completes at once or, with a full backlog,
+    //	reports EINPROGRESS and finishes on its own; recv then says EAGAIN.
+    if((connect(fd, (const struct sockaddr*)&address, sizeof(address)) < 0) &&
+       (errno != EINPROGRESS))
+    {
+        close(fd);
+        return;
+    }
+    gMic_SocketFD = fd;
+    IDisplayAudio_MicResetLocked();
+}
+
+static void IDisplayAudio_MicPushLocked(const Float32* inFrames, UInt32 inFrameCount)
+{
+    //	Keep the newest audio when more arrives than the ring holds.
+    ids_playout_write(&gMic_Playout, inFrames, inFrameCount);
+}
+
+static void IDisplayAudio_MicDrainLocked(void)
+{
+    //	4 KB on the stack per pass; aligned for float access.
+    union
+    {
+        UInt8 bytes[4096];
+        Float32 samples[1024];
+    } chunk;
+
+    while(gMic_SocketFD >= 0)
+    {
+        UInt32 carried = gMic_PartialBytes;
+        memcpy(chunk.bytes, gMic_Partial, carried);
+        ssize_t received = recv(
+            gMic_SocketFD,
+            chunk.bytes + carried,
+            sizeof(chunk.bytes) - carried,
+            MSG_DONTWAIT
+        );
+        if(received == 0)
+        {
+            IDisplayAudio_MicDisconnectLocked();
+            return;
+        }
+        if(received < 0)
+        {
+            if((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))
+            {
+                return;
+            }
+            IDisplayAudio_MicDisconnectLocked();
+            return;
+        }
+
+        UInt32 total = carried + (UInt32)received;
+        UInt32 frames = total / 8;
+        gMic_PartialBytes = total - (frames * 8);
+        memcpy(gMic_Partial, chunk.bytes + (size_t)frames * 8, gMic_PartialBytes);
+        if(frames > 0)
+        {
+            IDisplayAudio_MicPushLocked(chunk.samples, frames);
+        }
+        if((size_t)received < sizeof(chunk.bytes) - carried)
+        {
+            return;
+        }
+    }
+}
+
+static void IDisplayAudio_ReadMicrophone(UInt32 inFrameCount, Float32* outFrames)
+{
+    pthread_mutex_lock(&gMic_Mutex);
+    if((gMic_SocketFD < 0) &&
+       (IDisplayAudio_HostTimeToNanos(mach_absolute_time()) - gMic_LastConnectNanos >= 1000000000ULL))
+    {
+        IDisplayAudio_MicConnectLocked();
+    }
+    IDisplayAudio_MicDrainLocked();
+
+    ids_playout_read(&gMic_Playout, outFrames, inFrameCount, kIDisplayAudioMicPrimeFrames);
+    pthread_mutex_unlock(&gMic_Mutex);
 }
 
 //==================================================================================================
@@ -721,6 +872,7 @@ static Boolean	IDisplayAudio_HasProperty(AudioServerPlugInDriverRef inDriver, Au
 			theAnswer = IDisplayAudio_HasDeviceProperty(inDriver, inObjectID, inClientProcessID, inAddress);
 			break;
 		
+		case kObjectID_Stream_Input:
 		case kObjectID_Stream_Output:
 			theAnswer = IDisplayAudio_HasStreamProperty(inDriver, inObjectID, inClientProcessID, inAddress);
 			break;
@@ -765,6 +917,7 @@ static OSStatus	IDisplayAudio_IsPropertySettable(AudioServerPlugInDriverRef inDr
 			theAnswer = IDisplayAudio_IsDevicePropertySettable(inDriver, inObjectID, inClientProcessID, inAddress, outIsSettable);
 			break;
 		
+		case kObjectID_Stream_Input:
 		case kObjectID_Stream_Output:
 			theAnswer = IDisplayAudio_IsStreamPropertySettable(inDriver, inObjectID, inClientProcessID, inAddress, outIsSettable);
 			break;
@@ -812,6 +965,7 @@ static OSStatus	IDisplayAudio_GetPropertyDataSize(AudioServerPlugInDriverRef inD
 			theAnswer = IDisplayAudio_GetDevicePropertyDataSize(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, outDataSize);
 			break;
 		
+		case kObjectID_Stream_Input:
 		case kObjectID_Stream_Output:
 			theAnswer = IDisplayAudio_GetStreamPropertyDataSize(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, outDataSize);
 			break;
@@ -860,6 +1014,7 @@ static OSStatus	IDisplayAudio_GetPropertyData(AudioServerPlugInDriverRef inDrive
 			theAnswer = IDisplayAudio_GetDevicePropertyData(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, inDataSize, outDataSize, outData);
 			break;
 		
+		case kObjectID_Stream_Input:
 		case kObjectID_Stream_Output:
 			theAnswer = IDisplayAudio_GetStreamPropertyData(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, inDataSize, outDataSize, outData);
 			break;
@@ -906,6 +1061,7 @@ static OSStatus	IDisplayAudio_SetPropertyData(AudioServerPlugInDriverRef inDrive
 			theAnswer = IDisplayAudio_SetDevicePropertyData(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, inDataSize, inData, &theNumberPropertiesChanged, theChangedAddresses);
 			break;
 		
+		case kObjectID_Stream_Input:
 		case kObjectID_Stream_Output:
 			theAnswer = IDisplayAudio_SetStreamPropertyData(inDriver, inObjectID, inClientProcessID, inAddress, inQualifierDataSize, inQualifierData, inDataSize, inData, &theNumberPropertiesChanged, theChangedAddresses);
 			break;
@@ -1853,7 +2009,8 @@ static Boolean	IDisplayAudio_HasDeviceProperty(AudioServerPlugInDriverRef inDriv
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyPreferredChannelsForStereo:
 		case kAudioDevicePropertyPreferredChannelLayout:
-			theAnswer = (inAddress->mScope == kAudioObjectPropertyScopeOutput);
+			theAnswer = (inAddress->mScope == kAudioObjectPropertyScopeOutput) ||
+			            (inAddress->mScope == kAudioObjectPropertyScopeInput);
 			break;
 		
 		case kAudioObjectPropertyElementName:
@@ -1976,11 +2133,17 @@ static OSStatus	IDisplayAudio_GetDevicePropertyDataSize(AudioServerPlugInDriverR
             switch(inAddress->mScope)
             {
                 case kAudioObjectPropertyScopeGlobal:
+                    *outDataSize = 4 * sizeof(AudioObjectID);
+                    break;
+
                 case kAudioObjectPropertyScopeOutput:
                     *outDataSize = 3 * sizeof(AudioObjectID);
                     break;
 
                 case kAudioObjectPropertyScopeInput:
+                    *outDataSize = 1 * sizeof(AudioObjectID);
+                    break;
+
                 default:
                     *outDataSize = 0;
                     break;
@@ -2031,11 +2194,14 @@ static OSStatus	IDisplayAudio_GetDevicePropertyDataSize(AudioServerPlugInDriverR
             switch(inAddress->mScope)
             {
                 case kAudioObjectPropertyScopeGlobal:
+                    *outDataSize = 2 * sizeof(AudioObjectID);
+                    break;
+
                 case kAudioObjectPropertyScopeOutput:
+                case kAudioObjectPropertyScopeInput:
                     *outDataSize = sizeof(AudioObjectID);
                     break;
 
-                case kAudioObjectPropertyScopeInput:
                 default:
                     *outDataSize = 0;
                     break;
@@ -2145,7 +2311,7 @@ static OSStatus	IDisplayAudio_GetDevicePropertyData(AudioServerPlugInDriverRef i
 		case kAudioObjectPropertyName:
 			//	This is the human readable name of the device.
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetDevicePropertyData: not enough space for the return value of kAudioObjectPropertyName for the device");
-			*((CFStringRef*)outData) = CFSTR("iDisplay Speakers");
+			*((CFStringRef*)outData) = CFSTR("iDisplay Audio");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 			
@@ -2162,7 +2328,10 @@ static OSStatus	IDisplayAudio_GetDevicePropertyData(AudioServerPlugInDriverRef i
 			switch(inAddress->mElement)
 			{
 				case 0:
-					*((CFStringRef*)outData) = CFSTR("Speakers");
+					*((CFStringRef*)outData) =
+						(inAddress->mScope == kAudioObjectPropertyScopeInput)
+							? CFSTR("Microphone")
+							: CFSTR("Speakers");
 					break;
 				
 				case 1:
@@ -2182,34 +2351,53 @@ static OSStatus	IDisplayAudio_GetDevicePropertyData(AudioServerPlugInDriverRef i
 			break;
 			
 		case kAudioObjectPropertyOwnedObjects:
-            theNumberItemsToFetch = inDataSize / sizeof(AudioObjectID);
-            if((inAddress->mScope == kAudioObjectPropertyScopeGlobal) ||
-               (inAddress->mScope == kAudioObjectPropertyScopeOutput))
             {
-                if(theNumberItemsToFetch > 3)
+                //	Global scope owns everything; input scope owns the input
+                //	stream; output scope owns the output stream and its controls.
+                static const AudioObjectID kGlobalObjects[] = {
+                    kObjectID_Stream_Input,
+                    kObjectID_Stream_Output,
+                    kObjectID_Volume_Output_Master,
+                    kObjectID_Mute_Output_Master
+                };
+                static const AudioObjectID kOutputObjects[] = {
+                    kObjectID_Stream_Output,
+                    kObjectID_Volume_Output_Master,
+                    kObjectID_Mute_Output_Master
+                };
+                static const AudioObjectID kInputObjects[] = {
+                    kObjectID_Stream_Input
+                };
+                const AudioObjectID* theObjects = NULL;
+                UInt32 theNumberObjects = 0;
+                switch(inAddress->mScope)
                 {
-                    theNumberItemsToFetch = 3;
+                    case kAudioObjectPropertyScopeGlobal:
+                        theObjects = kGlobalObjects;
+                        theNumberObjects = 4;
+                        break;
+                    case kAudioObjectPropertyScopeOutput:
+                        theObjects = kOutputObjects;
+                        theNumberObjects = 3;
+                        break;
+                    case kAudioObjectPropertyScopeInput:
+                        theObjects = kInputObjects;
+                        theNumberObjects = 1;
+                        break;
+                    default:
+                        break;
                 }
-                if(theNumberItemsToFetch > 0)
+                theNumberItemsToFetch = inDataSize / sizeof(AudioObjectID);
+                if(theNumberItemsToFetch > theNumberObjects)
                 {
-                    ((AudioObjectID*)outData)[0] = kObjectID_Stream_Output;
+                    theNumberItemsToFetch = theNumberObjects;
                 }
-                if(theNumberItemsToFetch > 1)
+                for(UInt32 theItemIndex = 0; theItemIndex < theNumberItemsToFetch; ++theItemIndex)
                 {
-                    ((AudioObjectID*)outData)[1] =
-                        kObjectID_Volume_Output_Master;
+                    ((AudioObjectID*)outData)[theItemIndex] = theObjects[theItemIndex];
                 }
-                if(theNumberItemsToFetch > 2)
-                {
-                    ((AudioObjectID*)outData)[2] =
-                        kObjectID_Mute_Output_Master;
-                }
+                *outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
             }
-            else
-            {
-                theNumberItemsToFetch = 0;
-            }
-            *outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
             break;
 
         case kAudioDevicePropertyDeviceUID:
@@ -2323,30 +2511,45 @@ static OSStatus	IDisplayAudio_GetDevicePropertyData(AudioServerPlugInDriverRef i
 		case kAudioDevicePropertyLatency:
 			//	The sink intentionally prebuffers 60 ms so CoreAudio can schedule
 			//	output ahead of the physical iMac presentation time.
+			//	The microphone path adds no device latency.
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetDevicePropertyData: not enough space for the return value of kAudioDevicePropertyLatency for the device");
-			*((UInt32*)outData) = kIDisplayAudioLatencyFrames;
+			*((UInt32*)outData) =
+				(inAddress->mScope == kAudioObjectPropertyScopeInput)
+					? 0
+					: kIDisplayAudioLatencyFrames;
 			*outDataSize = sizeof(UInt32);
 			break;
 
 		case kAudioDevicePropertyStreams:
-            theNumberItemsToFetch = inDataSize / sizeof(AudioObjectID);
-            if((inAddress->mScope == kAudioObjectPropertyScopeGlobal) ||
-               (inAddress->mScope == kAudioObjectPropertyScopeOutput))
             {
-                if(theNumberItemsToFetch > 1)
+                AudioObjectID theStreams[2];
+                UInt32 theNumberStreams = 0;
+                switch(inAddress->mScope)
                 {
-                    theNumberItemsToFetch = 1;
+                    case kAudioObjectPropertyScopeGlobal:
+                        theStreams[theNumberStreams++] = kObjectID_Stream_Input;
+                        theStreams[theNumberStreams++] = kObjectID_Stream_Output;
+                        break;
+                    case kAudioObjectPropertyScopeInput:
+                        theStreams[theNumberStreams++] = kObjectID_Stream_Input;
+                        break;
+                    case kAudioObjectPropertyScopeOutput:
+                        theStreams[theNumberStreams++] = kObjectID_Stream_Output;
+                        break;
+                    default:
+                        break;
                 }
-                if(theNumberItemsToFetch > 0)
+                theNumberItemsToFetch = inDataSize / sizeof(AudioObjectID);
+                if(theNumberItemsToFetch > theNumberStreams)
                 {
-                    ((AudioObjectID*)outData)[0] = kObjectID_Stream_Output;
+                    theNumberItemsToFetch = theNumberStreams;
                 }
+                for(UInt32 theItemIndex = 0; theItemIndex < theNumberItemsToFetch; ++theItemIndex)
+                {
+                    ((AudioObjectID*)outData)[theItemIndex] = theStreams[theItemIndex];
+                }
+                *outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
             }
-            else
-            {
-                theNumberItemsToFetch = 0;
-            }
-            *outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
             break;
 
         case kAudioObjectPropertyControlList:
@@ -2524,7 +2727,7 @@ static Boolean	IDisplayAudio_HasStreamProperty(AudioServerPlugInDriverRef inDriv
 
 	FailIf(inDriver != gAudioServerPlugInDriverRef, Done, "IDisplayAudio_HasStreamProperty: bad driver reference");
 	FailIf(inAddress == NULL, Done, "IDisplayAudio_HasStreamProperty: no address");
-	FailIf(inObjectID != kObjectID_Stream_Output, Done, "IDisplayAudio_HasStreamProperty: not the output stream");
+	FailIf((inObjectID != kObjectID_Stream_Output) && (inObjectID != kObjectID_Stream_Input), Done, "IDisplayAudio_HasStreamProperty: not a stream");
 
 	switch(inAddress->mSelector)
 	{
@@ -2558,7 +2761,7 @@ static OSStatus	IDisplayAudio_IsStreamPropertySettable(AudioServerPlugInDriverRe
 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_IsStreamPropertySettable: bad driver reference");
 	FailWithAction(inAddress == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_IsStreamPropertySettable: no address");
 	FailWithAction(outIsSettable == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_IsStreamPropertySettable: no place to put the return value");
-	FailWithAction(inObjectID != kObjectID_Stream_Output, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_IsStreamPropertySettable: not the output stream");
+	FailWithAction((inObjectID != kObjectID_Stream_Output) && (inObjectID != kObjectID_Stream_Input), theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_IsStreamPropertySettable: not a stream");
 
 	switch(inAddress->mSelector)
 	{
@@ -2599,7 +2802,7 @@ static OSStatus	IDisplayAudio_GetStreamPropertyDataSize(AudioServerPlugInDriverR
 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_GetStreamPropertyDataSize: bad driver reference");
 	FailWithAction(inAddress == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_GetStreamPropertyDataSize: no address");
 	FailWithAction(outDataSize == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_GetStreamPropertyDataSize: no place to put the return value");
-	FailWithAction(inObjectID != kObjectID_Stream_Output, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_GetStreamPropertyDataSize: not the output stream");
+	FailWithAction((inObjectID != kObjectID_Stream_Output) && (inObjectID != kObjectID_Stream_Input), theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_GetStreamPropertyDataSize: not a stream");
 
 	switch(inAddress->mSelector)
 	{
@@ -2649,7 +2852,7 @@ static OSStatus	IDisplayAudio_GetStreamPropertyData(AudioServerPlugInDriverRef i
 	FailWithAction(inAddress == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_GetStreamPropertyData: no address");
 	FailWithAction(outDataSize == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_GetStreamPropertyData: no place to put the return value size");
 	FailWithAction(outData == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_GetStreamPropertyData: no place to put the return value");
-	FailWithAction(inObjectID != kObjectID_Stream_Output, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_GetStreamPropertyData: not the output stream");
+	FailWithAction((inObjectID != kObjectID_Stream_Output) && (inObjectID != kObjectID_Stream_Input), theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_GetStreamPropertyData: not a stream");
 
 	switch(inAddress->mSelector)
 	{
@@ -2677,27 +2880,37 @@ static OSStatus	IDisplayAudio_GetStreamPropertyData(AudioServerPlugInDriverRef i
 
 		case kAudioObjectPropertyName:
 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetStreamPropertyData: output buffer too small");
-			*((CFStringRef*)outData) = CFSTR("iDisplay Speakers Output");
+			*((CFStringRef*)outData) =
+				(inObjectID == kObjectID_Stream_Input)
+					? CFSTR("iDisplay Audio Input")
+					: CFSTR("iDisplay Audio Output");
 			*outDataSize = sizeof(CFStringRef);
 			break;
 
 		case kAudioStreamPropertyIsActive:
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetStreamPropertyData: output buffer too small");
 			pthread_mutex_lock(&gPlugIn_StateMutex);
-			*((UInt32*)outData) = gStream_Output_IsActive;
+			*((UInt32*)outData) =
+				(inObjectID == kObjectID_Stream_Input)
+					? gStream_Input_IsActive
+					: gStream_Output_IsActive;
 			pthread_mutex_unlock(&gPlugIn_StateMutex);
 			*outDataSize = sizeof(UInt32);
 			break;
 
 		case kAudioStreamPropertyDirection:
+			//	0 is output, 1 is input.
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetStreamPropertyData: output buffer too small");
-			*((UInt32*)outData) = 0;
+			*((UInt32*)outData) = (inObjectID == kObjectID_Stream_Input) ? 1 : 0;
 			*outDataSize = sizeof(UInt32);
 			break;
 
 		case kAudioStreamPropertyTerminalType:
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_GetStreamPropertyData: output buffer too small");
-			*((UInt32*)outData) = kAudioStreamTerminalTypeSpeaker;
+			*((UInt32*)outData) =
+				(inObjectID == kObjectID_Stream_Input)
+					? kAudioStreamTerminalTypeMicrophone
+					: kAudioStreamTerminalTypeSpeaker;
 			*outDataSize = sizeof(UInt32);
 			break;
 
@@ -2771,7 +2984,7 @@ static OSStatus	IDisplayAudio_SetStreamPropertyData(AudioServerPlugInDriverRef i
 	FailWithAction(inAddress == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_SetStreamPropertyData: no address");
 	FailWithAction(outNumberPropertiesChanged == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_SetStreamPropertyData: no change-count output");
 	FailWithAction(outChangedAddresses == NULL, theAnswer = kAudioHardwareIllegalOperationError, Done, "IDisplayAudio_SetStreamPropertyData: no changed-address output");
-	FailWithAction(inObjectID != kObjectID_Stream_Output, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_SetStreamPropertyData: not the output stream");
+	FailWithAction((inObjectID != kObjectID_Stream_Output) && (inObjectID != kObjectID_Stream_Input), theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_SetStreamPropertyData: not a stream");
 
 	*outNumberPropertiesChanged = 0;
 
@@ -2782,9 +2995,13 @@ static OSStatus	IDisplayAudio_SetStreamPropertyData(AudioServerPlugInDriverRef i
 			FailWithAction(inDataSize != sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "IDisplayAudio_SetStreamPropertyData: wrong active-state size");
 			const bool active = *((const UInt32*)inData) != 0;
 			pthread_mutex_lock(&gPlugIn_StateMutex);
-			if(gStream_Output_IsActive != active)
+			bool* theIsActive =
+				(inObjectID == kObjectID_Stream_Input)
+					? &gStream_Input_IsActive
+					: &gStream_Output_IsActive;
+			if(*theIsActive != active)
 			{
-				gStream_Output_IsActive = active;
+				*theIsActive = active;
 				*outNumberPropertiesChanged = 1;
 				outChangedAddresses[0].mSelector = kAudioStreamPropertyIsActive;
 				outChangedAddresses[0].mScope = kAudioObjectPropertyScopeGlobal;
@@ -3222,6 +3439,7 @@ static OSStatus	IDisplayAudio_SetControlPropertyData(AudioServerPlugInDriverRef 
 			{
 				gMute_Output_Master_Value = muted;
 				outputMuted = muted;
+				outputVolume = gVolume_Output_Master_Value;
 				sendOutputMute = true;
 				*outNumberPropertiesChanged = 1;
 				outChangedAddresses[0].mSelector = kAudioBooleanControlPropertyValue;
@@ -3244,6 +3462,8 @@ Done:
 	}
 	if((theAnswer == 0) && sendOutputMute)
 	{
+		/* Supply the current scalar even when the first event is unmute. */
+		if (!outputMuted) IDisplayAudio_SendOutputVolume(outputVolume);
 		IDisplayAudio_SendOutputMute(outputMuted);
 	}
 	return theAnswer;
@@ -3282,6 +3502,10 @@ static OSStatus	IDisplayAudio_StartIO(AudioServerPlugInDriverRef inDriver, Audio
 		gDevice_NumberTimeStamps = 0;
 		gDevice_AnchorSampleTime = 0;
 		gDevice_AnchorHostTime = mach_absolute_time();
+
+		pthread_mutex_lock(&gMic_Mutex);
+		IDisplayAudio_MicConnectLocked();
+		pthread_mutex_unlock(&gMic_Mutex);
 	}
 	else
 	{
@@ -3321,8 +3545,12 @@ static OSStatus	IDisplayAudio_StopIO(AudioServerPlugInDriverRef inDriver, AudioO
 	}
 	else if(gDevice_IOIsRunning == 1)
 	{
-		//	We need to stop the hardware, which in this case means that there's nothing to do.
+		//	The last client stopped; drop the microphone connection.
 		gDevice_IOIsRunning = 0;
+
+		pthread_mutex_lock(&gMic_Mutex);
+		IDisplayAudio_MicDisconnectLocked();
+		pthread_mutex_unlock(&gMic_Mutex);
 	}
 	else
 	{
@@ -3409,6 +3637,7 @@ static OSStatus	IDisplayAudio_WillDoIOOperation(AudioServerPlugInDriverRef inDri
 	bool willDoInPlace = true;
 	switch(inOperationID)
 	{
+		case kAudioServerPlugInIOOperationReadInput:
 		case kAudioServerPlugInIOOperationWriteMix:
 			willDo = true;
 			willDoInPlace = true;
@@ -3455,9 +3684,16 @@ static OSStatus	IDisplayAudio_DoIOOperation(AudioServerPlugInDriverRef inDriver,
 
 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_DoIOOperation: bad driver reference");
 	FailWithAction(inDeviceObjectID != kObjectID_Device, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_DoIOOperation: bad device ID");
-	FailWithAction(inStreamObjectID != kObjectID_Stream_Output, theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_DoIOOperation: bad stream ID");
+	FailWithAction((inStreamObjectID != kObjectID_Stream_Output) && (inStreamObjectID != kObjectID_Stream_Input), theAnswer = kAudioHardwareBadObjectError, Done, "IDisplayAudio_DoIOOperation: bad stream ID");
 
-	if(inOperationID == kAudioServerPlugInIOOperationWriteMix)
+	if((inOperationID == kAudioServerPlugInIOOperationReadInput) &&
+	   (inStreamObjectID == kObjectID_Stream_Input) &&
+	   (ioMainBuffer != NULL))
+	{
+		IDisplayAudio_ReadMicrophone(inIOBufferFrameSize, (Float32*)ioMainBuffer);
+	}
+	else if((inOperationID == kAudioServerPlugInIOOperationWriteMix) &&
+	        (inStreamObjectID == kObjectID_Stream_Output))
 	{
 		UInt64 outputHostTime = mach_absolute_time();
 		if((inIOCycleInfo != NULL) &&

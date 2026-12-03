@@ -23,6 +23,8 @@ Stdlib only. Example:
 
 import argparse
 import json
+from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -30,12 +32,10 @@ import sys
 import tempfile
 import time
 
-# Packet types (src/proto.h)
-PKT_HELLO_RECEIVER = 0x10
-PKT_PARAM_SETS = 0x20
-PKT_FRAME = 0x21
-PKT_HEARTBEAT = 0x30
-PKT_TEARDOWN = 0x31
+WIRE_HEADER = Path(__file__).resolve().parents[3] / "helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
+WIRE = {name: int(value, 0) for name, value in re.findall(
+    r"^#define\s+(TB_\w+)\s+(0x[0-9A-Fa-f]+|[0-9]+)\b", WIRE_HEADER.read_text(), re.M
+)}
 
 
 def packet(ptype: int, payload: bytes) -> bytes:
@@ -47,7 +47,7 @@ def json_packet(ptype: int, obj) -> bytes:
 
 
 def hello_packet(name: str) -> bytes:
-    return json_packet(PKT_HELLO_RECEIVER, {
+    return json_packet(WIRE["TB_PKT_HELLO_RECEIVER"], {
         "senderName": name,
         "uiLanguage": "en",
         "capturePreset": "standard1440p",
@@ -127,7 +127,7 @@ def stream_video(sock: socket.socket, duration_s: int) -> None:
     params = bytes([1, 2])
     for ps in (sps, pps):
         params += struct.pack(">I", len(ps)) + ps
-    sock.sendall(packet(PKT_PARAM_SETS, params))
+    sock.sendall(packet(WIRE["TB_PKT_PARAM_SETS"], params))
     print(f"[mock] sent param sets (SPS {len(sps)}B, PPS {len(pps)}B)")
 
     # Group slices into frames: a frame is one slice NAL (types 1/5) here
@@ -141,11 +141,11 @@ def stream_video(sock: socket.socket, duration_s: int) -> None:
         if ntype not in (1, 5):
             continue
         # FRAME payload: AVCC — 4-byte BE length-prefixed NAL units.
-        sock.sendall(packet(PKT_FRAME, struct.pack(">I", len(nal)) + nal))
+        sock.sendall(packet(WIRE["TB_PKT_FRAME"], struct.pack(">I", len(nal)) + nal))
         frames_sent += 1
         now = time.monotonic()
         if now >= heartbeat_due:
-            sock.sendall(json_packet(PKT_HEARTBEAT, {"sequence": seq}))
+            sock.sendall(json_packet(WIRE["TB_PKT_HEARTBEAT"], {"sequence": seq}))
             seq += 1
             heartbeat_due = now + 2.0
         drain_receiver(sock, quiet=True)
@@ -170,24 +170,24 @@ def run(args) -> int:
             deadline = time.monotonic() + args.duration
             seq = 0
             while time.monotonic() < deadline:
-                sock.sendall(json_packet(PKT_HEARTBEAT, {"sequence": seq}))
+                sock.sendall(json_packet(WIRE["TB_PKT_HEARTBEAT"], {"sequence": seq}))
                 seq += 1
                 drain_receiver(sock)
                 time.sleep(2.0)
-            sock.sendall(json_packet(PKT_TEARDOWN, {"reason": "mock done"}))
+            sock.sendall(json_packet(WIRE["TB_PKT_TEARDOWN"], {"reason": "mock done"}))
             print("[mock] sent TEARDOWN")
 
         elif args.mode == "stream":
             stream_video(sock, args.duration)
-            sock.sendall(json_packet(PKT_TEARDOWN, {"reason": "mock stream done"}))
+            sock.sendall(json_packet(WIRE["TB_PKT_TEARDOWN"], {"reason": "mock stream done"}))
 
         elif args.mode == "hang":
             print(f"[mock] going silent for {args.duration}s (socket stays open, no heartbeats)")
             time.sleep(args.duration)
             # If the receiver's idle watchdog works, it already closed us.
             try:
-                sock.sendall(json_packet(PKT_HEARTBEAT, {"sequence": 0}))
-                sock.sendall(json_packet(PKT_HEARTBEAT, {"sequence": 1}))
+                sock.sendall(json_packet(WIRE["TB_PKT_HEARTBEAT"], {"sequence": 0}))
+                sock.sendall(json_packet(WIRE["TB_PKT_HEARTBEAT"], {"sequence": 1}))
                 print("[mock] receiver still accepted writes after silence")
             except (BrokenPipeError, ConnectionResetError):
                 print("[mock] receiver closed the stale session (watchdog OK)")
@@ -219,7 +219,7 @@ def run(args) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=59321)
+    ap.add_argument("--port", type=int, default=WIRE["TB_PORT"])
     ap.add_argument("--mode", choices=["handshake", "stream", "hang", "badlen", "drop"], default="handshake")
     ap.add_argument("--duration", type=int, default=5, help="seconds (mode-specific)")
     ap.add_argument("--name", default="MockSender")

@@ -46,7 +46,9 @@ iDisplay provides:
 - dirty-region transport for low-change desktop content;
 - automatic discovery and reconnect through **Bonjour**;
 - native-style **macOS brightness controls**, including fine adjustment;
-- an **iDisplay Speakers** macOS audio output with volume and mute controls;
+- an **iDisplay Audio** macOS device with volume and mute controls, which
+  plays through the iMac and, with iDisplay Receiver, records from its
+  microphone;
 - a dedicated appliance boot mode while preserving regular Omarchy for
   recovery and development.
 
@@ -106,7 +108,7 @@ iDisplay                                             idisplayd
 ├──────── control :59203 ─────────────────────────────► brightness
 │                                                     volume / mute
 │
-└─ iDisplay Speakers
+└─ iDisplay Audio
      CoreAudio
          │
          └───── audio :59204 ─────────────────────────► PipeWire
@@ -141,10 +143,12 @@ The normal macOS brightness experience is preserved:
 
 ### Audio
 
-iDisplay installs an **iDisplay Speakers** CoreAudio output device on macOS.
+iDisplay installs an **iDisplay Audio** CoreAudio device on macOS.
 
-Selecting it sends audio over Thunderbolt to the iMac, where it is played
-through the original internal speakers.
+Choose it as the output in iDisplay or in **System Settings → Sound** and the
+sound goes over Thunderbolt to the iMac's internal speakers. iDisplay keeps no
+audio setting of its own: its Output and Input menus change the same defaults
+as Sound settings, and choosing the Mac's speakers again brings the sound back.
 
 macOS volume and mute controls are relayed to the iMac as well.
 
@@ -189,7 +193,7 @@ encryption. iDisplay does not remove or modify existing disk encryption.
 > for iDisplay's 5K video transport.
 
 The administrator authorization is required because the installer places the
-iDisplay application components and the **iDisplay Speakers** CoreAudio driver in
+iDisplay application components and the **iDisplay Audio** CoreAudio driver in
 system locations.
 
 When installing from a GitHub Release, **Xcode, Swift and the Command Line
@@ -233,7 +237,7 @@ Download the latest release:
 Open **iDisplay.pkg** and follow the standard macOS Installer steps.
 
 macOS Installer will ask for administrator authorization while installing the
-application and the **iDisplay Speakers** CoreAudio driver.
+application and the **iDisplay Audio** CoreAudio driver.
 
 After installation, open **iDisplay** once from Applications. On first launch,
 iDisplay asks whether to keep local analytics markers (nothing is uploaded
@@ -253,7 +257,8 @@ From there:
 
 - arrange the iMac in **System Settings → Displays**;
 - use the normal Mac brightness keys to control the iMac panel;
-- select **iDisplay Speakers** when you want sound through the iMac;
+- choose **iDisplay Audio** as the output when you want sound through the
+  iMac;
 - unplug and reconnect the Thunderbolt cable whenever needed.
 
 Connection and reconnection are automatic during normal operation.
@@ -274,19 +279,25 @@ The corresponding dependency sources are available with the release.
    **iDisplay-Receiver-Intel.pkg** and follow the macOS Installer steps. Then
    open **iDisplay Receiver** from Applications. Its menu-bar icon can show
    or hide the receiver window or quit the receiver.
-3. Connect the Macs by Thunderbolt or Ethernet. Choose **Extended Display**
-   from the sender’s menu-bar icon.
+3. Connect the Macs by Thunderbolt or Ethernet. The iMac joins as an extended
+   display; switch to mirroring in iDisplay or in Displays settings.
 
 Each installer places its app in Applications. The ZIP downloads are also
 available for manual installation. The full `iDisplay.pkg` also installs the
-optional **iDisplay Speakers** Core Audio driver on the sender.
+optional **iDisplay Audio** Core Audio driver on the sender.
 
-To play sound through the Mac running Receiver, select **iDisplay Speakers**
-in macOS Sound settings on the sender. **Send Audio to Mac Receiver** in the
-iDisplay menu is on by default and can pause audio while video continues.
+Choose **iDisplay Audio** as the output to play sound on the Mac running
+Receiver, and as the input to let apps on the sender hear its microphone.
+Pick it in iDisplay's Output and Input menus or in Sound settings; both change
+the same macOS defaults. The receiver turns its microphone on only while
+iDisplay Audio is the sender's input, and asks for microphone access the first
+time. The microphone needs the 0.4.2 audio driver.
+
+Volume, mute, brightness and playback keys on the keyboard plugged into the
+iMac work too while keyboard sharing is on.
 
 To type on the sender with the keyboard plugged into the iMac, connect the
-two Macs directly by cable, enable **Share External Keyboard** in the iMac's
+two Macs directly by Thunderbolt, enable **Share External Keyboard** in the iMac's
 Receiver menu and **Use External Keyboard** in the sender's iDisplay menu.
 Grant iDisplay Accessibility on the sender, and iDisplay Receiver
 Accessibility on the iMac. The keyboard types on the sender while the Receiver
@@ -318,6 +329,7 @@ appliance advertises `_idisplay-5k._tcp`. Update both sides to use these service
 | Links | Thunderbolt | Thunderbolt, USB, Ethernet, Wi-Fi (opt-in) |
 | Brightness keys | yes | no |
 | Speakers and volume keys | yes | yes |
+| Microphone | no | yes |
 
 The Mac sending the display picks the receiver on its own: the 5K appliance
 when one is connected, otherwise the iDisplay Receiver on the fastest link
@@ -372,9 +384,11 @@ iDisplay adds a display icon to the menu bar. It shows the live link,
 resolution, frame rate, bitrate, round-trip time and codec, and lets you:
 
 - start and stop streaming;
-- choose **Extended Display** or **Mirror Main Display**;
-- place the extended display right, left, above or below the main display, or
-  keep the arrangement from System Settings;
+- turn mirroring on or off, place the iMac left, right, above or below the
+  main display and pick its resolution. These are the macOS display settings
+  themselves: a change here shows in System Settings → Displays and the other
+  way round, and macOS remembers them for the next session;
+- choose the sound output and input, the same defaults as Sound settings;
 - choose the codec for Mac receivers (Automatic, HEVC, H.264);
 - allow Wi-Fi connections, which are off by default;
 - keep the Mac awake while streaming;
@@ -400,10 +414,11 @@ or the connection was lost. The Linux appliance briefly shows the reason
 before powering down the panel. It renders a hardware pointer when KMS accepts
 a cursor plane and otherwise captures the host pointer in the video.
 
-In mirror mode the Mac's own screen becomes a mirror of the receiver-shaped
-virtual display, so the desktop takes the receiver's exact shape: 16:9 on a 5K
-iMac, 16:10 on a MacBook. The receiver gets the full picture with no bands; the
-Mac's own screen shows it letterboxed while mirroring.
+When iDisplay turns mirroring on, the Mac's own screen mirrors the
+receiver-shaped virtual display, so the desktop takes the receiver's exact
+shape: 16:9 on a 5K iMac, 16:10 on a MacBook. The receiver gets the full
+picture with no bands; the Mac's own screen shows it letterboxed. Extended
+keeps the Mac's screen at its own resolution and shape.
 
 On a iDisplay Receiver, quality is automatic. When the link drops frames the
 helper steps down to 75% and then 50% of the receiver's resolution, then to 30

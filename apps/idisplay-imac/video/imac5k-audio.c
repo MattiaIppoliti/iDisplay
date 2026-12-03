@@ -19,17 +19,19 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define AUDIO_PORT 5204u
-#define AUDIO_MAGIC "IDSAUD02"
-#define AUDIO_HEADER_SIZE 40u
+#include "../../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
+#define AUDIO_PORT ((unsigned)IDS_AUDIO_PORT)
+#define AUDIO_MAGIC IDS_AUDIO_MAGIC
+#define AUDIO_HEADER_SIZE IDS_AUDIO_HEADER_SIZE
 #define AUDIO_SOURCE_SAMPLE_RATE 48000u
 #define AUDIO_SINK_SAMPLE_RATE 48000u
 #define AUDIO_CHANNELS 2u
 #define AUDIO_FORMAT_S16_LE 1u
 #define AUDIO_MAX_BLOCK_FRAMES 1024u
 #define AUDIO_OUTPUT_CAPACITY_FRAMES 2048u
-#define AUDIO_TARGET_DELAY_FRAMES 2880L
-#define AUDIO_LATENCY_US 80000u
+#include "../../shared-c/playout.h"
+#define AUDIO_TARGET_DELAY_FRAMES ((long)IDS_AUDIO_TARGET)
+#define AUDIO_LATENCY_US 40000u
 #define AUDIO_MAX_RATE_CORRECTION_PPM 1500.0
 #define AUDIO_RATE_PPM_PER_FRAME 3.0
 #define AUDIO_PTS_TOLERANCE_NS 2000000ULL
@@ -812,7 +814,7 @@ int idisplay_audio_self_test(void)
                 "audio self-test failed: invalid magic accepted\n");
         return 1;
     }
-    bytes[0] = 'M';
+    bytes[0] = AUDIO_MAGIC[0];
 
     write_be32(bytes + 32u, 44100u);
     if (parse_audio_header(bytes, &header) == 0) {
@@ -842,7 +844,7 @@ int idisplay_audio_self_test(void)
     const double high_buffer_ratio =
         rate_ratio_for_delay(AUDIO_TARGET_DELAY_FRAMES + 100L);
 
-    if (AUDIO_TARGET_DELAY_FRAMES != 2880L ||
+    if (AUDIO_TARGET_DELAY_FRAMES <= 0 ||
         AUDIO_SOURCE_SAMPLE_RATE != AUDIO_SINK_SAMPLE_RATE ||
         target_ratio != base_ratio ||
         low_buffer_ratio <= base_ratio ||

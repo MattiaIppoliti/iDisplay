@@ -5,7 +5,6 @@ import Darwin
 import Foundation
 import IDisplayCapture
 
-private let iDisplayControlPort = "59203"
 private let iDisplayBrightnessMagic = Array("IDSBRT01".utf8)
 private let iDisplayBrightnessSetMagic = Array("IDSBRS01".utf8)
 private let iDisplayBrightnessQueryMagic = Array("IDSBRQ01".utf8)
@@ -53,33 +52,9 @@ fileprivate enum IDisplayBrightnessCommand: UInt8 {
     }
 }
 
-private struct IDisplayControlEndpoint: Equatable {
-    let host: String
-    let port: String
-
-    init(videoTarget: String) throws {
-        guard videoTarget.hasPrefix("["),
-              let closingBracket = videoTarget.firstIndex(of: "]") else {
-            throw IDisplayCaptureError(
-                "invalid control target derived from \(videoTarget)"
-            )
-        }
-        host = String(
-            videoTarget[
-                videoTarget.index(after: videoTarget.startIndex)..<closingBracket
-            ]
-        )
-        guard host.contains(":") else {
-            throw IDisplayCaptureError(
-                "invalid control target derived from \(videoTarget)"
-            )
-        }
-        port = iDisplayControlPort
-    }
-}
 
 final class IDisplayControlSender: @unchecked Sendable {
-    private let endpoint: IDisplayControlEndpoint
+    private let endpoint: IDisplayTransportEndpoint
     private let queue = DispatchQueue(
         label: "com.mattiaippoliti.idisplay.helper.control",
         qos: .userInitiated
@@ -96,7 +71,7 @@ final class IDisplayControlSender: @unchecked Sendable {
     private var volumeDrainActive = false
 
     init(videoTarget: String) throws {
-        endpoint = try IDisplayControlEndpoint(videoTarget: videoTarget)
+        endpoint = try IDisplayTransportEndpoint(target: videoTarget, portOverride: WirePorts.control)
     }
 
     deinit {
@@ -275,7 +250,7 @@ final class IDisplayControlSender: @unchecked Sendable {
         responseMagic: [UInt8]
     ) throws -> UInt8 {
         if socketFD < 0 {
-            socketFD = try connectSocket()
+            socketFD = try LinkSocket.open(endpoint, profile: .control)
             print(
                 "iDisplay Helper: control connected to " +
                 "\(endpoint.host):\(endpoint.port)"
@@ -362,166 +337,7 @@ final class IDisplayControlSender: @unchecked Sendable {
         return response[responseMagic.count]
     }
 
-    private func connectSocket() throws -> Int32 {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET6
-        hints.ai_socktype = SOCK_STREAM
-        hints.ai_protocol = IPPROTO_TCP
-        hints.ai_flags = AI_NUMERICSERV
 
-        var addresses: UnsafeMutablePointer<addrinfo>?
-        let result = endpoint.host.withCString { host in
-            endpoint.port.withCString { port in
-                getaddrinfo(host, port, &hints, &addresses)
-            }
-        }
-        guard result == 0 else {
-            throw IDisplayCaptureError(
-                "control resolve failed: " +
-                String(cString: gai_strerror(result))
-            )
-        }
-        defer {
-            if let addresses {
-                freeaddrinfo(addresses)
-            }
-        }
-
-        var address = addresses
-        var lastError: IDisplayCaptureError?
-        while let candidate = address {
-            let info = candidate.pointee
-            let fd = Darwin.socket(
-                info.ai_family,
-                info.ai_socktype,
-                info.ai_protocol
-            )
-            if fd < 0 {
-                lastError = IDisplayCaptureError(
-                    "control socket() failed: " +
-                    String(cString: strerror(errno))
-                )
-                address = info.ai_next
-                continue
-            }
-
-            do {
-                var noSigPipe: Int32 = 1
-                guard setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                ) == 0 else {
-                    throw IDisplayCaptureError(
-                        "control setsockopt(SO_NOSIGPIPE) failed"
-                    )
-                }
-
-                var receiveTimeout = timeval(
-                    tv_sec: 0,
-                    tv_usec: 500_000
-                )
-                guard setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_RCVTIMEO,
-                    &receiveTimeout,
-                    socklen_t(MemoryLayout<timeval>.size)
-                ) == 0 else {
-                    throw IDisplayCaptureError(
-                        "control setsockopt(SO_RCVTIMEO) failed"
-                    )
-                }
-
-                guard let socketAddress = info.ai_addr else {
-                    throw IDisplayCaptureError(
-                        "control target has no socket address"
-                    )
-                }
-
-                let originalFlags = fcntl(fd, F_GETFL)
-                guard originalFlags >= 0,
-                      fcntl(fd, F_SETFL, originalFlags | O_NONBLOCK) == 0 else {
-                    throw IDisplayCaptureError(
-                        "control fcntl(O_NONBLOCK) failed"
-                    )
-                }
-
-                let connectResult = Darwin.connect(
-                    fd,
-                    socketAddress,
-                    info.ai_addrlen
-                )
-                if connectResult != 0 {
-                    guard errno == EINPROGRESS else {
-                        throw IDisplayCaptureError(
-                            "control connect failed: " +
-                            String(cString: strerror(errno))
-                        )
-                    }
-
-                    var descriptor = pollfd(
-                        fd: fd,
-                        events: Int16(POLLOUT),
-                        revents: 0
-                    )
-                    var pollResult: Int32
-                    repeat {
-                        pollResult = Darwin.poll(&descriptor, 1, 1_000)
-                    } while pollResult < 0 && errno == EINTR
-
-                    guard pollResult > 0 else {
-                        throw IDisplayCaptureError(
-                            pollResult == 0
-                                ? "control connect timed out after 1.0 s"
-                                : "control connect poll failed: " +
-                                    String(cString: strerror(errno))
-                        )
-                    }
-
-                    var socketError: Int32 = 0
-                    var socketErrorLength = socklen_t(
-                        MemoryLayout<Int32>.size
-                    )
-                    guard getsockopt(
-                        fd,
-                        SOL_SOCKET,
-                        SO_ERROR,
-                        &socketError,
-                        &socketErrorLength
-                    ) == 0,
-                    socketError == 0 else {
-                        let code = socketError == 0 ? errno : socketError
-                        throw IDisplayCaptureError(
-                            "control connect failed: " +
-                            String(cString: strerror(code))
-                        )
-                    }
-                }
-
-                guard fcntl(fd, F_SETFL, originalFlags) == 0 else {
-                    throw IDisplayCaptureError(
-                        "control failed to restore socket flags"
-                    )
-                }
-                return fd
-            } catch let error as IDisplayCaptureError {
-                lastError = error
-                Darwin.close(fd)
-            } catch {
-                lastError = IDisplayCaptureError(String(describing: error))
-                Darwin.close(fd)
-            }
-
-            address = info.ai_next
-        }
-
-        throw lastError ?? IDisplayCaptureError(
-            "brightness target resolved to no usable addresses"
-        )
-    }
 }
 
 private let iDisplayBrightnessEventTapCallback: CGEventTapCallBack = {
@@ -1056,8 +872,8 @@ final class IDisplayBrightnessHotkeys {
         }
 
         do {
-            let ipv6 = try IDisplayControlEndpoint(
-                videoTarget: "[fe80::1234%bridge0]:59202"
+            let ipv6 = try IDisplayTransportEndpoint(
+                target: "[fe80::1234%bridge0]:59202", portOverride: WirePorts.control
             )
             guard ipv6.host == "fe80::1234%bridge0",
                   ipv6.port == "59203" else {

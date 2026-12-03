@@ -44,19 +44,27 @@ int                tb_disp_window_on_active_space(struct tb_display *d);
 int  tb_disp_ensure_texture(struct tb_display *d, int w, int h);
 
 /* Upload NV12 planes + render. Called once per decoded frame. */
-void tb_disp_render_nv12(struct tb_display *d,
+int tb_disp_render_nv12(struct tb_display *d,
                          const uint8_t *y, int y_stride,
                          const uint8_t *uv, int uv_stride,
                          int w, int h);
 
 /* Update low-latency local cursor overlay in source-frame coordinates. */
-void tb_disp_present_cursor(struct tb_display *d);
+int tb_disp_present_cursor(struct tb_display *d);
 void tb_disp_set_cursor(struct tb_display *d,
                         int x, int y,
                         int source_w, int source_h,
                         int visible,
                         int type,
                         int large);
+
+/* Draw the sender's real cursor image instead of the built-in shapes.
+ * NULL rgba goes back to the built-in shapes (an older sender). */
+void tb_disp_set_cursor_image(struct tb_display *d,
+                              const uint8_t *rgba,
+                              int w, int h,
+                              int hot_x, int hot_y,
+                              int pixels_per_point_x100);
 
 void tb_disp_set_brightness(struct tb_display *d, double level);
 

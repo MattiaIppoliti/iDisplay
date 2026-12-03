@@ -1,4 +1,5 @@
 import IDisplayShared
+import CoreAudio
 import SwiftUI
 
 // MARK: Sections and themes
@@ -952,8 +953,7 @@ private struct ConnectionPage: View {
 private struct ArrangementPage: View {
     @ObservedObject var model: ControllerModel
 
-    private let positions: [(IDisplayDisplayPosition, String, String)] = [
-        (.system, "System", "gearshape"),
+    private let sides: [(IDisplayDisplaySide, String, String)] = [
         (.left, "Left", "arrow.left"),
         (.right, "Right", "arrow.right"),
         (.above, "Above", "arrow.up"),
@@ -962,7 +962,6 @@ private struct ArrangementPage: View {
 
     var body: some View {
         let theme = MainSection.arrangement.theme
-        let extended = model.settings.displayMode == .extended
 
         SectionPage(
             theme: theme,
@@ -971,46 +970,78 @@ private struct ArrangementPage: View {
             GlossyBadge(symbol: MainSection.arrangement.symbol, theme: theme)
         } details: {
             GlassCard(padding: 16) {
-                HStack(spacing: 12) {
-                    ModeTile(title: "Extended", mirror: false, selected: extended) {
-                        model.update { $0.displayMode = .extended }
-                    }
-                    ModeTile(title: "Mirror", mirror: true, selected: !extended) {
-                        model.update { $0.displayMode = .mirror }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Position")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
-                    HStack(spacing: 8) {
-                        ForEach(positions, id: \.0) { position, label, symbol in
-                            PositionChip(
-                                label: label,
-                                symbol: symbol,
-                                selected: model.settings.position == position
-                            ) {
-                                model.update { $0.position = position }
-                            }
-                        }
-                    }
-                    .disabled(!extended)
-                    .opacity(extended ? 1 : 0.4)
-                }
-                .padding(.top, 16)
-
-                if model.iDisplayIsMain {
+                if let display = model.display {
+                    controls(display)
+                } else {
                     HStack {
-                        Text("Your iMac is the main display.")
+                        Text("Connect the iMac to arrange it.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(.white.opacity(0.7))
                         Spacer()
-                        PillButton(title: "Use This Mac's Screen") { model.useMacScreenAsMain() }
+                        PillButton(title: "Open Displays") { model.openDisplaySettings() }
                     }
-                    .padding(.top, 14)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func controls(_ display: DisplayState) -> some View {
+        HStack(spacing: 12) {
+            ModeTile(title: "Extended", mirror: false, selected: !display.mirrored) {
+                model.setMirrored(false)
+            }
+            ModeTile(title: "Mirror", mirror: true, selected: display.mirrored) {
+                model.setMirrored(true)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Position")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.6))
+            HStack(spacing: 8) {
+                ForEach(sides, id: \.0) { side, label, symbol in
+                    PositionChip(label: label, symbol: symbol, selected: display.side == side) {
+                        model.place(side)
+                    }
+                }
+                Spacer(minLength: 0)
+                PillButton(title: "Open Displays") { model.openDisplaySettings() }
+            }
+        }
+        .padding(.top, 16)
+
+        if display.resolutions.count > 1 {
+            HStack {
+                Text("Resolution")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { display.resolution ?? display.resolutions[0] },
+                    set: { model.setResolution($0) }
+                )) {
+                    ForEach(display.resolutions, id: \.self) { resolution in
+                        Text(resolution.label).tag(resolution)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .padding(.top, 14)
+        }
+
+        if model.iDisplayIsMain {
+            HStack {
+                Text("Your iMac is the main display.")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.7))
+                Spacer()
+                PillButton(title: "Use This Mac's Screen") { model.useMacScreenAsMain() }
+            }
+            .padding(.top, 14)
         }
     }
 }
@@ -1113,7 +1144,7 @@ private struct PerformancePage: View {
                 HStack(spacing: 10) {
                     StatTile(label: "Frame rate", value: status?.framesPerSecond.map { String(format: "%.0f", $0) }, unit: "fps")
                     StatTile(label: "Bitrate", value: status?.megabitsPerSecond.map { String(format: "%.0f", $0) }, unit: "Mb/s")
-                    StatTile(label: "Latency", value: status?.roundTripMilliseconds.map { String(format: "%.0f", $0) }, unit: "ms")
+                    StatTile(label: "TCP RTT", value: status?.roundTripMilliseconds.map { String(format: "%.0f", $0) }, unit: "ms")
                     StatTile(label: "Resolution", value: resolution(status), unit: "")
                 }
                 .padding(.bottom, 8)
@@ -1246,14 +1277,22 @@ private struct AudioKeyboardPage: View {
             GlossyBadge(symbol: MainSection.audioKeyboard.symbol, theme: theme)
         } details: {
             GlassCard {
-                CardRow(title: "Send audio to Mac receivers") {
-                    Toggle("", isOn: Binding(
-                        get: { model.settings.macReceiverSpeakerAudioEnabled },
-                        set: { value in model.update { $0.macReceiverSpeakerAudioEnabled = value } }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .tint(theme.orbBottom)
+                CardRow(title: "Output") {
+                    AudioPicker(
+                        devices: model.audio.outputs,
+                        selected: model.audio.output
+                    ) { model.setDefaultAudio($0, .output) }
+                }
+                CardDivider()
+                CardRow(title: "Input") {
+                    AudioPicker(
+                        devices: model.audio.inputs,
+                        selected: model.audio.input
+                    ) { model.setDefaultAudio($0, .input) }
+                }
+                CardDivider()
+                CardRow(title: "iDisplay Audio plays and records on the iMac") {
+                    PillButton(title: "Open Sound") { model.openSoundSettings() }
                 }
                 CardDivider()
                 CardRow(title: "Use external keyboard") {
@@ -1273,6 +1312,31 @@ private struct AudioKeyboardPage: View {
                 }
             }
         }
+    }
+}
+
+/// The Mac's sound devices; choosing one changes the default in Sound
+/// settings.
+struct AudioPicker: View {
+    let devices: [IDisplayAudioDevice]
+    let selected: AudioObjectID?
+    let choose: (AudioObjectID) -> Void
+
+    var body: some View {
+        Picker("", selection: Binding(
+            get: { selected ?? 0 },
+            set: { if $0 != 0 { choose($0) } }
+        )) {
+            if selected == nil {
+                Text("None").tag(AudioObjectID(0))
+            }
+            ForEach(devices) { device in
+                Text(device.name).tag(device.id)
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
     }
 }
 

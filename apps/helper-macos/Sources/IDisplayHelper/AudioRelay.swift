@@ -1,16 +1,16 @@
+import IDisplayWire
 import Darwin
 import Foundation
 import IDisplayCapture
 
-private let iDisplayAudioPort = "59204"
-private let iDisplayAudioMagic = Array("IDSAUD02".utf8)
-private let iDisplayAudioLocalMagic = Array("IDSLOC02".utf8)
-private let iDisplayAudioLocalVolumeMagic = Array("IDSVOL02".utf8)
-private let iDisplayAudioLocalMuteMagic = Array("IDSMUT02".utf8)
+private let iDisplayAudioMagic = Array(IDS_AUDIO_MAGIC.utf8)
+private let iDisplayAudioLocalMagic = Array(IDS_LOCAL_AUDIO_MAGIC.utf8)
+private let iDisplayAudioLocalVolumeMagic = Array(IDS_VOLUME_MAGIC.utf8)
+private let iDisplayAudioLocalMuteMagic = Array(IDS_MUTE_MAGIC.utf8)
 private let iDisplayAudioSocketPath = "/tmp/idisplay-audio.sock"
 private let iDisplayAudioLocalHeaderSize = 24
 private let iDisplayAudioLocalControlSize = 12
-private let iDisplayAudioNetworkHeaderSize = 40
+private let iDisplayAudioNetworkHeaderSize = Int(IDS_AUDIO_HEADER_SIZE)
 private let iDisplayAudioSampleRate: UInt32 = 48_000
 private let iDisplayAudioChannels: UInt16 = 2
 private let iDisplayAudioFormatS16LE: UInt16 = 1
@@ -32,30 +32,6 @@ private enum IDisplayAudioLocalMessage {
     case mute(Bool)
 }
 
-private struct IDisplayAudioEndpoint: Equatable {
-    let host: String
-    let port: String
-
-    init(videoTarget: String) throws {
-        guard videoTarget.hasPrefix("["),
-              let closingBracket = videoTarget.firstIndex(of: "]") else {
-            throw IDisplayCaptureError(
-                "invalid speaker audio target derived from \(videoTarget)"
-            )
-        }
-        host = String(
-            videoTarget[
-                videoTarget.index(after: videoTarget.startIndex)..<closingBracket
-            ]
-        )
-        guard host.contains(":") else {
-            throw IDisplayCaptureError(
-                "invalid speaker audio target derived from \(videoTarget)"
-            )
-        }
-        port = iDisplayAudioPort
-    }
-}
 
 /// Where the relay sends speaker audio when the receiver is not the Linux
 /// appliance. The PCM is interleaved S16LE stereo at 48 kHz.
@@ -67,7 +43,7 @@ protocol IDisplayAudioDestination: AnyObject, Sendable {
 
 final class IDisplayAudioRelay: @unchecked Sendable {
     // Linux appliance route: PCM over TCP 59204, volume over the control port.
-    private let endpoint: IDisplayAudioEndpoint?
+    private let endpoint: IDisplayTransportEndpoint?
     private let controlSender: IDisplayControlSender?
     // Mac receiver route: the session's TargetBridge connection.
     private let destination: IDisplayAudioDestination?
@@ -82,7 +58,7 @@ final class IDisplayAudioRelay: @unchecked Sendable {
     private var stopped = false
 
     init(videoTarget: String) throws {
-        endpoint = try IDisplayAudioEndpoint(videoTarget: videoTarget)
+        endpoint = try IDisplayTransportEndpoint(target: videoTarget, portOverride: WirePorts.audio)
         controlSender = try IDisplayControlSender(videoTarget: videoTarget)
         destination = nil
         localSocketFD = try Self.makeLocalSocket()
@@ -91,7 +67,7 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             self?.receiveLoop(fd: localFD)
         }
         print(
-            "iDisplay Helper: iDisplay Speakers relay ready on " +
+            "iDisplay Helper: iDisplay Audio relay ready on " +
             iDisplayAudioSocketPath
         )
     }
@@ -262,13 +238,8 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             return existing
         }
 
-        let fd = try connectSocket()
-        do {
-            try Self.configureAudioSocket(fd)
-        } catch {
-            Darwin.close(fd)
-            throw error
-        }
+        guard let peer = endpoint else { throw IDisplayCaptureError("missing speaker endpoint") }
+        let fd = try LinkSocket.open(peer, profile: .audio)
 
         stateLock.lock()
         if stopped {
@@ -280,7 +251,7 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             networkSocketFD = fd
             stateLock.unlock()
             print(
-                "iDisplay Helper: iDisplay Speakers connected to " +
+                "iDisplay Helper: iDisplay Audio connected to " +
                 "\(endpoint?.host ?? "?"):\(endpoint?.port ?? "?")"
             )
             return fd
@@ -303,182 +274,6 @@ final class IDisplayAudioRelay: @unchecked Sendable {
 
         if current >= 0 {
             Darwin.close(current)
-        }
-    }
-
-    private func connectSocket() throws -> Int32 {
-        guard let endpoint else {
-            throw IDisplayCaptureError("speaker relay has no network endpoint")
-        }
-        var hints = addrinfo()
-        hints.ai_family = AF_INET6
-        hints.ai_socktype = SOCK_STREAM
-        hints.ai_protocol = IPPROTO_TCP
-        hints.ai_flags = AI_NUMERICSERV
-
-        var addresses: UnsafeMutablePointer<addrinfo>?
-        let result = endpoint.host.withCString { host in
-            endpoint.port.withCString { port in
-                getaddrinfo(host, port, &hints, &addresses)
-            }
-        }
-        guard result == 0 else {
-            throw IDisplayCaptureError(
-                "speaker resolve failed: " +
-                String(cString: gai_strerror(result))
-            )
-        }
-        defer {
-            if let addresses {
-                freeaddrinfo(addresses)
-            }
-        }
-
-        var address = addresses
-        var lastError: IDisplayCaptureError?
-        while let candidate = address {
-            let info = candidate.pointee
-            let fd = Darwin.socket(
-                info.ai_family,
-                info.ai_socktype,
-                info.ai_protocol
-            )
-            if fd < 0 {
-                lastError = IDisplayCaptureError(
-                    "speaker socket() failed: " +
-                    String(cString: strerror(errno))
-                )
-                address = info.ai_next
-                continue
-            }
-
-            do {
-                var noSigPipe: Int32 = 1
-                guard setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                ) == 0 else {
-                    throw IDisplayCaptureError(
-                        "speaker setsockopt(SO_NOSIGPIPE) failed"
-                    )
-                }
-
-                guard let socketAddress = info.ai_addr else {
-                    throw IDisplayCaptureError(
-                        "speaker target has no socket address"
-                    )
-                }
-
-                let originalFlags = fcntl(fd, F_GETFL)
-                guard originalFlags >= 0,
-                      fcntl(fd, F_SETFL, originalFlags | O_NONBLOCK) == 0 else {
-                    throw IDisplayCaptureError(
-                        "speaker fcntl(O_NONBLOCK) failed"
-                    )
-                }
-
-                let connectResult = Darwin.connect(
-                    fd,
-                    socketAddress,
-                    info.ai_addrlen
-                )
-                if connectResult != 0 {
-                    guard errno == EINPROGRESS else {
-                        throw IDisplayCaptureError(
-                            "speaker connect failed: " +
-                            String(cString: strerror(errno))
-                        )
-                    }
-
-                    var descriptor = pollfd(
-                        fd: fd,
-                        events: Int16(POLLOUT),
-                        revents: 0
-                    )
-                    var pollResult: Int32
-                    repeat {
-                        pollResult = Darwin.poll(&descriptor, 1, 1_000)
-                    } while pollResult < 0 && errno == EINTR
-
-                    guard pollResult > 0 else {
-                        throw IDisplayCaptureError(
-                            pollResult == 0
-                                ? "speaker connect timed out after 1.0 s"
-                                : "speaker connect poll failed: " +
-                                    String(cString: strerror(errno))
-                        )
-                    }
-
-                    var socketError: Int32 = 0
-                    var socketErrorLength = socklen_t(
-                        MemoryLayout<Int32>.size
-                    )
-                    guard getsockopt(
-                        fd,
-                        SOL_SOCKET,
-                        SO_ERROR,
-                        &socketError,
-                        &socketErrorLength
-                    ) == 0,
-                    socketError == 0 else {
-                        let code = socketError == 0 ? errno : socketError
-                        throw IDisplayCaptureError(
-                            "speaker connect failed: " +
-                            String(cString: strerror(code))
-                        )
-                    }
-                }
-
-                guard fcntl(fd, F_SETFL, originalFlags) == 0 else {
-                    throw IDisplayCaptureError(
-                        "speaker failed to restore socket flags"
-                    )
-                }
-                return fd
-            } catch let error as IDisplayCaptureError {
-                lastError = error
-                Darwin.close(fd)
-            } catch {
-                lastError = IDisplayCaptureError(String(describing: error))
-                Darwin.close(fd)
-            }
-
-            address = info.ai_next
-        }
-
-        throw lastError ?? IDisplayCaptureError(
-            "speaker target resolved to no usable addresses"
-        )
-    }
-
-    private static func configureAudioSocket(_ fd: Int32) throws {
-        var noDelay: Int32 = 1
-        guard setsockopt(
-            fd,
-            IPPROTO_TCP,
-            TCP_NODELAY,
-            &noDelay,
-            socklen_t(MemoryLayout<Int32>.size)
-        ) == 0 else {
-            throw IDisplayCaptureError(
-                "speaker setsockopt(TCP_NODELAY) failed"
-            )
-        }
-
-        var timeout = timeval(tv_sec: 0, tv_usec: 100_000)
-        guard setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_SNDTIMEO,
-            &timeout,
-            socklen_t(MemoryLayout<timeval>.size)
-        ) == 0 else {
-            throw IDisplayCaptureError(
-                "speaker setsockopt(SO_SNDTIMEO) failed"
-            )
         }
     }
 
@@ -809,8 +604,8 @@ final class IDisplayAudioRelay: @unchecked Sendable {
 
     static func selfTest() -> Bool {
         do {
-            let ipv6 = try IDisplayAudioEndpoint(
-                videoTarget: "[fe80::1234%bridge0]:59202"
+            let ipv6 = try IDisplayTransportEndpoint(
+                target: "[fe80::1234%bridge0]:59202", portOverride: WirePorts.audio
             )
             guard ipv6.host == "fe80::1234%bridge0",
                   ipv6.port == "59204" else {

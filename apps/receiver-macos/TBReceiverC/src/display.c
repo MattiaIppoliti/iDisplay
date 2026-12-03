@@ -55,6 +55,11 @@ struct tb_display {
     int           cursor_type;
     int           cursor_large;
     int           cursor_dirty;
+    /* The sender's own cursor bitmap; NULL draws the built-in shapes. */
+    SDL_Texture  *cursor_tex;
+    int           cursor_tex_w, cursor_tex_h;
+    int           cursor_hot_x, cursor_hot_y;
+    int           cursor_ppp_x100;
     int           system_cursor_hidden;
 
     char          last_ip[128];
@@ -681,6 +686,7 @@ void tb_disp_destroy(struct tb_display *d) {
         d->system_cursor_hidden = 0;
     }
     tb_disp_destroy_status_texture(d);
+    if (d->cursor_tex) SDL_DestroyTexture(d->cursor_tex);
     if (d->tex) SDL_DestroyTexture(d->tex);
     if (d->ren) SDL_DestroyRenderer(d->ren);
     if (d->win) SDL_DestroyWindow(d->win);
@@ -795,6 +801,20 @@ static void tb_disp_draw_cursor(struct tb_display *d) {
     const double sy = (double)out_h / (double)d->cursor_source_h;
     const int x = (int)((double)d->cursor_x * sx);
     const int y = (int)((double)d->cursor_y * sy);
+
+    if (d->cursor_tex) {
+        /* The image is in the sender's pixels; scale it the way the desktop
+         * around it is scaled, so it keeps the size it has on the Mac. */
+        const double points_per_pixel = 100.0 / (double)d->cursor_ppp_x100;
+        const SDL_Rect dst = {
+            x - (int)((double)d->cursor_hot_x * points_per_pixel * sx + 0.5),
+            y - (int)((double)d->cursor_hot_y * points_per_pixel * sy + 0.5),
+            (int)((double)d->cursor_tex_w * points_per_pixel * sx + 0.5),
+            (int)((double)d->cursor_tex_h * points_per_pixel * sy + 0.5),
+        };
+        SDL_RenderCopy(d->ren, d->cursor_tex, NULL, &dst);
+        return;
+    }
     const int size = d->cursor_large
         ? (out_w >= 5000 ? 58 : 44)
         : (out_w >= 5000 ? 32 : 24);
@@ -1174,20 +1194,21 @@ static void tb_disp_render_current(struct tb_display *d) {
     d->cursor_dirty = 0;
 }
 
-void tb_disp_render_nv12(struct tb_display *d,
+int tb_disp_render_nv12(struct tb_display *d,
                          const uint8_t *y, int y_stride,
                          const uint8_t *uv, int uv_stride,
                          int w, int h) {
-    if (tb_disp_ensure_texture(d, w, h) < 0) return;
+    if (tb_disp_ensure_texture(d, w, h) < 0) return 0;
     tb_disp_set_connection_state(d, 1);
 
     if (SDL_UpdateNVTexture(d->tex, NULL,
                             y,  y_stride,
                             uv, uv_stride) < 0) {
         fprintf(stderr, "[disp] UpdateNVTexture: %s\n", SDL_GetError());
-        return;
+        return 0;
     }
     tb_disp_render_current(d);
+    return 1;
 }
 
 void tb_disp_set_cursor(struct tb_display *d,
@@ -1208,10 +1229,43 @@ void tb_disp_set_cursor(struct tb_display *d,
     d->cursor_dirty = 1;
 }
 
-void tb_disp_present_cursor(struct tb_display *d) {
+void tb_disp_set_cursor_image(struct tb_display *d,
+                              const uint8_t *rgba,
+                              int w, int h,
+                              int hot_x, int hot_y,
+                              int pixels_per_point_x100) {
+    if (!d || !d->ren) return;
+    if (!rgba || w <= 0 || h <= 0 || pixels_per_point_x100 <= 0) {
+        if (d->cursor_tex) SDL_DestroyTexture(d->cursor_tex);
+        d->cursor_tex = NULL;
+        d->cursor_dirty = 1;
+        return;
+    }
+    if (!d->cursor_tex || d->cursor_tex_w != w || d->cursor_tex_h != h) {
+        if (d->cursor_tex) SDL_DestroyTexture(d->cursor_tex);
+        d->cursor_tex = SDL_CreateTexture(d->ren, SDL_PIXELFORMAT_RGBA32,
+                                          SDL_TEXTUREACCESS_STATIC, w, h);
+        if (!d->cursor_tex) {
+            fprintf(stderr, "[disp] CreateTexture(cursor): %s\n", SDL_GetError());
+            return;
+        }
+        SDL_SetTextureBlendMode(d->cursor_tex, SDL_BLENDMODE_BLEND);
+        d->cursor_tex_w = w;
+        d->cursor_tex_h = h;
+    }
+    SDL_UpdateTexture(d->cursor_tex, NULL, rgba, w * 4);
+    d->cursor_hot_x = hot_x;
+    d->cursor_hot_y = hot_y;
+    d->cursor_ppp_x100 = pixels_per_point_x100;
+    d->cursor_dirty = 1;
+}
+
+int tb_disp_present_cursor(struct tb_display *d) {
     if (d && d->cursor_dirty && d->is_connected && d->tex) {
         tb_disp_render_current(d);
+        return 1;
     }
+    return 0;
 }
 
 unsigned int tb_disp_poll_actions(struct tb_display *d) {

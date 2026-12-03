@@ -211,7 +211,7 @@ private struct UninstallerView: View {
                 }
             } else {
                 Text(
-                    "Removes iDisplay, iDisplay Speakers audio device, login item, logs and Screen Recording entry."
+                    "Removes iDisplay, iDisplay Audio device, login item, logs and Screen Recording entry."
                 )
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)

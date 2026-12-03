@@ -13,26 +13,6 @@ public enum IDisplayDisplayIdentity {
     }
 }
 
-/// How the receiver's screen joins the Mac's desktop.
-public enum IDisplayDisplayMode: String, Codable, CaseIterable, Sendable {
-    /// The receiver is an additional display next to the Mac's own screens.
-    case extended
-    /// The Mac's own screen mirrors a virtual display shaped like the
-    /// receiver, so the desktop takes the receiver's exact shape and the
-    /// receiver shows it without bands.
-    case mirror
-}
-
-/// Where an extended receiver sits relative to the Mac's main display.
-public enum IDisplayDisplayPosition: String, Codable, CaseIterable, Sendable {
-    /// Leave the arrangement macOS remembers from System Settings > Displays.
-    case system
-    case right
-    case left
-    case above
-    case below
-}
-
 /// Video codec for receivers that decode a compressed stream (a Mac running
 /// the iDisplay Receiver). The Linux 5K appliance always gets 4:2:2 frames.
 public enum IDisplayCodecPreference: String, Codable, CaseIterable, Sendable {
@@ -45,34 +25,25 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
     /// Start/Stop from the menu bar. When false the helper ends any session,
     /// removes the virtual display and waits.
     public var streamingEnabled: Bool
-    public var displayMode: IDisplayDisplayMode
-    public var position: IDisplayDisplayPosition
     /// Allow a Mac receiver that is reachable only over Wi-Fi. Cables are
     /// always preferred when both are available.
     public var allowWiFi: Bool
     public var codec: IDisplayCodecPreference
-    public var macReceiverSpeakerAudioEnabled: Bool
     public var macReceiverKeyboardEnabled: Bool
     /// Keep the Mac from idle-sleeping while a session streams.
     public var keepAwake: Bool
 
     public init(
         streamingEnabled: Bool = true,
-        displayMode: IDisplayDisplayMode = .extended,
-        position: IDisplayDisplayPosition = .system,
         allowWiFi: Bool = false,
         codec: IDisplayCodecPreference = .automatic,
         keepAwake: Bool = true,
-        macReceiverSpeakerAudioEnabled: Bool = true,
         macReceiverKeyboardEnabled: Bool = false
     ) {
         self.streamingEnabled = streamingEnabled
-        self.displayMode = displayMode
-        self.position = position
         self.allowWiFi = allowWiFi
         self.codec = codec
         self.keepAwake = keepAwake
-        self.macReceiverSpeakerAudioEnabled = macReceiverSpeakerAudioEnabled
         self.macReceiverKeyboardEnabled = macReceiverKeyboardEnabled
     }
 
@@ -83,19 +54,12 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         streamingEnabled = (try? container.decode(Bool.self, forKey: .streamingEnabled))
             ?? defaults.streamingEnabled
-        displayMode = (try? container.decode(IDisplayDisplayMode.self, forKey: .displayMode))
-            ?? defaults.displayMode
-        position = (try? container.decode(IDisplayDisplayPosition.self, forKey: .position))
-            ?? defaults.position
         allowWiFi = (try? container.decode(Bool.self, forKey: .allowWiFi))
             ?? defaults.allowWiFi
         codec = (try? container.decode(IDisplayCodecPreference.self, forKey: .codec))
             ?? defaults.codec
         keepAwake = (try? container.decode(Bool.self, forKey: .keepAwake))
             ?? defaults.keepAwake
-        macReceiverSpeakerAudioEnabled = (try? container.decode(
-            Bool.self, forKey: .macReceiverSpeakerAudioEnabled
-        )) ?? defaults.macReceiverSpeakerAudioEnabled
         macReceiverKeyboardEnabled = (try? container.decode(
             Bool.self, forKey: .macReceiverKeyboardEnabled
         )) ?? defaults.macReceiverKeyboardEnabled

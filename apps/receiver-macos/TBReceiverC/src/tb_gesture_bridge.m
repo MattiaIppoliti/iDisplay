@@ -217,6 +217,18 @@ int tb_receiver_app_is_active(void) {
     return NSApp.isActive ? 1 : 0;
 }
 
+int tb_media_key_from_event(const void *cg_event, int *key, int *down) {
+    @autoreleasepool {
+        NSEvent *event = [NSEvent eventWithCGEvent:(CGEventRef)cg_event];
+        /* Subtype 8 is NX_SUBTYPE_AUX_CONTROL_BUTTONS: the media keys. */
+        if (event.type != NSEventTypeSystemDefined || event.subtype != 8) return 0;
+        const NSInteger data1 = event.data1;
+        *key = (int)((data1 & 0xFFFF0000) >> 16);
+        *down = ((data1 & 0xFF00) >> 8) == 0xA;
+        return 1;
+    }
+}
+
 static tb_gesture_space_switch_callback g_callback = NULL;
 static void *g_context = NULL;
 static id g_swipe_monitor = nil;

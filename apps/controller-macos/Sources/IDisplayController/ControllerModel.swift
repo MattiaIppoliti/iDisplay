@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreAudio
 import CoreGraphics
 import Foundation
 import IDisplayShared
@@ -16,6 +17,9 @@ final class ControllerModel: ObservableObject {
     /// Accessibility access, which the external keyboard needs to type on this Mac.
     @Published private(set) var canPostEvents = false
     @Published private(set) var exportingDiagnostics = false
+    /// The receiver's display as macOS has it; nil without a session.
+    @Published private(set) var display: DisplayState?
+    @Published private(set) var audio = AudioState()
 
     let store: IDisplaySharedStore
     let logDirectory: URL
@@ -65,6 +69,10 @@ final class ControllerModel: ObservableObject {
         if settings != loaded { settings = loaded }
         if canCaptureScreen != capture { canCaptureScreen = capture }
         if canPostEvents != postEvents { canPostEvents = postEvents }
+        let nextDisplay = IDisplayNativeDisplay.displayID.map(DisplayState.init)
+        if display != nextDisplay { display = nextDisplay }
+        let nextAudio = AudioState.current()
+        if audio != nextAudio { audio = nextAudio }
     }
 
     var isStreaming: Bool {
@@ -111,6 +119,57 @@ final class ControllerModel: ObservableObject {
     /// The keyboard is on but macOS has not allowed it to type yet.
     var keyboardNeedsAccess: Bool {
         settings.macReceiverKeyboardEnabled && !canPostEvents
+    }
+
+    // MARK: macOS display and sound settings
+
+    // These write the same state as System Settings > Displays and > Sound;
+    // iDisplay stores none of it.
+
+    func setMirrored(_ mirrored: Bool) {
+        guard let id = display?.id else { return }
+        if !IDisplayNativeDisplay.setMirrored(mirrored, id) {
+            log("could not turn mirroring \(mirrored ? "on" : "off")")
+        }
+        refresh()
+    }
+
+    func place(_ side: IDisplayDisplaySide) {
+        guard let id = display?.id else { return }
+        if display?.mirrored == true { IDisplayNativeDisplay.setMirrored(false, id) }
+        if !IDisplayNativeDisplay.place(side, id) {
+            log("could not move the display \(side.rawValue)")
+        }
+        refresh()
+    }
+
+    func setResolution(_ resolution: IDisplayResolution) {
+        guard let id = display?.id else { return }
+        if !IDisplayNativeDisplay.setResolution(resolution, id) {
+            log("could not set \(resolution.label)")
+        }
+        refresh()
+    }
+
+    func setDefaultAudio(_ device: AudioObjectID, _ direction: IDisplayAudioDevices.Direction) {
+        if !IDisplayAudioDevices.setDefault(device, direction) {
+            log("could not change the default audio device")
+        }
+        refresh()
+    }
+
+    func openDisplaySettings() {
+        openSettingsPane("com.apple.Displays-Settings.extension")
+    }
+
+    func openSoundSettings() {
+        openSettingsPane("com.apple.Sound-Settings.extension")
+    }
+
+    private func openSettingsPane(_ id: String) {
+        if let url = URL(string: "x-apple.systempreferences:\(id)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: Actions
@@ -189,7 +248,6 @@ final class ControllerModel: ObservableObject {
             log("could not make display \(target) main (\(result.rawValue))")
             return
         }
-        if unmirroring { update { $0.displayMode = .extended } }
         log("made display \(target) main")
     }
 
@@ -268,5 +326,41 @@ final class ControllerModel: ObservableObject {
 
     static var version: String? {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+}
+
+/// The receiver's display, read from macOS.
+struct DisplayState: Equatable {
+    let id: CGDirectDisplayID
+    let mirrored: Bool
+    /// The main display's edge it touches; nil when mirrored or placed
+    /// elsewhere by a drag in Displays settings.
+    let side: IDisplayDisplaySide?
+    let resolution: IDisplayResolution?
+    let resolutions: [IDisplayResolution]
+
+    init(_ id: CGDirectDisplayID) {
+        self.id = id
+        mirrored = IDisplayNativeDisplay.isMirrored(id)
+        side = IDisplayNativeDisplay.side(of: id)
+        resolution = IDisplayNativeDisplay.currentResolution(id)
+        resolutions = IDisplayNativeDisplay.resolutions(id)
+    }
+}
+
+/// The Mac's sound devices and defaults, as Sound settings shows them.
+struct AudioState: Equatable {
+    var outputs: [IDisplayAudioDevice] = []
+    var inputs: [IDisplayAudioDevice] = []
+    var output: AudioObjectID?
+    var input: AudioObjectID?
+
+    static func current() -> AudioState {
+        AudioState(
+            outputs: IDisplayAudioDevices.devices(.output),
+            inputs: IDisplayAudioDevices.devices(.input),
+            output: IDisplayAudioDevices.defaultDevice(.output),
+            input: IDisplayAudioDevices.defaultDevice(.input)
+        )
     }
 }

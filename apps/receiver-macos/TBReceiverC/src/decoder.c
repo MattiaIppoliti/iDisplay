@@ -267,6 +267,8 @@ static int open_decoder(struct tb_decoder *d) {
     av_frame_unref(d->nv12_frame);
     d->ctx = avcodec_alloc_context3(d->codec);
     if (!d->ctx) return -1;
+    d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    d->ctx->thread_type = FF_THREAD_SLICE;
 
     if (d->hw_pix_fmt != AV_PIX_FMT_NONE) {
         if (!d->hw_dev) {
@@ -363,7 +365,7 @@ static int avcc_to_annexb(struct tb_decoder *d,
     return 0;
 }
 
-int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
+int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len, int64_t stamp) {
     if (!d->opened) return -1;
 
     uint8_t *anb = NULL;
@@ -372,6 +374,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
 
     d->pkt->data = anb;
     d->pkt->size = (int)anb_len;
+    d->pkt->pts = stamp;
 
     int r = avcodec_send_packet(d->ctx, d->pkt);
     if (r < 0 && r != AVERROR(EAGAIN)) {
@@ -395,7 +398,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
             if (d->pixbuf_cb) {
                 /* Hand the decoded surface to the caller, which decides when
                  * (and whether) to upload it. */
-                d->pixbuf_cb((void *)pb, d->ud);
+                d->pixbuf_cb((void *)pb, d->hw_frame->pts, d->ud);
                 av_frame_unref(d->hw_frame);
                 continue;
             }
@@ -406,7 +409,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
                 size_t   uvs =            CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
                 int      w   = (int)CVPixelBufferGetWidth(pb);
                 int      h   = (int)CVPixelBufferGetHeight(pb);
-                d->cb(y, (int)ys, uv, (int)uvs, w, h, d->ud);
+                d->cb(y, (int)ys, uv, (int)uvs, w, h, d->hw_frame->pts, d->ud);
                 CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
             }
             av_frame_unref(d->hw_frame);
@@ -429,7 +432,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
         if (out->format == AV_PIX_FMT_NV12) {
             d->cb(out->data[0], out->linesize[0],
                   out->data[1], out->linesize[1],
-                  out->width,   out->height, d->ud);
+                  out->width,   out->height, d->hw_frame->pts, d->ud);
         } else {
             d->sws = sws_getCachedContext(d->sws,
                                           out->width, out->height, (enum AVPixelFormat)out->format,
@@ -450,7 +453,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len) {
             } else {
                 d->cb(nv12->data[0], nv12->linesize[0],
                       nv12->data[1], nv12->linesize[1],
-                      nv12->width, nv12->height, d->ud);
+                      nv12->width, nv12->height, d->hw_frame->pts, d->ud);
             }
         }
         av_frame_unref(d->sw_frame);

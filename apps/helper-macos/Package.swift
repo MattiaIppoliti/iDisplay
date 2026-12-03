@@ -16,6 +16,7 @@ let package = Package(
         .package(path: "../shared-macos")
     ],
     targets: [
+        .target(name: "IDisplayWire"),
         .target(
             name: "CGVirtualDisplayPrivate",
             path: "Sources/CGVirtualDisplayPrivate",
@@ -27,7 +28,7 @@ let package = Package(
         ),
         .target(
             name: "IDisplayCapture",
-            dependencies: ["CGVirtualDisplayPrivate"],
+            dependencies: ["CGVirtualDisplayPrivate", "IDisplayWire"],
             path: "Sources/IDisplayCapture",
             linkerSettings: [
                 .linkedFramework("CoreGraphics"),
@@ -40,7 +41,7 @@ let package = Package(
         .executableTarget(
             name: "IDisplayHelper",
             dependencies: [
-                "IDisplayCapture",
+                "IDisplayCapture", "IDisplayWire",
                 .product(name: "IDisplayShared", package: "shared-macos")
             ],
             path: "Sources/IDisplayHelper",

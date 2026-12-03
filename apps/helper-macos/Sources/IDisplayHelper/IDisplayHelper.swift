@@ -472,8 +472,6 @@ private func runSession(
     sleepWatch: HelperSleepWatch
 ) async throws {
     var settings = initialSettings
-    // Mirror mode: the Mac's own screen mirrors the 5K virtual display, so
-    // the desktop becomes 16:9 and reaches the iMac without bands.
     status.update(IDisplaySessionStatus(
         state: .connecting,
         message: "Connecting to the iMac",
@@ -494,7 +492,7 @@ private func runSession(
     }
     let display = try await displayController.displayForSession()
     let captureDisplayID = display.displayID
-    let displaySession = try HelperDisplaySession(displayID: captureDisplayID, width: 2560, height: 1440, settings: settings)
+    let displaySession = HelperDisplaySession(displayID: captureDisplayID, settings: settings)
     defer { displaySession.finish() }
 
 
@@ -504,7 +502,7 @@ private func runSession(
     } catch {
         audioRelay = nil
         fputs(
-            "iDisplay Helper: iDisplay Speakers unavailable: \(error)\n",
+            "iDisplay Helper: iDisplay Audio unavailable: \(error)\n",
             stderr
         )
     }
@@ -601,12 +599,7 @@ private func runSession(
                 sessionEndReason = "stopped from the menu bar"
                 break
             }
-            if latest.displayMode != settings.displayMode {
-                stopReason = .restarting
-                sessionEndReason = "display mode changed; restarting session"
-                break
-            }
-            displaySession.apply(latest, previous: settings)
+            displaySession.apply(latest)
             settings = latest
         }
         if Date().timeIntervalSince(lastReport) >= 1 {
@@ -720,7 +713,6 @@ private func selfTest(_ options: Options) -> Bool {
           MacReceiverDiscovery.selfTest(),
           MacReceiverStreamPlan.selfTest(),
           MacReceiverWire.keyboardSelfTest(),
-          HelperDisplayArrangement.selfTest(),
           MacReceiverQualityLadder.selfTest(),
           options.selfTest
     else {

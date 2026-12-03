@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IDisplayShared
+import IDisplayWire
 import Network
 
 // Discovery of Macs running the iDisplay Receiver (apps/receiver-macos).
@@ -9,7 +10,8 @@ import Network
 // the TXT record: tbIP, usbIP, ethernetIP, wifiIP, netIP and ip.
 
 let macReceiverServiceType = "_idisplay-rx._tcp"
-let macReceiverPort: UInt16 = 59321
+
+let macReceiverPort = UInt16(TB_PORT)
 
 struct MacReceiverEndpoint: Equatable, Sendable {
     let host: String

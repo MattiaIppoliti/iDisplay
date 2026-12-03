@@ -378,32 +378,34 @@ private struct SettingsTab: View {
     @ObservedObject var model: ControllerModel
 
     var body: some View {
-        let settings = model.settings
 
         VStack(spacing: 8) {
-            PanelRow(symbol: "rectangle.on.rectangle", tint: Color(hex: 0x3E8BFF), title: "Mode") {
-                Picker("", selection: binding(\.displayMode)) {
-                    Text("Extended").tag(IDisplayDisplayMode.extended)
-                    Text("Mirror").tag(IDisplayDisplayMode.mirror)
+            if let display = model.display {
+                PanelRow(symbol: "rectangle.on.rectangle", tint: Color(hex: 0x3E8BFF), title: "Mode") {
+                    Picker("", selection: Binding(
+                        get: { display.mirrored },
+                        set: { model.setMirrored($0) }
+                    )) {
+                        Text("Extended").tag(false)
+                        Text("Mirror").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 150)
-            }
-            PanelRow(symbol: "arrow.left.and.right", tint: Color(hex: 0x1FB89A), title: "Position") {
-                Picker("", selection: binding(\.position)) {
-                    Text("System").tag(IDisplayDisplayPosition.system)
-                    Text("Left").tag(IDisplayDisplayPosition.left)
-                    Text("Right").tag(IDisplayDisplayPosition.right)
-                    Text("Above").tag(IDisplayDisplayPosition.above)
-                    Text("Below").tag(IDisplayDisplayPosition.below)
+                PanelRow(symbol: "arrow.left.and.right", tint: Color(hex: 0x1FB89A), title: "Position") {
+                    Menu(display.side.map { $0.rawValue.capitalized } ?? "Custom") {
+                        ForEach(IDisplayDisplaySide.allCases, id: \.self) { side in
+                            Button(side.rawValue.capitalized) { model.place(side) }
+                        }
+                        Divider()
+                        Button("Arrange in Displays…") { model.openDisplaySettings() }
+                    }
+                    .fixedSize()
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize()
+                .disabled(display.mirrored)
+                .opacity(display.mirrored ? 0.45 : 1)
             }
-            .disabled(settings.displayMode != .extended)
-            .opacity(settings.displayMode == .extended ? 1 : 0.45)
             PanelRow(symbol: "film", tint: Color(hex: 0xF0782A), title: "Codec") {
                 Picker("", selection: binding(\.codec)) {
                     Text("Auto").tag(IDisplayCodecPreference.automatic)
@@ -414,10 +416,15 @@ private struct SettingsTab: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            PanelRow(symbol: "speaker.wave.2.fill", tint: Color(hex: 0x7C5CFF), title: "Mac receiver audio") {
-                Toggle("", isOn: binding(\.macReceiverSpeakerAudioEnabled))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
+            PanelRow(symbol: "speaker.wave.2.fill", tint: Color(hex: 0x7C5CFF), title: "Output") {
+                AudioPicker(devices: model.audio.outputs, selected: model.audio.output) {
+                    model.setDefaultAudio($0, .output)
+                }
+            }
+            PanelRow(symbol: "mic.fill", tint: Color(hex: 0xE0457B), title: "Input") {
+                AudioPicker(devices: model.audio.inputs, selected: model.audio.input) {
+                    model.setDefaultAudio($0, .input)
+                }
             }
             PanelRow(symbol: "keyboard", tint: Color(hex: 0x6E7A8A), title: "External keyboard") {
                 Toggle("", isOn: Binding(

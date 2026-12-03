@@ -36,15 +36,18 @@
 #define EGL_BUFFER_AGE_EXT 0x313D
 #endif
 
-#define DEFAULT_BIND "[::]:59202"
-#define FRAME_HEADER_SIZE 64u
-#define FRAME_MAGIC_V2 "IDS5K002"
-#define CURSOR_MAGIC "IDSCUR01"
-#define STOP_MAGIC "IDSEND01"
+#include "../../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h"
+#define IDS_STRINGIFY_(v) #v
+#define IDS_STRINGIFY(v) IDS_STRINGIFY_(v)
+#define DEFAULT_BIND "[::]:" IDS_STRINGIFY(IDS_VIDEO_PORT)
+#define FRAME_HEADER_SIZE IDS_FRAME_HEADER_SIZE
+#define FRAME_MAGIC_V2 IDS_FRAME_MAGIC
+#define CURSOR_MAGIC IDS_CURSOR_MAGIC
+#define STOP_MAGIC IDS_STOP_MAGIC
 #define FRAME_FOURCC_YUVF 0x79757666u
 #define FRAME_YUV422_STRIDE 10240u
 #define FRAME_YUV422_BYTES 29491200u
-#define FRAME_RECT_DESCRIPTOR_SIZE 16u
+#define FRAME_RECT_DESCRIPTOR_SIZE IDS_RECT_SIZE
 #define FRAME_MAX_RECTS 64u
 #define FRAME_MAILBOX_SLOTS 3u
 #define DAMAGE_HISTORY_SLOTS 8u
@@ -2282,7 +2285,7 @@ int main(int argc, char **argv)
     }
 
     if (run_self_test) {
-        return self_test();
+        return self_test() || idisplay_audio_self_test();
     }
 
     struct sigaction action = {
@@ -2372,6 +2375,9 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    /* Identify a capable receiver before allocating the 5K mailbox and modesetting. */
+    if (send(client_fd, IDS_CAP_MAGIC, 8, MSG_NOSIGNAL) != 8) goto cleanup;
+
     int receive_buffer_bytes = 0;
     socklen_t receive_buffer_length = sizeof(receive_buffer_bytes);
     if (getsockopt(client_fd, SOL_SOCKET, SO_RCVBUF,
@@ -2393,10 +2399,10 @@ int main(int argc, char **argv)
     frame_mailbox_initialized = true;
     frame_mailbox.cursor = &cursor;
     frame_mailbox.crtc_id = target.crtc_id;
-    char capabilities[] = "IDSCAP010";
+    char cursor_flag = '0';
     if (idisplay_overlay_present(&startup, drm_fd, &target, NULL)
-        && idisplay_cursor_init(&cursor, drm_fd, target.crtc_id)) capabilities[8] = '1';
-    (void)send(client_fd, capabilities, sizeof(capabilities) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        && idisplay_cursor_init(&cursor, drm_fd, target.crtc_id)) cursor_flag = '1';
+    if (send(client_fd, &cursor_flag, 1, MSG_NOSIGNAL) != 1) goto cleanup;
 
 
     const int thread_result =

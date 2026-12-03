@@ -14,7 +14,7 @@
  */
 typedef void (*tb_frame_cb)(const uint8_t *y, int y_stride,
                             const uint8_t *uv, int uv_stride,
-                            int width, int height, void *ud);
+                            int width, int height, int64_t stamp, void *ud);
 
 /* Optional hardware-frame callback (macOS VideoToolbox only).
  * Receives the decoded CVPixelBufferRef (passed as void*) instead of mapped
@@ -22,7 +22,7 @@ typedef void (*tb_frame_cb)(const uint8_t *y, int y_stride,
  * call; a callee that keeps it must CVPixelBufferRetain() it. Lets the caller
  * decode every frame (the reference chain must stay intact) but upload and
  * present only the newest one when it is running behind. */
-typedef void (*tb_pixbuf_cb)(void *cv_pixel_buffer, void *ud);
+typedef void (*tb_pixbuf_cb)(void *cv_pixel_buffer, int64_t stamp, void *ud);
 
 struct tb_decoder;
 
@@ -45,6 +45,6 @@ int  tb_dec_set_param_sets(struct tb_decoder *d, const uint8_t *payload, size_t 
 
 /* Feed one AVCC-formatted frame (4-byte length prefixed NAL units).
  * Converts to Annex B and dispatches to FFmpeg. */
-int  tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len);
+int  tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len, int64_t stamp);
 
 #endif

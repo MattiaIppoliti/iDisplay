@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-pub const DEFAULT_CONTROL_BIND: &str = "[::]:59203";
+pub const DEFAULT_CONTROL_BIND: &str = concat!("[::]:", env!("IDS_CONTROL_PORT"));
 pub const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight/acpi_video0";
 pub const BACKLIGHT_CLASS_ROOT: &str = "/sys/class/backlight";
 
