@@ -33,7 +33,7 @@ final class CameraActivation: NSObject, OSSystemExtensionRequestDelegate {
             report("Restart to enable iDisplay Camera", detail: "macOS will finish activating the camera extension after restarting.")
         } else {
             report("iDisplay Camera is available",
-                   detail: "Connect over Thunderbolt, enable Share Camera in the Receiver menu, and choose iDisplay Camera in your video app.")
+                   detail: "Connect over Thunderbolt and select iDisplay Camera in your video app. macOS on the iMac may ask for camera access the first time.")
         }
     }
 

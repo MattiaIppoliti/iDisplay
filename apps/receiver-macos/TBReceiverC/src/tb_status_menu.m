@@ -2,18 +2,23 @@
 
 #include "tb_status_menu.h"
 
+static NSString *const ShareCameraPreference = @"ShareCamera";
+
 @interface TBStatusMenu : NSObject
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic) enum tb_status_action pendingAction;
 @property(nonatomic) BOOL sharesKeyboard;
 @property(nonatomic, strong) NSMenuItem *keyboardItem;
 @property(nonatomic, strong) NSMenuItem *cameraItem;
+@property(nonatomic) BOOL cameraAvailable;
 @end
 
 @implementation TBStatusMenu
 
 - (void)toggleCameraSharing:(NSMenuItem *)sender {
-    sender.state = sender.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+    BOOL enabled = sender.state != NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:ShareCameraPreference];
+    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)toggleKeyboardSharing:(NSMenuItem *)sender {
@@ -75,10 +80,13 @@ void tb_status_menu_start(void) {
                                                   action:@selector(toggleCameraSharing:)
                                            keyEquivalent:@""];
     camera.target = statusMenu;
-    camera.enabled = NO;
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{ShareCameraPreference: @YES}];
+    camera.state = [NSUserDefaults.standardUserDefaults boolForKey:ShareCameraPreference]
+        ? NSControlStateValueOn : NSControlStateValueOff;
     statusMenu.cameraItem = camera;
     statusMenu.item.menu.autoenablesItems = NO;
     [statusMenu.item.menu addItem:camera];
+    tb_status_menu_set_camera_available(0);
     [statusMenu.item.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About iDisplay Receiver"
                                                   action:@selector(showAbout:)
@@ -104,12 +112,14 @@ int tb_status_menu_shares_keyboard(void) {
 }
 
 int tb_status_menu_shares_camera(void) {
-    return statusMenu.cameraItem.state == NSControlStateValueOn;
+    return statusMenu.cameraAvailable && statusMenu.cameraItem.state == NSControlStateValueOn;
 }
 
 void tb_status_menu_set_camera_available(int available) {
-    statusMenu.cameraItem.enabled = available != 0;
-    if (!available) statusMenu.cameraItem.state = NSControlStateValueOff;
+    statusMenu.cameraAvailable = available != 0;
+    statusMenu.cameraItem.toolTip = available
+        ? @"Allow the connected Mac to use this camera when a video app requests it."
+        : @"Camera sharing requires a direct Thunderbolt connection.";
 }
 
 void tb_status_menu_set_shares_keyboard(int enabled) {

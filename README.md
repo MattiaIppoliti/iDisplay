@@ -396,10 +396,12 @@ uses the macOS audio devices.
 The camera-enabled sender adds **iDisplay Camera** to the macOS camera list.
 Connect the two Macs directly by Thunderbolt and start iDisplay. On the sending
 Mac, go to **Audio & Input** and click **Enable** next to iDisplay Camera. Approve
-the camera extension in macOS, then turn on **Share Camera** in the Receiver’s
-menu on the iMac and grant camera access on the iMac. Select **iDisplay Camera**
-in your video app. Sharing stops when the app stops using the camera or when
-iDisplay disconnects. The Receiver clears its consent on disconnect.
+the camera extension in macOS and select **iDisplay Camera** in your video app.
+The Receiver asks macOS for camera access on the iMac the first time a video app
+requests it. **Share Camera** is on by default for direct Thunderbolt sessions
+and can be turned off in the Receiver menu. That choice persists across
+connections. Capture stops when the video app stops using the camera or when
+iDisplay disconnects.
 
 To build the camera-enabled sender, run `scripts/build-camera-macos` with
 `CODESIGN_IDENTITY`, `CAMERA_APP_PROFILE`, and `CAMERA_EXTENSION_PROFILE` set.

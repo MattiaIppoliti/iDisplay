@@ -31,7 +31,7 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>iDisplay Receiver sends this Mac's microphone to the Mac you extend, when you turn on its speakers and microphone in iDisplay.</string>
     <key>NSCameraUsageDescription</key>
-    <string>iDisplay Receiver shares this Mac’s camera with the connected Mac after you enable Share Camera.</string>
+    <string>iDisplay Receiver shares this Mac’s camera over Thunderbolt when a video app on the connected Mac requests it. Turn off Share Camera in the Receiver menu to disable sharing.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>iDisplay Receiver advertises itself on the local network and over Thunderbolt so the Mac sending the display can find it.</string>
 </dict>
