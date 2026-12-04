@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #include "input_queue.h"
+#include "tb_receiver_window.h"
 
 struct tb_display;
 
@@ -71,14 +72,6 @@ int          tb_disp_pop_input_event(struct tb_display *d, struct tb_input_event
 int  tb_disp_get_info(struct tb_display *d, struct tb_display_info *info);
 
 /* Render a simple launcher/status UI before the video stream starts. */
-void tb_disp_render_status(struct tb_display *d,
-                           const char *ip,
-                           const char *status,
-                           const char *sender,
-                           const char *panel,
-                           const char *mode,
-                           const char *language,
-                           const char *permissions,
-                           int connecting);
+void tb_disp_render_status(struct tb_display *d, const struct tb_receiver_status *status);
 
 #endif

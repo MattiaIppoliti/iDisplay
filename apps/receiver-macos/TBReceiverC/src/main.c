@@ -1679,8 +1679,17 @@ int main(int argc, char **argv) {
         }
 
         if (!a.session.have_video_frame) {
-            tb_disp_render_status(a.disp, a.display_host, a.status_text, a.sender_text, a.panel_text,
-                                  a.mode_text, a.language_text, a.permissions_text, a.session.started);
+            const struct tb_receiver_status status = {
+                .address = a.display_host,
+                .status = a.status_text,
+                .sender = a.sender_text,
+                .panel = a.panel_text,
+                .mode = a.mode_text,
+                .language = a.language_text,
+                .permissions = a.permissions_text,
+                .connecting = a.session.started,
+            };
+            tb_disp_render_status(a.disp, &status);
         }
 
         tb_receiver_update_keyboard_capture(&a);

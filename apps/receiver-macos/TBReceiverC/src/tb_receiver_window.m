@@ -29,6 +29,44 @@ static NSString *string(const char *value) {
     return value && *value ? [NSString stringWithUTF8String:value] ?: @"—" : @"—";
 }
 
+/* One tb_receiver_status, copied so the window can keep it between calls. */
+@interface TBReceiverStatusText : NSObject
+@property(nonatomic, readonly) NSString *address, *status, *sender, *panel, *mode, *language, *permissions;
+@property(nonatomic, readonly) BOOL connecting;
+- (instancetype)initWithStatus:(const struct tb_receiver_status *)status;
+/* YES when drawing `other` would put the same window on screen. */
+- (BOOL)shows:(TBReceiverStatusText *)other;
+@end
+
+@implementation TBReceiverStatusText
+
+- (instancetype)initWithStatus:(const struct tb_receiver_status *)status {
+    if ((self = [super init])) {
+        _address = string(status->address);
+        _status = string(status->status);
+        _sender = string(status->sender);
+        _panel = string(status->panel);
+        _mode = string(status->mode);
+        _language = string(status->language);
+        _permissions = string(status->permissions);
+        _connecting = status->connecting != 0;
+    }
+    return self;
+}
+
+- (BOOL)shows:(TBReceiverStatusText *)other {
+    return self.connecting == other.connecting
+        && [self.address isEqualToString:other.address]
+        && [self.status isEqualToString:other.status]
+        && [self.sender isEqualToString:other.sender]
+        && [self.panel isEqualToString:other.panel]
+        && [self.mode isEqualToString:other.mode]
+        && [self.language isEqualToString:other.language]
+        && [self.permissions isEqualToString:other.permissions];
+}
+
+@end
+
 static NSTextField *label(NSString *text, CGFloat size, NSFontWeight weight, CGFloat opacity) {
     NSTextField *field = [NSTextField labelWithString:text];
     field.font = [NSFont systemFontOfSize:size weight:weight];
@@ -110,8 +148,7 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
 
 @interface TBReceiverWindow : NSWindowController <NSWindowDelegate>
 @property(nonatomic) TBReceiverPage page;
-@property(nonatomic) BOOL connecting;
-@property(nonatomic, copy) NSArray<NSString *> *values;
+@property(nonatomic, strong) TBReceiverStatusText *text;
 @end
 
 @implementation TBReceiverWindow
@@ -137,7 +174,7 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
         window.delegate = self;
         window.backgroundColor = color(0x120848);
         [window center];
-        self.values = @[];
+        self.text = [[TBReceiverStatusText alloc] initWithStatus:&(struct tb_receiver_status){0}];
         [self redraw];
     }
     return self;
@@ -171,10 +208,6 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
 - (IBAction)cancelOperation:(id)sender {
     (void)sender;
     tb_status_menu_set_action(TB_STATUS_QUIT);
-}
-
-- (NSString *)valueAt:(NSUInteger)index {
-    return index < self.values.count ? self.values[index] : @"—";
 }
 
 - (void)centeredLabel:(NSString *)title size:(CGFloat)size weight:(NSFontWeight)weight
@@ -299,7 +332,8 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
         [view addSubview:button];
     }
 
-    NSString *status = self.connecting ? localized("receiver.splash.connecting") : [self valueAt:1];
+    BOOL connecting = self.text.connecting;
+    NSString *status = connecting ? localized("receiver.splash.connecting") : self.text.status;
     NSTextField *statusLabel = label(status, 12.5, NSFontWeightMedium, 0.78);
     CGFloat statusWidth = MIN(sidebarWidth - 80, statusLabel.intrinsicContentSize.width + 12);
     statusLabel.toolTip = status;
@@ -312,7 +346,7 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
     NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14, 13, 8, 8)];
     dot.wantsLayer = YES;
     dot.layer.cornerRadius = 4;
-    dot.layer.backgroundColor = self.connecting ? color(0xFFC24A).CGColor :
+    dot.layer.backgroundColor = connecting ? color(0xFFC24A).CGColor :
         [NSColor.whiteColor colorWithAlphaComponent:0.45].CGColor;
     [pill addSubview:dot];
     statusLabel.frame = NSMakeRect(30, (34 - statusLabel.intrinsicContentSize.height) / 2,
@@ -325,10 +359,10 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
         TBReceiverMonitor *monitor = [[TBReceiverMonitor alloc]
             initWithFrame:NSMakeRect(cx - 165, monitorBase, 330, 290)];
         [view addSubview:monitor];
-        [self centeredLabel:self.connecting ? localized("receiver.splash.connecting") :
+        [self centeredLabel:connecting ? localized("receiver.splash.connecting") :
                                               localized("receiver.dashboard.waiting")
                        size:43 weight:NSFontWeightMedium opacity:1 y:monitorBase - 75 inView:view];
-        [self centeredLabel:localized(self.connecting ? "receiver.splash.waiting_first_frame"
+        [self centeredLabel:localized(connecting ? "receiver.splash.waiting_first_frame"
                                                       : "receiver.dashboard.start_on_sender")
                        size:16 weight:NSFontWeightMedium opacity:0.74 y:monitorBase - 100 inView:view];
     } else {
@@ -337,7 +371,7 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
         if (self.page == TBReceiverPageConnection) {
             [self addRows:@[localized("receiver.ui.status"), localized("receiver.ui.sender"),
                             localized("receiver.dashboard.address"), localized("receiver.ui.display")]
-                   values:@[status, [self valueAt:2], [self valueAt:0], [self valueAt:3]]
+                   values:@[status, self.text.sender, self.text.address, self.text.panel]
                    height:height inView:view];
         } else if (self.page == TBReceiverPageInput) {
             NSButton *keyboard = [NSButton checkboxWithTitle:localized("receiver.dashboard.keyboard")
@@ -350,7 +384,7 @@ static void fillGradient(NSBezierPath *path, unsigned int top, unsigned int bott
         } else {
             [self addRows:@[localized("receiver.ui.stream_profile"), localized("receiver.ui.permissions"),
                             localized("receiver.ui.language"), localized("receiver.dashboard.version")]
-                   values:@[[self valueAt:4], [self valueAt:6], [self valueAt:5], @TB_RECEIVER_VERSION]
+                   values:@[self.text.mode, self.text.permissions, self.text.language, @TB_RECEIVER_VERSION]
                    height:height inView:view];
             NSButton *language = [NSButton buttonWithTitle:localized("receiver.dashboard.change_language")
                                                      target:self action:@selector(cycleLanguage:)];
@@ -383,16 +417,12 @@ void tb_receiver_window_stop(void) {
     receiver = nil;
 }
 
-void tb_receiver_window_update(const char *ip, const char *status, const char *sender,
-                               const char *panel, const char *mode, const char *language,
-                               const char *permissions, int connecting) {
+void tb_receiver_window_update(const struct tb_receiver_status *status) {
     @autoreleasepool {
         if (!receiver) receiver = [TBReceiverWindow new];
-        NSArray<NSString *> *values = @[string(ip), string(status), string(sender), string(panel),
-                                        string(mode), string(language), string(permissions)];
-        if (receiver.connecting == (BOOL)connecting && [receiver.values isEqualToArray:values]) return;
-        receiver.values = values;
-        receiver.connecting = connecting != 0;
+        TBReceiverStatusText *text = [[TBReceiverStatusText alloc] initWithStatus:status];
+        if ([receiver.text shows:text]) return;
+        receiver.text = text;
         [receiver redraw];
     }
 }

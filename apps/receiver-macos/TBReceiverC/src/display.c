@@ -1061,17 +1061,9 @@ int tb_disp_window_on_active_space(struct tb_display *d) {
     return tb_window_on_active_space();
 }
 
-void tb_disp_render_status(struct tb_display *d,
-                           const char *ip,
-                           const char *status,
-                           const char *sender,
-                           const char *panel,
-                           const char *mode,
-                           const char *language,
-                           const char *permissions,
-                           int connecting) {
+void tb_disp_render_status(struct tb_display *d, const struct tb_receiver_status *status) {
     if (!d || d->is_connected || !d->native_window) return;
-    tb_receiver_window_update(ip, status, sender, panel, mode, language, permissions, connecting);
+    tb_receiver_window_update(status);
 }
 
 void tb_disp_set_brightness(struct tb_display *d, double level) {
