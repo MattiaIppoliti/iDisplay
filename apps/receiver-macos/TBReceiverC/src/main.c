@@ -94,12 +94,15 @@ struct session {
      * toggles stay truthful. -1 = nothing sent yet. */
     int reported_night_shift;
     int reported_true_tone;
+    /* Backlight in percent; -2 when this Mac cannot read it. */
+    int reported_brightness;
 };
 
 static const struct session NO_SESSION = {
     .input_control_mode = "off",
     .reported_night_shift = -1,
     .reported_true_tone = -1,
+    .reported_brightness = -1,
 };
 
 /* The same connection as the reader thread sees it. Only on_stream_packet and
@@ -1318,23 +1321,35 @@ static void tb_receiver_flush_keyboard(struct app *a) {
     }
 }
 
-/* Report Night Shift / True Tone back to the sender when they change, so its
- * menu reflects the panel's real state rather than only what it last asked for. */
+/* Report Night Shift / True Tone and the backlight back to the sender when
+ * they change, so its controls show the panel's real state rather than only
+ * what it last asked for. The backlight counts in whole percent, so the
+ * sender's slider is not flooded while the user drags it on this Mac. */
 static void tb_receiver_send_display_tweaks_if_changed(struct app *a) {
     if (a->client_fd < 0) return;
 
     const int night = tb_night_shift_supported() ? tb_night_shift_enabled() : 0;
     const int tone  = tb_true_tone_supported() ? tb_true_tone_enabled() : 0;
-    if (night == a->session.reported_night_shift && tone == a->session.reported_true_tone) return;
+    const double level = tb_disp_get_brightness();
+    const int brightness = level < 0.0 ? -2 : (int)(level * 100.0 + 0.5);
+    if (night == a->session.reported_night_shift && tone == a->session.reported_true_tone &&
+        brightness == a->session.reported_brightness) return;
 
     a->session.reported_night_shift = night;
     a->session.reported_true_tone = tone;
+    a->session.reported_brightness = brightness;
 
     char json[192];
+    char brightness_field[32] = "";
+    if (brightness >= 0) {
+        snprintf(brightness_field, sizeof(brightness_field), ",\"brightness\":%.2f",
+                 (double)brightness / 100.0);
+    }
     int len = snprintf(json, sizeof(json),
-                       "{\"nightShift\":%s,\"trueTone\":%s}",
+                       "{\"nightShift\":%s,\"trueTone\":%s%s}",
                        night ? "true" : "false",
-                       tone ? "true" : "false");
+                       tone ? "true" : "false",
+                       brightness_field);
     if (len <= 0 || (size_t)len >= sizeof(json)) return;
 
     (void)tb_return_send(a->outgoing, TB_PKT_DISPLAY_TWEAKS, json, (size_t)len);

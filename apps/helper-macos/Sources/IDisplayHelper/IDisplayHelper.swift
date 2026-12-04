@@ -306,7 +306,8 @@ private final class HelperVideoOutput:
         transport.submit(
             pixelBuffer: pixelBuffer,
             ptsNanos: ptsNanos,
-            damageRects: damageRects
+            damageRects: damageRects,
+            capturedNanos: iDisplayFrameDisplayNanoseconds(sampleBuffer)
         )
     }
 
@@ -486,10 +487,16 @@ private func runSession(
         link: .thunderbolt
     ))
     print("iDisplay Helper: connecting to \(target)")
+    // The colour depth is fixed for a connection; a change ends the session
+    // and the main loop reconnects with the new one.
+    let requestedColour = initialSettings.applianceColour
+    let preferredFormat: ApplianceFrameFormat = requestedColour == .tenBit ? .rgb10 : .yuv422
     let transport = try await Task.detached {
-        try IDisplayAsyncFrameTransport(target: target)
+        try IDisplayAsyncFrameTransport(target: target, preferredFormat: preferredFormat)
     }.value
-    print("iDisplay Helper: transport connected")
+    let frameFormat = transport.format
+    let bitsPerChannel = frameFormat == .rgb10 ? 10 : 8
+    print("iDisplay Helper: transport connected, sending \(frameFormat == .rgb10 ? "10-bit RGB" : "8-bit 4:2:2")")
 
     var stopReason = IDisplayStreamStopReason.captureFailed
     var transportFinished = false
@@ -533,6 +540,18 @@ private func runSession(
         brightnessHotkeys?.stop()
     }
 
+    // The app's brightness slider and Night Shift switch.
+    let nightShift = ApplianceNightShift(videoTarget: target)
+    let commandRelay = ReceiverCommandRelay { command in
+        switch command {
+        case .brightness(let level):
+            brightnessHotkeys?.setBrightness(level)
+        case .nightShift(let enabled):
+            nightShift.set(enabled)
+        }
+    }
+    defer { commandRelay.stop() }
+
     let scDisplay = try await iDisplayFindScreenCaptureDisplay(
         displayID: captureDisplayID
     )
@@ -549,7 +568,7 @@ private func runSession(
     let configuration = SCStreamConfiguration()
     configuration.width = 5120
     configuration.height = 2880
-    configuration.pixelFormat = kCVPixelFormatType_32BGRA
+    configuration.pixelFormat = frameFormat.capturePixelFormat
     configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
     configuration.queueDepth = 3
     configuration.showsCursor = !transport.supportsCursor
@@ -573,7 +592,7 @@ private func runSession(
     )
 
     try await stream.startCapture()
-    print("iDisplay Helper: streaming packed 4:2:2/yuvf")
+    print("iDisplay Helper: streaming \(frameFormat == .rgb10 ? "10-bit RGB/l10r" : "packed 4:2:2/yuvf")")
 
     let cursorRelay = HelperCursorRelay(displayID: captureDisplayID, sendsAppearance: false) { state in
         let x = UInt32(max(0, state.x) * 5120 / state.width)
@@ -605,6 +624,11 @@ private func runSession(
                 sessionEndReason = "stopped from the menu bar"
                 break
             }
+            if latest.applianceColour != requestedColour {
+                stopReason = .restarting
+                sessionEndReason = "colour depth changed; reconnecting"
+                break
+            }
             displaySession.apply(latest)
             settings = latest
         }
@@ -615,16 +639,21 @@ private func runSession(
                 frames: UInt64(snapshot.sentFrames),
                 bytes: 0
             )
+            nightShift.refreshIfUnknown()
             status.update(IDisplaySessionStatus(
                 state: .streaming,
                 message: "Streaming to the iMac",
                 receiverKind: .linuxAppliance,
                 receiverName: "iMac 5K",
                 link: .thunderbolt,
-                codec: "4:2:2",
+                codec: frameFormat == .rgb10 ? "RGB" : "4:2:2",
                 width: 5120,
                 height: 2880,
-                framesPerSecond: rates.fps
+                framesPerSecond: rates.fps,
+                displayLatencyMilliseconds: transport.latency?.screenToScreen.median,
+                bitsPerChannel: bitsPerChannel,
+                receiverBrightness: brightnessHotkeys?.brightness,
+                receiverNightShift: nightShift.enabled
             ))
         }
         try await Task.sleep(for: .milliseconds(250))
@@ -662,13 +691,13 @@ private func runSession(
             / refinedFramePixels
         let refinedPairs =
             Double(snapshot.refinedFrames)
-                * 5120.0 * 2880.0 / 2.0
+                * 5120.0 * 2880.0 / (frameFormat == .rgb10 ? 1.0 : 2.0)
         let pairChangedPercent =
             Double(snapshot.refinementChangedPairs) * 100.0
             / refinedPairs
         let refinedWireBytes =
             Double(snapshot.refinedFrames)
-                * 5120.0 * 2880.0 * 2.0
+                * 5120.0 * 2880.0 * (frameFormat == .rgb10 ? 4.0 : 2.0)
         let changedWirePercent =
             Double(snapshot.refinementChangedWireBytes) * 100.0
             / refinedWireBytes

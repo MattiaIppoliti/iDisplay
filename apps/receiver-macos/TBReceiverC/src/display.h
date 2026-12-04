@@ -63,6 +63,9 @@ void tb_disp_set_cursor_image(struct tb_display *d,
                               int pixels_per_point_x100);
 
 void tb_disp_set_brightness(struct tb_display *d, double level);
+/* The main display's backlight, 0..1. -1 when this Mac cannot read it
+ * (an external monitor, or DisplayServices missing). */
+double tb_disp_get_brightness(void);
 
 /* Poll input actions while idle/connected. */
 unsigned int tb_disp_poll_actions(struct tb_display *d);

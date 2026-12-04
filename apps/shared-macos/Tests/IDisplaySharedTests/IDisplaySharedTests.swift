@@ -29,10 +29,66 @@ struct IDisplaySharedTests {
             allowWiFi: true,
             codec: .h264,
             keepAwake: false,
-            macReceiverKeyboardEnabled: true
+            macReceiverKeyboardEnabled: true,
+            applianceColour: .tenBit
         )
         try store.saveSettings(settings)
         #expect(store.loadSettings() == settings)
+    }
+
+    @Test func applianceColourDefaultsToEightBit() throws {
+        let store = temporaryStore()
+        defer { discard(store) }
+        #expect(IDisplaySettings().applianceColour == .eightBit)
+        try FileManager.default.createDirectory(
+            at: store.supportDirectory,
+            withIntermediateDirectories: true
+        )
+        // A file from before the setting, then one with a value this build
+        // does not know: both fall back to 8 bit.
+        try Data(#"{"allowWiFi":true}"#.utf8).write(to: store.settingsURL)
+        #expect(store.loadSettings().applianceColour == .eightBit)
+        try Data(#"{"applianceColour":"twelveBit"}"#.utf8).write(to: store.settingsURL)
+        #expect(store.loadSettings().applianceColour == .eightBit)
+        try Data(#"{"applianceColour":"tenBit"}"#.utf8).write(to: store.settingsURL)
+        #expect(store.loadSettings().applianceColour == .tenBit)
+        #expect(IDisplayApplianceColour.tenBit.bitsPerChannel == 10)
+        #expect(IDisplayApplianceColour.eightBit.bitsPerChannel == 8)
+    }
+
+    @Test func colourDepthText() {
+        var status = IDisplaySessionStatus(state: .streaming, message: "")
+        #expect(status.colourDepthText == nil)
+        status.bitsPerChannel = 10
+        #expect(status.colourDepthText == "10 bit")
+    }
+
+    @Test func receiverCommandsSurviveTheNotificationDictionary() {
+        let commands: [IDisplayReceiverCommand] = [.brightness(0.25), .nightShift(true), .nightShift(false)]
+        for command in commands {
+            #expect(IDisplayReceiverCommand(userInfo: command.userInfo) == command)
+        }
+        #expect(IDisplayReceiverCommand(userInfo: IDisplayReceiverCommand.brightness(1.7).userInfo) == .brightness(1))
+        #expect(IDisplayReceiverCommand(userInfo: ["brightness": -0.5]) == .brightness(0))
+        #expect(IDisplayReceiverCommand(userInfo: ["brightness": "high"]) == nil)
+        #expect(IDisplayReceiverCommand(userInfo: nil) == nil)
+    }
+
+    @Test func statusWithoutPanelControlsStillDecodes() throws {
+        let store = temporaryStore()
+        defer { discard(store) }
+        try FileManager.default.createDirectory(at: store.supportDirectory, withIntermediateDirectories: true)
+        // A status written before the panel controls existed.
+        try Data(#"{"state":"streaming","message":"x","updatedAt":"2027-01-15T08:00:00Z"}"#.utf8)
+            .write(to: store.statusURL)
+        let status = try #require(store.loadStatus())
+        #expect(status.receiverBrightness == nil && status.receiverNightShift == nil)
+
+        var controlled = status
+        controlled.receiverBrightness = 0.5
+        controlled.receiverNightShift = true
+        try store.saveStatus(controlled)
+        #expect(store.loadStatus() == controlled)
     }
 
     @Test func partialSettingsKeepKnownFields() throws {
@@ -139,6 +195,29 @@ struct IDisplaySharedTests {
         #expect(IDisplaySessionStatus.wholeNumberText(59.6) == "60")
         #expect(IDisplaySessionStatus.wholeNumberText(0.4) == "0")
         #expect(IDisplaySessionStatus.wholeNumberText(1234.2) == "1234")
+    }
+
+    @Test func displayLatencyReplacesTheRoundTripInTheMenuLine() {
+        var status = IDisplaySessionStatus(
+            state: .streaming,
+            message: "",
+            link: .thunderbolt,
+            framesPerSecond: 60,
+            roundTripMilliseconds: 1.6
+        )
+        #expect(status.displayLatencyText == nil)
+        #expect(status.detailLine == "Thunderbolt · 60 fps · 2 ms")
+
+        status.displayLatencyMilliseconds = 26.6
+        #expect(status.displayLatencyText == "27 ms latency")
+        #expect(status.detailLine == "Thunderbolt · 60 fps · 27 ms latency")
+    }
+
+    @Test func aStatusWrittenBeforeDisplayLatencyStillDecodes() throws {
+        let old = #"{"state":"streaming","message":"m","updatedAt":0}"#
+        let decoder = JSONDecoder()
+        let status = try decoder.decode(IDisplaySessionStatus.self, from: Data(old.utf8))
+        #expect(status.displayLatencyMilliseconds == nil)
     }
 
     @Test func measurementTextsAreNilWithoutAMeasurement() {

@@ -248,6 +248,75 @@ public enum IDisplayAudioDevices {
         return max(0, min(1, value))
     }
 
+    /// The default output's volume, 0 to 1, as the menu bar's Sound slider
+    /// shows it. Nil for a device without a volume control (HDMI often has
+    /// none). A device without a main volume is read from its first channel.
+    public static var outputVolume: Float? {
+        guard let device = defaultDevice(.output) else { return nil }
+        for element in volumeElements(device) {
+            var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+            var value: Float32 = 0
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr, value.isFinite {
+                return max(0, min(1, value))
+            }
+        }
+        return nil
+    }
+
+    /// Sets the default output's volume; for a device with only channel
+    /// volumes, sets the left and right channels alike. Moving the volume
+    /// also unmutes, as the Sound slider does.
+    @discardableResult
+    public static func setOutputVolume(_ volume: Float) -> Bool {
+        guard let device = defaultDevice(.output) else { return false }
+        var value = Float32(max(0, min(1, volume.isFinite ? volume : 0)))
+        var changed = false
+        for element in volumeElements(device) {
+            var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
+            changed = AudioObjectSetPropertyData(
+                device, &property, 0, nil, UInt32(MemoryLayout<Float32>.size), &value
+            ) == noErr || changed
+        }
+        if changed, value > 0, outputMuted == true {
+            setOutputMuted(false)
+        }
+        return changed
+    }
+
+    /// Nil for a device that cannot mute.
+    public static var outputMuted: Bool? {
+        guard let device = defaultDevice(.output) else { return nil }
+        var property = address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr else { return nil }
+        return value != 0
+    }
+
+    @discardableResult
+    public static func setOutputMuted(_ muted: Bool) -> Bool {
+        guard let device = defaultDevice(.output) else { return false }
+        var property = address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput)
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(
+            device, &property, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value
+        ) == noErr
+    }
+
+    /// The main element when the device has a settable main volume,
+    /// otherwise its first two channels.
+    private static func volumeElements(_ device: AudioObjectID) -> [AudioObjectPropertyElement] {
+        var main = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput)
+        if AudioObjectHasProperty(device, &main) {
+            return [kAudioObjectPropertyElementMain]
+        }
+        return [1, 2].filter { channel in
+            var property = address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: channel)
+            return AudioObjectHasProperty(device, &property)
+        }
+    }
+
     /// True when the Mac's default input is the receiver's microphone.
     public static var iDisplayIsDefaultInput: Bool {
         guard let device = defaultDevice(.input) else { return false }
@@ -271,12 +340,13 @@ public enum IDisplayAudioDevices {
 
     private static func address(
         _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
     ) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(
             mSelector: selector,
             mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
+            mElement: element
         )
     }
 }

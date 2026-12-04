@@ -416,7 +416,7 @@ import Testing
         let alphaOnly = try makeMetalBGRAFrame()
         let changed = try makeMetalBGRAFrame()
 
-        let converter = try YUV422Converter()
+        let converter = try ApplianceFrameConverter()
         _ = try converter.convert(
             pixelBuffer: baseline,
             damage: .full
@@ -584,7 +584,7 @@ import Testing
             a: 0
         )
 
-        let converter = try YUV422Converter()
+        let converter = try ApplianceFrameConverter()
         _ = try converter.convert(
             pixelBuffer: baseline,
             damage: .full
@@ -621,7 +621,7 @@ import Testing
     }
 
     @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
-    func metalYUV422ConverterPacksRedBluePairAsBT709FullRange() throws {
+    func metalApplianceFrameConverterPacksRedBluePairAsBT709FullRange() throws {
         let attributes: [CFString: Any] = [
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: NSDictionary(),
@@ -629,8 +629,8 @@ import Testing
         var pixelBuffer: CVPixelBuffer?
         let createStatus = CVPixelBufferCreate(
             kCFAllocatorDefault,
-            YUV422Converter.width,
-            YUV422Converter.height,
+            ApplianceFrameConverter.width,
+            ApplianceFrameConverter.height,
             kCVPixelFormatType_32BGRA,
             attributes as CFDictionary,
             &pixelBuffer
@@ -668,7 +668,7 @@ import Testing
         bytes[7] = 255
         CVPixelBufferUnlockBaseAddress(buffer, [])
 
-        let converter = try YUV422Converter()
+        let converter = try ApplianceFrameConverter()
         let converted = try converter.convert(
             pixelBuffer: buffer,
             damage: .regions([
@@ -682,7 +682,7 @@ import Testing
         )
 
         let pairIndex =
-            sourceY * (YUV422Converter.width / 2)
+            sourceY * (ApplianceFrameConverter.width / 2)
             + sourceX / 2
         let output = converted.base
             .advanced(by: pairIndex * 4)
@@ -690,6 +690,123 @@ import Testing
         #expect(
             Array(UnsafeBufferPointer(start: output, count: 4)) == [54, 177, 18, 185]
         )
+    }
+
+    /// A 5120x2880 'l10r' frame, every pixel the same word.
+    private func makeMetalRGB10Frame(word: UInt32 = 0) throws -> CVPixelBuffer {
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: NSDictionary(),
+        ]
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            ApplianceFrameConverter.width,
+            ApplianceFrameConverter.height,
+            kCVPixelFormatType_ARGB2101010LEPacked,
+            attributes as CFDictionary,
+            &pixelBuffer
+        )
+        #expect(status == kCVReturnSuccess)
+        let buffer = try #require(pixelBuffer)
+        try setRGB10(buffer, x: 0, y: 0, width: ApplianceFrameConverter.width,
+                     height: ApplianceFrameConverter.height, word: word)
+        return buffer
+    }
+
+    private func setRGB10(
+        _ buffer: CVPixelBuffer, x: Int, y: Int, width: Int, height: Int, word: UInt32
+    ) throws {
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess,
+              let base = CVPixelBufferGetBaseAddress(buffer) else {
+            throw IDisplayCaptureError("failed to lock test l10r frame")
+        }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        for row in y..<(y + height) {
+            let words = base.advanced(by: row * bytesPerRow)
+                .assumingMemoryBound(to: UInt32.self)
+            for column in x..<(x + width) {
+                words[column] = word.littleEndian
+            }
+        }
+    }
+
+    /// 'l10r' word: alpha in bits 30-31, red 20-29, green 10-19, blue 0-9.
+    private func l10r(alpha: UInt32 = 3, red: UInt32, green: UInt32, blue: UInt32) -> UInt32 {
+        (alpha << 30) | (red << 20) | (green << 10) | blue
+    }
+
+    @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
+    func rgb10ConverterKeepsEveryTenBitValue() throws {
+        let frame = try makeMetalRGB10Frame()
+        // Values an 8-bit path cannot tell apart from their neighbours.
+        try setRGB10(frame, x: 3, y: 1, width: 1, height: 1,
+                     word: l10r(red: 1023, green: 513, blue: 1))
+        try setRGB10(frame, x: 4, y: 1, width: 1, height: 1,
+                     word: l10r(red: 0, green: 514, blue: 1022))
+
+        let converter = try ApplianceFrameConverter(format: .rgb10)
+        #expect(converter.stride == 5120 * 4)
+        #expect(converter.byteCount == 5120 * 2880 * 4)
+        let converted = try converter.convert(
+            pixelBuffer: frame,
+            damage: .regions([IDisplayDamageRegion(x: 2, y: 1, width: 4, height: 1)])
+        )
+        let words = converted.base.assumingMemoryBound(to: UInt32.self)
+        // Wire words drop alpha: bits 30-31 are zero.
+        #expect(UInt32(littleEndian: words[5120 + 3]) == l10r(alpha: 0, red: 1023, green: 513, blue: 1))
+        #expect(UInt32(littleEndian: words[5120 + 4]) == l10r(alpha: 0, red: 0, green: 514, blue: 1022))
+        #expect(UInt32(littleEndian: words[5120 + 2]) == 0)
+    }
+
+    @Test(.enabled(if: metalAvailable, "Metal device unavailable"))
+    func rgb10RefinementSeesOneTenBitStep() throws {
+        let gray = l10r(red: 512, green: 512, blue: 512)
+        let baseline = try makeMetalRGB10Frame(word: gray)
+        let changed = try makeMetalRGB10Frame(word: gray)
+        // One 10-bit step on one channel of one pixel: the same 8-bit value.
+        try setRGB10(changed, x: 200, y: 130, width: 1, height: 1,
+                     word: l10r(red: 512, green: 513, blue: 512))
+
+        let converter = try ApplianceFrameConverter(format: .rgb10)
+        _ = try converter.convert(pixelBuffer: baseline, damage: .full)
+        try converter.commitReference(damage: .full)
+
+        let largeDecision = iDisplayDamageDecision(
+            from: [CGRect(x: 0, y: 0, width: 5120, height: 2820)]
+        )
+        let conversionDamage = converter.conversionDamage(for: largeDecision)
+        _ = try converter.convert(pixelBuffer: changed, damage: conversionDamage)
+        let refinement = try converter.refineConvertedDamage(decision: largeDecision)
+
+        #expect(refinement.applied)
+        #expect(refinement.changedPairCount == 1)
+        #expect(
+            refinement.decision.damage == .regions([
+                IDisplayDamageRegion(x: 192, y: 128, width: 64, height: 64),
+            ])
+        )
+
+        // The reference now holds the change; the same frame again is clean.
+        try converter.commitReference(damage: conversionDamage)
+        _ = try converter.convert(pixelBuffer: changed, damage: conversionDamage)
+        let again = try converter.refineConvertedDamage(decision: largeDecision)
+        #expect(again.decision.damage == .regions([]))
+    }
+
+    /// Fails on the first macOS that drops or renames a CGVirtualDisplay
+    /// class or method the helper calls, before any user meets it.
+    @Test func virtualDisplayPrivateAPIIsStillPresent() {
+        #expect(IDisplayVirtualDisplay.isSupported)
+    }
+
+    @Test func frameFormatsMatchTheWireHeader() {
+        #expect(ApplianceFrameFormat.yuv422.fourCC == kCVPixelFormatType_422YpCbCr8FullRange)
+        #expect(ApplianceFrameFormat.rgb10.fourCC == kCVPixelFormatType_ARGB2101010LEPacked)
+        #expect(ApplianceFrameFormat.yuv422.capturePixelFormat == kCVPixelFormatType_32BGRA)
+        #expect(ApplianceFrameFormat.rgb10.capturePixelFormat == kCVPixelFormatType_ARGB2101010LEPacked)
+        #expect(ApplianceFrameFormat.rgb10.bytesPerPixel == 2 * ApplianceFrameFormat.yuv422.bytesPerPixel)
     }
 
     private func makeMetalBGRAFrame() throws -> CVPixelBuffer {
@@ -700,8 +817,8 @@ import Testing
         var pixelBuffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault,
-            YUV422Converter.width,
-            YUV422Converter.height,
+            ApplianceFrameConverter.width,
+            ApplianceFrameConverter.height,
             kCVPixelFormatType_32BGRA,
             attributes as CFDictionary,
             &pixelBuffer

@@ -27,6 +27,8 @@ struct MacReceiverPacketType: Equatable {
     static let cursor = Self(rawValue: UInt8(TB_PKT_CURSOR))
     static let inputControl = Self(rawValue: UInt8(TB_PKT_INPUT_CONTROL))
     static let volume = Self(rawValue: UInt8(TB_PKT_VOLUME))
+    static let brightness = Self(rawValue: UInt8(TB_PKT_BRIGHTNESS))
+    static let displayTweaks = Self(rawValue: UInt8(TB_PKT_DISPLAY_TWEAKS))
     static let keyboardEvent = Self(rawValue: UInt8(TB_PKT_KEYBOARD_EVENT))
     static let micControl = Self(rawValue: UInt8(TB_PKT_MIC_CONTROL))
     static let micFrame = Self(rawValue: UInt8(TB_PKT_MIC_FRAME))
@@ -144,6 +146,8 @@ struct MacReceiverDisplayProfile: Decodable, Equatable, Sendable {
     var supportsVideoSlices: Bool?
     var supportsMicrophone: Bool?
     var supportsCamera: Bool?
+    /// The receiver can switch its own Night Shift (CoreBrightness).
+    var supportsNightShift: Bool?
 
     /// Logical (points) size for the virtual display. A Retina receiver
     /// reports its current HiDPI mode; a non-Retina one reports raw pixels,
@@ -211,6 +215,11 @@ enum MacReceiverOutbound {
     case micControl(enabled: Bool)
     case cameraControl(enabled: Bool)
     case volume(level: Float)
+    /// The receiver panel's backlight, 0 to 1.
+    case brightness(level: Double)
+    /// Night Shift on the receiver panel. Send it only to a receiver whose
+    /// profile has `supportsNightShift`.
+    case nightShift(Bool)
     /// Announces that the next packet of type `target` carries `stamp`.
     case probe(target: MacReceiverPacketType, stamp: UInt32)
     /// Echoes the stamp of a packet of type `target` that took effect here.
@@ -269,6 +278,10 @@ enum MacReceiverOutbound {
             return MacReceiverWire.packet(.cameraControl, Data([enabled ? 1 : 0]))
         case .volume(let level):
             return MacReceiverWire.jsonPacket(.volume, ["level": Double(level)])
+        case .brightness(let level):
+            return MacReceiverWire.jsonPacket(.brightness, ["level": min(1, max(0, level))])
+        case .nightShift(let enabled):
+            return MacReceiverWire.jsonPacket(.displayTweaks, ["nightShift": enabled])
         case .probe(let target, let stamp):
             return MacReceiverWire.packet(.probe, Self.stampPayload(target, stamp))
         case .probeAck(let target, let stamp):
@@ -355,6 +368,9 @@ enum MacReceiverInbound: Equatable {
     case displayProfile(MacReceiverDisplayProfile)
     /// A DISPLAY_PROFILE whose JSON did not decode, with the decoder's error.
     case malformedDisplayProfile(String)
+    /// The panel's state, sent whenever it changes on the receiver. A field
+    /// is nil when the receiver cannot read it.
+    case displayTweaks(nightShift: Bool?, brightness: Double?)
     case ignored
 
     /// `stampedKeyboard` says whether probes were negotiated. Only then does
@@ -389,6 +405,20 @@ enum MacReceiverInbound: Equatable {
             } catch {
                 self = .malformedDisplayProfile("\(error)")
             }
+        case .displayTweaks:
+            guard let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
+                self = .ignored
+                return
+            }
+            // JSONSerialization reads true as an NSNumber that also casts
+            // to Double, so the types are checked one key at a time.
+            let night = (object["nightShift"] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil
+            }
+            let brightness = (object["brightness"] as? NSNumber).flatMap {
+                CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : min(1, max(0, $0.doubleValue))
+            }
+            self = night == nil && brightness == nil ? .ignored : .displayTweaks(nightShift: night, brightness: brightness)
         default:
             self = .ignored
         }

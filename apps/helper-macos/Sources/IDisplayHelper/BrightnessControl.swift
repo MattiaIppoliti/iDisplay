@@ -94,6 +94,21 @@ final class IDisplayControlSender: @unchecked Sendable {
         }
     }
 
+    /// `completion` gets the state the daemon reports, or nil when the
+    /// exchange failed. A daemon older than Night Shift closes the
+    /// connection on the unknown request, which also reads as nil.
+    func setNightShift(_ enabled: Bool, completion: @escaping (Bool?) -> Void) {
+        queue.async { [self] in
+            completion(attempt(.nightShift(enabled), named: "night shift").map { $0 != 0 })
+        }
+    }
+
+    func queryNightShift(completion: @escaping (Bool?) -> Void) {
+        queue.async { [self] in
+            completion(attempt(.nightShiftQuery, named: "night shift").map { $0 != 0 })
+        }
+    }
+
     fileprivate func set(
         fineUnit: UInt8,
         completion: @escaping (Float) -> Void
@@ -657,6 +672,16 @@ final class IDisplayBrightnessHotkeys {
                 self.hud.update(value: value)
             }
         }
+    }
+
+    /// The panel's backlight as this side last knew it, 0 to 1.
+    var brightness: Double {
+        Double(displayedFineUnit) / Double(iDisplayBrightnessFineSteps)
+    }
+
+    /// The app's slider: the same path as the HUD's, without showing it.
+    func setBrightness(_ value: Double) {
+        setBrightnessFromSlider(value)
     }
 
     private func setBrightnessFromSlider(_ value: Double) {

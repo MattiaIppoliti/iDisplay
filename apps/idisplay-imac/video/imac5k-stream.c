@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -44,6 +46,10 @@
 #define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
 #define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
+/* Night Shift multiplies the picture by this warm white, about 3400 K. */
+#define NIGHT_TINT_R 1.0f
+#define NIGHT_TINT_G 0.80f
+#define NIGHT_TINT_B 0.60f
 
 static volatile sig_atomic_t stop_requested = 0;
 
@@ -60,6 +66,12 @@ struct timing_stat {
 struct stream_metrics {
     uint64_t frames;
     uint64_t sync_drops;
+    /* Frames applied but not flipped because a newer one made the same
+     * vblank, and frames held back to see whether one would. */
+    uint64_t latch_skips;
+    uint64_t latch_waits;
+    /* From a frame's last byte to the vblank that shows it. */
+    struct timing_stat present;
     uint64_t presentation_skips;
     uint64_t presentation_order_errors;
     uint64_t previous_frame_id;
@@ -85,6 +97,10 @@ struct frame_slot {
     struct ids_rect rects[FRAME_MAX_RECTS];
     uint8_t *plane_y;
     double receive_ms;
+    /* When the last payload byte was read, and how long after the frame
+     * before it; 0 for the first frame. Monotonic seconds. */
+    double received_at;
+    double arrival_gap;
     enum frame_slot_state state;
 };
 
@@ -109,9 +125,12 @@ struct frame_mailbox {
     uint64_t last_pts_nanos;
     struct timing_stat receive;
     struct timing_stat free_slot_wait;
+    double last_received_at;
     bool closed;
     bool failed;
     int client_fd;
+    /* The first frame's fourcc; every later frame must match it. */
+    uint32_t session_fourcc;
     struct idisplay_overlay *cursor;
     uint32_t crtc_id;
     const char *stop_message;
@@ -135,6 +154,23 @@ struct renderer {
     GLuint texture_yuv422;
     GLint uniform_yuv422;
     GLint uniform_brightness_yuv422;
+    GLint uniform_tint_yuv422;
+    GLint uniform_tint_rgb10;
+    /* The layout of the frames in the textures, for a redraw without one. */
+    uint32_t last_fourcc;
+    bool night;
+    /* Built only for a session whose frames are 10-bit RGB (l10r). */
+    bool rgb10_frames;
+    GLuint program_rgb10;
+    GLuint texture_rgb10;
+    GLint uniform_rgb10;
+    GLint uniform_brightness_rgb10;
+    /* GBM_FORMAT_XRGB8888, or XRGB2101010 when a 10-bit session got a
+     * 10-bit scanout buffer. */
+    uint32_t scanout_format;
+    /* The connector's "max bpc" before this renderer raised it. */
+    bool max_bpc_raised;
+    uint64_t previous_max_bpc;
     bool has_buffer_age;
     struct damage_history damage_history;
     uint64_t full_redraw_frames;
@@ -172,6 +208,14 @@ static int renderer_drain_brightness(struct renderer *renderer)
                 if ((uint32_t)buffer[i] <= BRIGHTNESS_FINE_STEPS) {
                     renderer->brightness_unit = buffer[i];
                     changed = true;
+                } else if (buffer[i] == IDS_WORKER_NIGHT_ON ||
+                           buffer[i] == IDS_WORKER_NIGHT_OFF) {
+                    const bool night = buffer[i] == IDS_WORKER_NIGHT_ON;
+                    if (night != renderer->night) {
+                        renderer->night = night;
+                        renderer->brightness_redraw_pending = true;
+                        printf("night shift: %s\n", night ? "on" : "off");
+                    }
                 } else {
                     fprintf(stderr,
                             "ignoring invalid logical brightness unit %u\n",
@@ -460,7 +504,9 @@ static int frame_mailbox_init(struct frame_mailbox *mailbox, int client_fd)
     }
 
     for (size_t i = 0; i < FRAME_MAILBOX_SLOTS; ++i) {
-        mailbox->slots[i].plane_y = malloc(FRAME_YUV422_BYTES);
+        /* Room for a full 10-bit frame. A 4:2:2 session only touches the
+         * first half, so its pages stay untouched. */
+        mailbox->slots[i].plane_y = malloc(FRAME_MAX_BYTES);
         mailbox->slots[i].state = FRAME_SLOT_FREE;
         if (mailbox->slots[i].plane_y == NULL) {
             for (size_t j = 0; j <= i; ++j) {
@@ -588,6 +634,11 @@ static int frame_mailbox_publish(struct frame_mailbox *mailbox,
     }
     timing_add(&mailbox->receive, receive_ms);
     slot->receive_ms = receive_ms;
+    slot->received_at = monotonic_seconds();
+    slot->arrival_gap = mailbox->last_received_at > 0.0
+        ? slot->received_at - mailbox->last_received_at
+        : 0.0;
+    mailbox->last_received_at = slot->received_at;
 
     if (mailbox->ready_count >= FRAME_MAILBOX_SLOTS) {
         pthread_mutex_unlock(&mailbox->mutex);
@@ -608,13 +659,19 @@ static int frame_mailbox_publish(struct frame_mailbox *mailbox,
     return 0;
 }
 
+/* The next update to show. With `idle` set, returns NULL and sets *idle
+ * after one 100 ms wait without an update, so the caller can act on panel
+ * changes while the picture stands still. */
 static struct frame_slot *frame_mailbox_acquire_next(
-    struct frame_mailbox *mailbox)
+    struct frame_mailbox *mailbox, bool *idle)
 {
     pthread_mutex_lock(&mailbox->mutex);
 
     while (mailbox->ready_count == 0u &&
            !mailbox->closed && !stop_requested) {
+        if (idle != NULL && *idle) {
+            break;
+        }
         struct timespec deadline;
         if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
             pthread_mutex_unlock(&mailbox->mutex);
@@ -627,12 +684,18 @@ static struct frame_slot *frame_mailbox_acquire_next(
             deadline.tv_nsec -= 1000000000L;
         }
 
-        (void)pthread_cond_timedwait(&mailbox->ready, &mailbox->mutex,
-                                     &deadline);
+        if (pthread_cond_timedwait(&mailbox->ready, &mailbox->mutex,
+                                   &deadline) == ETIMEDOUT &&
+            idle != NULL) {
+            *idle = true;
+        }
     }
 
     struct frame_slot *slot = NULL;
     if (mailbox->ready_count > 0u) {
+        if (idle != NULL) {
+            *idle = false;
+        }
         const int slot_index = mailbox->ready_queue[mailbox->ready_head];
         mailbox->ready_head =
             (mailbox->ready_head + 1u) % FRAME_MAILBOX_SLOTS;
@@ -651,6 +714,48 @@ static bool frame_mailbox_has_ready(struct frame_mailbox *mailbox)
     const bool has_ready = mailbox->ready_count > 0u;
     pthread_mutex_unlock(&mailbox->mutex);
     return has_ready;
+}
+
+/* Waits for a ready frame until the monotonic time `until`. */
+static bool frame_mailbox_wait_ready_until(struct frame_mailbox *mailbox,
+                                           double until)
+{
+    pthread_mutex_lock(&mailbox->mutex);
+    while (mailbox->ready_count == 0u &&
+           !mailbox->closed && !stop_requested) {
+        const double remaining = until - monotonic_seconds();
+        struct timespec deadline;
+        if (remaining <= 0.0 ||
+            clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+            break;
+        }
+        const long long nanos = (long long)(remaining * 1000000000.0);
+        deadline.tv_sec += (time_t)(nanos / 1000000000LL);
+        deadline.tv_nsec += (long)(nanos % 1000000000LL);
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&mailbox->ready, &mailbox->mutex,
+                                     &deadline);
+    }
+    const bool ready = mailbox->ready_count > 0u;
+    pthread_mutex_unlock(&mailbox->mutex);
+    return ready;
+}
+
+/* The payload size of the frame next in line. False when none is ready. */
+static bool frame_mailbox_next_ready_bytes(struct frame_mailbox *mailbox,
+                                           uint32_t *bytes)
+{
+    pthread_mutex_lock(&mailbox->mutex);
+    const bool ready = mailbox->ready_count > 0u;
+    if (ready) {
+        const int slot_index = mailbox->ready_queue[mailbox->ready_head];
+        *bytes = mailbox->slots[(size_t)slot_index].header.size_y;
+    }
+    pthread_mutex_unlock(&mailbox->mutex);
+    return ready;
 }
 
 static void frame_mailbox_release_display(struct frame_mailbox *mailbox,
@@ -750,6 +855,22 @@ static void *receiver_thread_main(void *data)
         }
 
         if (parse_frame_header(raw_header, &slot->header) != 0) {
+            frame_mailbox_cancel_receive(mailbox, slot);
+            frame_mailbox_close(mailbox, true);
+            return NULL;
+        }
+
+        /* Deltas build on the frames before them, so a session cannot
+         * switch layout halfway. */
+        if (mailbox->session_fourcc == 0u) {
+            mailbox->session_fourcc = slot->header.fourcc;
+            printf("session pixel format: %s\n",
+                   frame_format_name(slot->header.fourcc));
+            fflush(stdout);
+        } else if (slot->header.fourcc != mailbox->session_fourcc) {
+            fprintf(stderr, "frame format changed mid-session: %s to %s\n",
+                    frame_format_name(mailbox->session_fourcc),
+                    frame_format_name(slot->header.fourcc));
             frame_mailbox_cancel_receive(mailbox, slot);
             frame_mailbox_close(mailbox, true);
             return NULL;
@@ -920,6 +1041,7 @@ static GLuint create_yuv422_program(void)
         "precision highp float;\n"
         "uniform sampler2D u_packed422;\n"
         "uniform float u_brightness;\n"
+        "uniform vec3 u_tint;\n"
         "varying vec2 v_texcoord;\n"
         "void main() {\n"
         "  float pixel_x = floor(gl_FragCoord.x);\n"
@@ -933,20 +1055,50 @@ static GLuint create_yuv422_program(void)
         "  rgb.r = y + 1.5748 * v;\n"
         "  rgb.g = y - 0.187324 * u - 0.468124 * v;\n"
         "  rgb.b = y + 1.8556 * u;\n"
-        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * u_brightness, 1.0);\n"
+        "  gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * u_brightness * u_tint, 1.0);\n"
         "}\n";
 
     return create_program(fragment_source);
 }
 
-static int choose_egl_config(EGLDisplay display, EGLConfig *config_out)
+/*
+ * l10r frames arrive as one little-endian word a pixel: blue in bits 0-9,
+ * green in 10-19, red in 20-29. GLES 2 has no 10-bit texture upload, so the
+ * words go up as RGBA8 bytes and the shader puts the channels back together.
+ * Every value here is an integer below 1024, exact in highp float.
+ */
+static GLuint create_rgb10_program(void)
 {
+    static const char *fragment_source =
+        "precision highp float;\n"
+        "uniform sampler2D u_rgb10;\n"
+        "uniform float u_brightness;\n"
+        "uniform vec3 u_tint;\n"
+        "varying vec2 v_texcoord;\n"
+        "void main() {\n"
+        "  float sample_x = (floor(gl_FragCoord.x) + 0.5) / 5120.0;\n"
+        "  vec4 b = floor(texture2D(u_rgb10, vec2(sample_x, v_texcoord.y))"
+        " * 255.0 + 0.5);\n"
+        "  float blue = b.r + mod(b.g, 4.0) * 256.0;\n"
+        "  float green = floor(b.g / 4.0) + mod(b.b, 16.0) * 64.0;\n"
+        "  float red = floor(b.b / 16.0) + mod(b.a, 64.0) * 16.0;\n"
+        "  vec3 rgb = vec3(red, green, blue) / 1023.0;\n"
+        "  gl_FragColor = vec4(rgb * u_brightness * u_tint, 1.0);\n"
+        "}\n";
+
+    return create_program(fragment_source);
+}
+
+static int choose_egl_config(EGLDisplay display, uint32_t format,
+                             EGLConfig *config_out)
+{
+    const EGLint bits = format == GBM_FORMAT_XRGB2101010 ? 10 : 8;
     const EGLint attributes[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
+        EGL_RED_SIZE, bits,
+        EGL_GREEN_SIZE, bits,
+        EGL_BLUE_SIZE, bits,
         EGL_ALPHA_SIZE, 0,
         EGL_NONE,
     };
@@ -973,7 +1125,7 @@ static int choose_egl_config(EGLDisplay display, EGLConfig *config_out)
         EGLint visual_id = 0;
         if (eglGetConfigAttrib(display, configs[i], EGL_NATIVE_VISUAL_ID,
                                &visual_id) &&
-            (uint32_t)visual_id == GBM_FORMAT_XRGB8888) {
+            (uint32_t)visual_id == format) {
             *config_out = configs[i];
             result = 0;
             break;
@@ -1047,8 +1199,14 @@ static struct drm_fb *framebuffer_for_bo(struct gbm_bo *bo)
     return framebuffer;
 }
 
+/*
+ * rgb10_frames builds the l10r program and texture. deep_scanout then asks
+ * for a 10-bit scanout buffer; without one (no EGL config, no GBM surface)
+ * the 10-bit frames are shown on the usual 8-bit buffer.
+ */
 static int renderer_init(struct renderer *renderer, int drm_fd,
-                         const struct idisplay_scanout_target *target)
+                         const struct idisplay_scanout_target *target,
+                         bool rgb10_frames, bool deep_scanout)
 {
     memset(renderer, 0, sizeof(*renderer));
     renderer->brightness_fd = -1;
@@ -1061,14 +1219,6 @@ static int renderer_init(struct renderer *renderer, int drm_fd,
     renderer->gbm_device = gbm_create_device(drm_fd);
     if (renderer->gbm_device == NULL) {
         fprintf(stderr, "gbm_create_device failed\n");
-        return -1;
-    }
-
-    renderer->gbm_surface = gbm_surface_create(
-        renderer->gbm_device, IDISPLAY_WIDTH, IDISPLAY_HEIGHT,
-        GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
-    if (renderer->gbm_surface == NULL) {
-        fprintf(stderr, "gbm_surface_create failed\n");
         return -1;
     }
 
@@ -1102,9 +1252,40 @@ static int renderer_init(struct renderer *renderer, int drm_fd,
         return -1;
     }
 
-    if (choose_egl_config(renderer->egl_display, &renderer->egl_config) != 0) {
-        fprintf(stderr, "no EGL XRGB8888 window config found\n");
-        return -1;
+    renderer->rgb10_frames = rgb10_frames;
+    renderer->scanout_format = GBM_FORMAT_XRGB8888;
+    if (rgb10_frames && deep_scanout) {
+        if (choose_egl_config(renderer->egl_display, GBM_FORMAT_XRGB2101010,
+                              &renderer->egl_config) != 0) {
+            fputs("no EGL XRGB2101010 window config; "
+                  "10-bit frames go to an 8-bit scanout\n", stderr);
+        } else {
+            renderer->gbm_surface = gbm_surface_create(
+                renderer->gbm_device, IDISPLAY_WIDTH, IDISPLAY_HEIGHT,
+                GBM_FORMAT_XRGB2101010,
+                GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+            if (renderer->gbm_surface != NULL) {
+                renderer->scanout_format = GBM_FORMAT_XRGB2101010;
+            } else {
+                fputs("no XRGB2101010 GBM surface; "
+                      "10-bit frames go to an 8-bit scanout\n", stderr);
+            }
+        }
+    }
+
+    if (renderer->gbm_surface == NULL) {
+        renderer->gbm_surface = gbm_surface_create(
+            renderer->gbm_device, IDISPLAY_WIDTH, IDISPLAY_HEIGHT,
+            GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+        if (renderer->gbm_surface == NULL) {
+            fprintf(stderr, "gbm_surface_create failed\n");
+            return -1;
+        }
+        if (choose_egl_config(renderer->egl_display, GBM_FORMAT_XRGB8888,
+                              &renderer->egl_config) != 0) {
+            fprintf(stderr, "no EGL XRGB8888 window config found\n");
+            return -1;
+        }
     }
 
     const EGLint context_attributes[] = {
@@ -1161,8 +1342,11 @@ static int renderer_init(struct renderer *renderer, int drm_fd,
         glGetUniformLocation(renderer->program_yuv422, "u_packed422");
     renderer->uniform_brightness_yuv422 =
         glGetUniformLocation(renderer->program_yuv422, "u_brightness");
+    renderer->uniform_tint_yuv422 =
+        glGetUniformLocation(renderer->program_yuv422, "u_tint");
     if (renderer->uniform_yuv422 < 0 ||
-        renderer->uniform_brightness_yuv422 < 0) {
+        renderer->uniform_brightness_yuv422 < 0 ||
+        renderer->uniform_tint_yuv422 < 0) {
         fprintf(stderr, "failed to resolve shader uniforms\n");
         return -1;
     }
@@ -1196,6 +1380,36 @@ static int renderer_init(struct renderer *renderer, int drm_fd,
                  (GLsizei)IDISPLAY_HEIGHT, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 
+    if (rgb10_frames) {
+        renderer->program_rgb10 = create_rgb10_program();
+        if (renderer->program_rgb10 == 0) {
+            return -1;
+        }
+        renderer->uniform_rgb10 =
+            glGetUniformLocation(renderer->program_rgb10, "u_rgb10");
+        renderer->uniform_brightness_rgb10 =
+            glGetUniformLocation(renderer->program_rgb10, "u_brightness");
+        renderer->uniform_tint_rgb10 =
+            glGetUniformLocation(renderer->program_rgb10, "u_tint");
+        if (renderer->uniform_rgb10 < 0 ||
+            renderer->uniform_brightness_rgb10 < 0 ||
+            renderer->uniform_tint_rgb10 < 0) {
+            fprintf(stderr, "failed to resolve 10-bit shader uniforms\n");
+            return -1;
+        }
+
+        glGenTextures(1, &renderer->texture_rgb10);
+        glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, renderer->texture_rgb10);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                     (GLsizei)IDISPLAY_WIDTH, (GLsizei)IDISPLAY_HEIGHT, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    }
+
     if (glGetError() != GL_NO_ERROR) {
         fprintf(stderr, "OpenGL texture setup failed\n");
         return -1;
@@ -1210,11 +1424,26 @@ static int renderer_init(struct renderer *renderer, int drm_fd,
            (const char *)glGetString(GL_VERSION));
     printf("EGL buffer age: %s\n",
            renderer->has_buffer_age ? "EGL_EXT_buffer_age" : "unavailable");
+    printf("scanout: %s, frames: %s\n",
+           renderer->scanout_format == GBM_FORMAT_XRGB2101010
+               ? "XRGB2101010" : "XRGB8888",
+           rgb10_frames ? "10-bit RGB" : "4:2:2");
     return 0;
 }
 
 static void renderer_destroy(struct renderer *renderer)
 {
+    if (renderer->max_bpc_raised) {
+        if (idisplay_set_max_bpc(renderer->drm_fd,
+                                 renderer->target->connector_id,
+                                 renderer->previous_max_bpc) != 0) {
+            fprintf(stderr, "could not restore max bpc %llu: %s\n",
+                    (unsigned long long)renderer->previous_max_bpc,
+                    strerror(errno));
+        }
+        renderer->max_bpc_raised = false;
+    }
+
     if (renderer->egl_display != EGL_NO_DISPLAY &&
         renderer->egl_context != EGL_NO_CONTEXT) {
         (void)eglMakeCurrent(renderer->egl_display, renderer->egl_surface,
@@ -1222,6 +1451,12 @@ static void renderer_destroy(struct renderer *renderer)
 
         if (renderer->texture_yuv422 != 0) {
             glDeleteTextures(1, &renderer->texture_yuv422);
+        }
+        if (renderer->texture_rgb10 != 0) {
+            glDeleteTextures(1, &renderer->texture_rgb10);
+        }
+        if (renderer->program_rgb10 != 0) {
+            glDeleteProgram(renderer->program_rgb10);
         }
         if (renderer->vertex_buffer != 0) {
             glDeleteBuffers(1, &renderer->vertex_buffer);
@@ -1265,17 +1500,76 @@ static void renderer_destroy(struct renderer *renderer)
     }
 }
 
+/* When the panel last started scanning out a new frame. Only the display
+ * thread reads or writes it. */
+static struct {
+    /* The kernel stamps page flips on CLOCK_MONOTONIC. */
+    bool monotonic;
+    /* The last flip: the kernel's stamp, or the time its event was read
+     * when the stamp is unusable. */
+    double last_flip;
+    /* The kernel's stamp alone, 0 when unusable. Vblanks are counted on
+     * from this one, so a guess would not do. */
+    double last_vblank;
+} flip_clock;
+
 static void page_flip_handler(int fd, unsigned int frame,
                               unsigned int seconds, unsigned int useconds,
                               void *data)
 {
     (void)fd;
     (void)frame;
-    (void)seconds;
-    (void)useconds;
 
     struct renderer *renderer = data;
     renderer->flip_pending = false;
+
+    const double now = monotonic_seconds();
+    const double stamp = (double)seconds + (double)useconds / 1000000.0;
+    const bool usable = flip_clock.monotonic && stamp > 0.0 &&
+                        stamp <= now + 0.001 && now - stamp < 5.0;
+    flip_clock.last_flip = usable ? stamp : now;
+    flip_clock.last_vblank = usable ? stamp : 0.0;
+}
+
+/* The flipped frame the sender has not been told about yet. */
+struct frame_ack_link {
+    int fd;
+    bool broken;
+    bool pending;
+    uint64_t frame_id;
+    double received_at;
+};
+
+/* Call once the pending flip has completed. */
+static void frame_ack_send(struct frame_ack_link *link,
+                           struct stream_metrics *metrics)
+{
+    if (!link->pending) {
+        return;
+    }
+    link->pending = false;
+
+    const double flipped = flip_clock.last_flip;
+    timing_add(&metrics->present, (flipped - link->received_at) * 1000.0);
+    if (link->broken) {
+        return;
+    }
+
+    const struct ids_frame_ack ack = {
+        .frame_id = link->frame_id,
+        .present_us = span_microseconds(link->received_at, flipped),
+        .ack_delay_us = span_microseconds(flipped, monotonic_seconds()),
+    };
+    uint8_t bytes[IDS_ACK_SIZE];
+    ids_frame_ack_encode(bytes, &ack);
+    const ssize_t sent = send(link->fd, bytes, sizeof(bytes),
+                              MSG_DONTWAIT | MSG_NOSIGNAL);
+    /* A full socket drops this record, and so does a sender that never
+     * reads. Part of a record would leave the sender unable to find the
+     * next one, so none follow it. */
+    if (sent > 0 && (size_t)sent != sizeof(bytes)) {
+        link->broken = true;
+    }
 }
 
 static int renderer_complete_pending_flip(struct renderer *renderer,
@@ -1333,53 +1627,87 @@ static int renderer_complete_pending_flip(struct renderer *renderer,
     return 0;
 }
 
+/*
+ * Uploads one update and shows it. A NULL slot redraws the whole panel from
+ * the textures as they are, for a brightness or Night Shift change while no
+ * frames arrive; call it only after a first frame reached the panel.
+ */
 static int renderer_present(struct renderer *renderer,
                             const struct frame_slot *slot,
                             bool present_to_kms,
                             double *render_ms)
 {
-    const struct ids_frame_header *header = &slot->header;
-    const uint8_t *plane_y = slot->plane_y;
+    const struct ids_frame_header *header = slot != NULL ? &slot->header : NULL;
     struct damage_set current_damage;
-    damage_set_from_update(header->rect_count, slot->rects, &current_damage);
+    damage_set_from_update(header != NULL ? header->rect_count : 0u,
+                           slot != NULL ? slot->rects : NULL,
+                           &current_damage);
     if (renderer->brightness_redraw_pending) {
         current_damage.full = true;
         current_damage.rect_count = 0u;
     }
     const double render_start = monotonic_seconds();
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, renderer->texture_yuv422);
+    /* One RGBA8 texel holds a 4:2:2 pixel pair or one 10-bit pixel. */
+    const uint32_t fourcc =
+        header != NULL ? header->fourcc : renderer->last_fourcc;
+    const bool rgb10 = fourcc == FRAME_FOURCC_L10R;
+    if (rgb10 && !renderer->rgb10_frames) {
+        fprintf(stderr, "renderer was not built for 10-bit frames\n");
+        return -1;
+    }
+    const uint32_t pixels_per_texel = rgb10 ? 1u : 2u;
+    const size_t bytes_per_pixel = rgb10 ? 4u : 2u;
 
-    if (header->rect_count == 0u) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glActiveTexture(rgb10 ? GL_TEXTURE3 : GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D,
+                  rgb10 ? renderer->texture_rgb10 : renderer->texture_yuv422);
+
+    if (header == NULL) {
+        /* A redraw: the textures already hold the picture. */
+    } else if (header->rect_count == 0u) {
+        const uint8_t *plane_y = slot->plane_y;
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-                        (GLsizei)(IDISPLAY_WIDTH / 2u),
+                        (GLsizei)(IDISPLAY_WIDTH / pixels_per_texel),
                         (GLsizei)IDISPLAY_HEIGHT,
                         GL_RGBA, GL_UNSIGNED_BYTE, plane_y);
     } else {
+        const uint8_t *plane_y = slot->plane_y;
         size_t payload_offset = 0u;
         for (uint32_t i = 0; i < header->rect_count; ++i) {
             const struct ids_rect *rect = &slot->rects[i];
             glTexSubImage2D(
                 GL_TEXTURE_2D, 0,
-                (GLint)(rect->x / 2u),
+                (GLint)(rect->x / pixels_per_texel),
                 (GLint)rect->y,
-                (GLsizei)(rect->width / 2u),
+                (GLsizei)(rect->width / pixels_per_texel),
                 (GLsizei)rect->height,
                 GL_RGBA, GL_UNSIGNED_BYTE,
                 plane_y + payload_offset);
             payload_offset +=
                 (size_t)rect->width *
-                (size_t)rect->height * 2u;
+                (size_t)rect->height * bytes_per_pixel;
         }
     }
 
-    glUseProgram(renderer->program_yuv422);
-    glUniform1i(renderer->uniform_yuv422, 2);
-    glUniform1f(
-        renderer->uniform_brightness_yuv422,
-        (GLfloat)brightness_software_scale(renderer->brightness_unit));
+    renderer->last_fourcc = fourcc;
+
+    const GLfloat brightness =
+        (GLfloat)brightness_software_scale(renderer->brightness_unit);
+    const GLfloat tint_g = renderer->night ? NIGHT_TINT_G : 1.0f;
+    const GLfloat tint_b = renderer->night ? NIGHT_TINT_B : 1.0f;
+    if (rgb10) {
+        glUseProgram(renderer->program_rgb10);
+        glUniform1i(renderer->uniform_rgb10, 3);
+        glUniform1f(renderer->uniform_brightness_rgb10, brightness);
+        glUniform3f(renderer->uniform_tint_rgb10, NIGHT_TINT_R, tint_g, tint_b);
+    } else {
+        glUseProgram(renderer->program_yuv422);
+        glUniform1i(renderer->uniform_yuv422, 2);
+        glUniform1f(renderer->uniform_brightness_yuv422, brightness);
+        glUniform3f(renderer->uniform_tint_yuv422, NIGHT_TINT_R, tint_g, tint_b);
+    }
 
     glViewport(0, 0, (GLsizei)IDISPLAY_WIDTH,
                (GLsizei)IDISPLAY_HEIGHT);
@@ -1495,6 +1823,26 @@ static int renderer_present(struct renderer *renderer,
     }
 
     if (!renderer->modeset_active) {
+        /* A 10-bit buffer reaches the panel as 10 bits only when the link
+         * may carry them; amdgpu caps "max bpc" at 8 by default. The kernel
+         * still lowers the depth itself when the link lacks bandwidth. */
+        if (renderer->scanout_format == GBM_FORMAT_XRGB2101010 &&
+            !renderer->max_bpc_raised) {
+            uint64_t previous = 0u;
+            const int raised = idisplay_raise_max_bpc(
+                renderer->drm_fd, renderer->target->connector_id, 10u,
+                &previous);
+            if (raised > 0) {
+                renderer->max_bpc_raised = true;
+                renderer->previous_max_bpc = previous;
+                printf("connector max bpc: %llu -> 10\n",
+                       (unsigned long long)previous);
+            } else if (raised < 0) {
+                fprintf(stderr, "could not raise max bpc to 10: %s\n",
+                        strerror(errno));
+            }
+        }
+
         uint32_t connector_id = renderer->target->connector_id;
         drmModeModeInfo mode = renderer->target->mode;
         if (drmModeSetCrtc(renderer->drm_fd, renderer->target->crtc_id,
@@ -1600,6 +1948,11 @@ static void print_metrics(const struct stream_metrics *metrics,
            mailbox->max_ready_count);
     printf("A/V sync catch-up drops: %llu\n",
            (unsigned long long)metrics->sync_drops);
+    printf("late-latch: skipped=%llu waited=%llu\n",
+           (unsigned long long)metrics->latch_skips,
+           (unsigned long long)metrics->latch_waits);
+    printf("last byte to panel: mean=%.3f ms max=%.3f ms\n",
+           timing_mean(&metrics->present), metrics->present.max_ms);
     printf("presentation skipped frame IDs: %llu\n",
            (unsigned long long)metrics->presentation_skips);
     printf("presentation order errors: %llu\n",
@@ -1657,6 +2010,29 @@ static int self_test(void)
     struct frame_mailbox mailbox;
     SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
+    /* A flipped frame is reported on the sender's end of the socket, with
+     * the 20 ms between its last byte and the flip. */
+    struct stream_metrics metrics = {0};
+    struct frame_ack_link ack_link = {
+        .fd = sockets[0], .pending = true, .frame_id = 7u, .received_at = 1.0,
+    };
+    flip_clock.last_flip = 1.02;
+    frame_ack_send(&ack_link, &metrics);
+    uint8_t ack_bytes[IDS_ACK_SIZE];
+    struct ids_frame_ack ack = {0};
+    SELF_TEST_CHECK(read(sockets[1], ack_bytes, sizeof(ack_bytes)) ==
+                    (ssize_t)sizeof(ack_bytes));
+    SELF_TEST_CHECK(ids_frame_ack_decode(ack_bytes, &ack) == IDS_RECORD_OK);
+    SELF_TEST_CHECK(ack.frame_id == 7u && ack.present_us >= 19999u &&
+                    ack.present_us <= 20001u && ack.ack_delay_us > 0u);
+    SELF_TEST_CHECK(!ack_link.pending && metrics.present.count == 1u);
+    frame_ack_send(&ack_link, &metrics);
+    SELF_TEST_CHECK(metrics.present.count == 1u);
+    SELF_TEST_CHECK(!frame_mailbox_wait_ready_until(
+        &mailbox, monotonic_seconds() + 0.005));
+    uint32_t ready_bytes = 0u;
+    SELF_TEST_CHECK(!frame_mailbox_next_ready_bytes(&mailbox, &ready_bytes));
+
     const struct ids_cursor_record cursor = {.x = 320u, .y = 240u, .visible = 1u};
     ids_cursor_record_encode(raw, &cursor);
     SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
@@ -1671,6 +2047,80 @@ static int self_test(void)
     close(sockets[0]);
     close(sockets[1]);
 
+    /* A 10-bit delta is accepted; a 4:2:2 delta after it ends the session,
+     * since it cannot build on 10-bit frames. */
+    SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
+    struct ids_frame_header header = {
+        .width = IDISPLAY_WIDTH,
+        .height = IDISPLAY_HEIGHT,
+        .fourcc = FRAME_FOURCC_L10R,
+        .plane_count = 1u,
+        .stride_y = FRAME_RGB10_STRIDE,
+        .size_y = 3u * 2u * 4u,
+        .rect_count = 1u,
+    };
+    const struct ids_rect rect = {.x = 1u, .y = 1u, .width = 3u, .height = 2u};
+    uint8_t rect_bytes[FRAME_RECT_DESCRIPTOR_SIZE];
+    uint8_t pixels[3u * 2u * 4u] = {0};
+    ids_rect_encode(rect_bytes, &rect);
+    ids_frame_header_encode(raw, &header);
+    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
+    SELF_TEST_CHECK(write(sockets[1], rect_bytes, sizeof(rect_bytes)) ==
+                    (ssize_t)sizeof(rect_bytes));
+    SELF_TEST_CHECK(write(sockets[1], pixels, sizeof(pixels)) ==
+                    (ssize_t)sizeof(pixels));
+    header.frame_id = 1u;
+    header.fourcc = FRAME_FOURCC_YUVF;
+    header.stride_y = FRAME_YUV422_STRIDE;
+    header.size_y = 4u * 2u * 2u;
+    ids_frame_header_encode(raw, &header);
+    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
+    puts("self-test: the next rejection is expected");
+    receiver_thread_main(&mailbox);
+    SELF_TEST_CHECK(mailbox.closed && mailbox.failed);
+    SELF_TEST_CHECK(mailbox.ready_count == 1u);
+    SELF_TEST_CHECK(mailbox.session_fourcc == FRAME_FOURCC_L10R);
+    frame_mailbox_destroy(&mailbox);
+    close(sockets[0]);
+    close(sockets[1]);
+
+    /* Night Shift bytes share the brightness pipe without moving the
+     * brightness, and only a change asks for a redraw. */
+    int night_pipe[2];
+    SELF_TEST_CHECK(pipe(night_pipe) == 0);
+    struct renderer panel = {0};
+    SELF_TEST_CHECK(renderer_configure_brightness(&panel, night_pipe[0]) == 0);
+    const uint8_t night_on[] = {40u, IDS_WORKER_NIGHT_ON};
+    SELF_TEST_CHECK(write(night_pipe[1], night_on, sizeof(night_on)) ==
+                    (ssize_t)sizeof(night_on));
+    SELF_TEST_CHECK(renderer_drain_brightness(&panel) == 0);
+    SELF_TEST_CHECK(panel.night && panel.brightness_unit == 40u &&
+                    panel.brightness_redraw_pending);
+    panel.brightness_redraw_pending = false;
+    const uint8_t night_again = IDS_WORKER_NIGHT_ON;
+    SELF_TEST_CHECK(write(night_pipe[1], &night_again, 1u) == 1);
+    SELF_TEST_CHECK(renderer_drain_brightness(&panel) == 0);
+    SELF_TEST_CHECK(panel.night && !panel.brightness_redraw_pending);
+    const uint8_t night_off = IDS_WORKER_NIGHT_OFF;
+    SELF_TEST_CHECK(write(night_pipe[1], &night_off, 1u) == 1);
+    SELF_TEST_CHECK(renderer_drain_brightness(&panel) == 0);
+    SELF_TEST_CHECK(!panel.night && panel.brightness_redraw_pending &&
+                    panel.brightness_unit == 40u);
+    close(night_pipe[0]);
+    close(night_pipe[1]);
+
+    /* With nothing to show, the display loop gets control back after one
+     * wait, so it can apply that change to a still picture. */
+    SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
+    bool idle = false;
+    SELF_TEST_CHECK(frame_mailbox_acquire_next(&mailbox, &idle) == NULL);
+    SELF_TEST_CHECK(idle);
+    frame_mailbox_destroy(&mailbox);
+    close(sockets[0]);
+    close(sockets[1]);
+
     puts("imac5k-stream self-test passed");
     return 0;
 }
@@ -1681,10 +2131,33 @@ static void usage(const char *program)
            "[--brightness-fd FD] [--self-test]\n",
            program);
     puts("");
-    puts("receives iDisplay 5120x2880 packed 4:2:2/yuvf updates");
-    puts("them to XRGB with Radeon GLES before stitched-panel page flips");
+    puts("receives iDisplay 5120x2880 updates, packed 4:2:2 (yuvf) or");
+    puts("10-bit RGB (l10r), and converts them with Radeon GLES before");
+    puts("stitched-panel page flips (XRGB2101010 for 10-bit sessions)");
     printf("default bind: %s\n", DEFAULT_BIND);
     puts("--self-test validates transport and damage history without DRM access");
+}
+
+/*
+ * The worker builds its renderer for 4:2:2 before a sender connects. A 10-bit
+ * session rebuilds it once, before the first page flip, keeping the
+ * brightness pipe and the last brightness it read.
+ */
+static int renderer_rebuild(struct renderer *renderer, int drm_fd,
+                            const struct idisplay_scanout_target *target,
+                            bool rgb10_frames, bool deep_scanout)
+{
+    const int brightness_fd = renderer->brightness_fd;
+    const uint8_t brightness_unit = renderer->brightness_unit;
+    const bool night = renderer->night;
+    renderer_destroy(renderer);
+    const int result =
+        renderer_init(renderer, drm_fd, target, rgb10_frames, deep_scanout);
+    renderer->brightness_fd = brightness_fd;
+    renderer->brightness_unit = brightness_unit;
+    renderer->night = night;
+    renderer->brightness_redraw_pending = false;
+    return result;
 }
 
 int main(int argc, char **argv)
@@ -1764,6 +2237,10 @@ int main(int argc, char **argv)
     struct idisplay_scanout_target target = {0};
     struct stream_metrics metrics = {0};
     struct idisplay_audio_sink *audio_sink = NULL;
+    struct frame_ack_link ack_link = {.fd = -1};
+    struct present_cost present_cost = PRESENT_COST_INITIAL;
+    double refresh_period = 0.0;
+    bool late_latch = false;
 
     drm_fd = open(device, O_RDWR | O_CLOEXEC);
     if (drm_fd < 0) {
@@ -1788,6 +2265,24 @@ int main(int argc, char **argv)
            target.connector_id, target.crtc_id, target.mode.hdisplay,
            target.mode.vdisplay, target.mode.vrefresh);
 
+    /* latch_decide counts vblanks on from the kernel's flip stamps, so it
+     * needs them on this process's clock. IDISPLAY_LATE_LATCH=0 turns it
+     * off and flips every frame as it is picked up. */
+    uint64_t monotonic_stamps = 0u;
+    flip_clock.monotonic =
+        drmGetCap(drm_fd, DRM_CAP_TIMESTAMP_MONOTONIC,
+                  &monotonic_stamps) == 0 && monotonic_stamps == 1u;
+    refresh_period = refresh_period_seconds(
+        target.mode.clock, target.mode.htotal, target.mode.vtotal,
+        target.mode.vrefresh);
+    const char *latch_setting = getenv("IDISPLAY_LATE_LATCH");
+    late_latch = flip_clock.monotonic && refresh_period > 0.0 &&
+                 !(latch_setting != NULL && strcmp(latch_setting, "0") == 0);
+    printf("present timing: refresh=%.3f ms flip stamps=%s late-latch=%s\n",
+           refresh_period * 1000.0,
+           flip_clock.monotonic ? "monotonic" : "unusable",
+           late_latch ? "on" : "off");
+
     if (disable_target_crtc(drm_fd, &target) != 0) {
         fprintf(stderr, "failed to power down idle panel CRTC %u: %s\n",
                 target.crtc_id, strerror(errno));
@@ -1795,7 +2290,7 @@ int main(int argc, char **argv)
     }
     puts("idle panel scanout disabled; waiting for source");
 
-    if (renderer_init(&renderer, drm_fd, &target) != 0) {
+    if (renderer_init(&renderer, drm_fd, &target, false, false) != 0) {
         goto cleanup;
     }
     if (renderer_configure_brightness(&renderer, brightness_fd) != 0) {
@@ -1814,7 +2309,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    printf("listening on %s for 5120x2880 yuvf frames\n", bind_address);
+    printf("listening on %s for 5120x2880 yuvf/l10r frames\n", bind_address);
     fflush(stdout);
 
     client_fd = accept4(listener_fd, NULL, NULL, SOCK_CLOEXEC);
@@ -1825,6 +2320,16 @@ int main(int argc, char **argv)
         }
         perror("accept4");
         goto cleanup;
+    }
+
+    /* Frame acks are 32 bytes each and time-critical: Nagle would hold one
+     * back until the sender acknowledged the one before, and the sender
+     * would count that wait as display latency. */
+    const int no_delay = 1;
+    if (setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
+                   &no_delay, sizeof(no_delay)) != 0) {
+        fprintf(stderr, "warning: setsockopt(TCP_NODELAY) failed: %s\n",
+                strerror(errno));
     }
 
     /* Identify a capable receiver before allocating the 5K mailbox and modesetting. */
@@ -1851,10 +2356,18 @@ int main(int argc, char **argv)
     frame_mailbox_initialized = true;
     frame_mailbox.cursor = &cursor;
     frame_mailbox.crtc_id = target.crtc_id;
-    char cursor_flag = '0';
+    ack_link.fd = client_fd;
+    /* The cursor byte, then the layouts this worker shows besides 4:2:2.
+     * One write, so a sender that waits briefly for the second part gets
+     * both together. Older senders read the cursor byte only. */
+    uint8_t greeting[1u + IDS_FORMATS_MESSAGE_SIZE];
+    greeting[0] = '0';
     if (idisplay_overlay_present(&startup, drm_fd, &target, NULL)
-        && idisplay_cursor_init(&cursor, drm_fd, target.crtc_id)) cursor_flag = '1';
-    if (send(client_fd, &cursor_flag, 1, MSG_NOSIGNAL) != 1) goto cleanup;
+        && idisplay_cursor_init(&cursor, drm_fd, target.crtc_id)) greeting[0] = '1';
+    memcpy(greeting + 1, IDS_FORMATS_MAGIC, 8);
+    greeting[1u + 8u] = IDS_FORMAT_L10R;
+    if (send(client_fd, greeting, sizeof(greeting), MSG_NOSIGNAL)
+        != (ssize_t)sizeof(greeting)) goto cleanup;
 
 
     const int thread_result =
@@ -1868,7 +2381,54 @@ int main(int argc, char **argv)
     receiver_started = true;
 
     while (!stop_requested) {
-        struct frame_slot *slot = frame_mailbox_acquire_next(&frame_mailbox);
+        /* Nothing follows the frame being flipped: report it once it is on
+         * the panel, not whenever the next frame happens to arrive. */
+        if (renderer.flip_pending &&
+            !frame_mailbox_wait_ready_until(
+                &frame_mailbox,
+                monotonic_seconds() +
+                    (refresh_period > 0.0 ? refresh_period : 0.017) +
+                    0.003)) {
+            double idle_flip_ms = 0.0;
+            const int idle_flip_result =
+                renderer_complete_pending_flip(&renderer, true,
+                                               &idle_flip_ms);
+            if (idle_flip_result == -2 && stop_requested) {
+                result = 0;
+                break;
+            }
+            if (idle_flip_result != 0) {
+                break;
+            }
+            frame_ack_send(&ack_link, &metrics);
+        }
+
+        bool idle = false;
+        struct frame_slot *slot =
+            frame_mailbox_acquire_next(&frame_mailbox, &idle);
+        if (slot == NULL && idle) {
+            /* Nothing new to show: apply a brightness or Night Shift change
+             * to the picture already on the panel. */
+            if (renderer_drain_brightness(&renderer) != 0) {
+                break;
+            }
+            if (renderer.brightness_redraw_pending && renderer.modeset_active) {
+                double idle_flip_ms = 0.0;
+                const int idle_flip =
+                    renderer_complete_pending_flip(&renderer, true, &idle_flip_ms);
+                if (idle_flip == -2 && stop_requested) {
+                    result = 0;
+                    break;
+                }
+                frame_ack_send(&ack_link, &metrics);
+                double idle_render_ms = 0.0;
+                if (idle_flip != 0 ||
+                    renderer_present(&renderer, NULL, true, &idle_render_ms) != 0) {
+                    break;
+                }
+            }
+            continue;
+        }
         if (slot == NULL) {
             pthread_mutex_lock(&frame_mailbox.mutex);
             const bool closed = frame_mailbox.closed;
@@ -1886,6 +2446,15 @@ int main(int argc, char **argv)
                 }
             }
             break;
+        }
+
+        /* The first 10-bit frame, before anything reached the panel. */
+        if (!renderer.modeset_active && !renderer.rgb10_frames &&
+            slot->header.fourcc == FRAME_FOURCC_L10R) {
+            if (renderer_rebuild(&renderer, drm_fd, &target, true, true) != 0) {
+                fprintf(stderr, "failed to build the 10-bit renderer\n");
+                break;
+            }
         }
 
         const double frame_start = monotonic_seconds();
@@ -1920,30 +2489,102 @@ int main(int argc, char **argv)
         if (flip_result != 0) {
             break;
         }
+        frame_ack_send(&ack_link, &metrics);
 
         if (renderer_drain_brightness(&renderer) != 0) {
             break;
         }
 
+        /* A 10-bit session never drops the frame that sets the mode: if
+         * the kernel refuses the 10-bit buffer, that full frame is shown
+         * again on an 8-bit one. */
         const bool drop_late_frame =
+            !(renderer.rgb10_frames && !renderer.modeset_active) &&
             audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS &&
             frame_mailbox_has_ready(&frame_mailbox);
 
+        /* Whether this frame is flipped or only applied: latch_decide in
+         * imac5k-core.h. The frame that sets the mode is always shown. A
+         * wait ends when a frame arrives or its time is up, so two rounds
+         * decide; the bound covers a wait that returns early. */
+        bool superseded = false;
+        bool waited = false;
+        for (int round = 0;
+             round < 4 && late_latch && renderer.modeset_active &&
+             !drop_late_frame && !stop_requested;
+             ++round) {
+            const double now = monotonic_seconds();
+            uint32_t newer_bytes = slot->header.size_y;
+            const bool newer_ready =
+                frame_mailbox_next_ready_bytes(&frame_mailbox, &newer_bytes);
+            const bool every_refresh =
+                slot->arrival_gap > refresh_period * 0.5 &&
+                slot->arrival_gap < refresh_period * 1.5;
+            const struct latch_input latch = {
+                .now = now,
+                .next_vblank = next_vblank_after(
+                    now, flip_clock.last_vblank, refresh_period),
+                .received_at = slot->received_at,
+                .source_interval = every_refresh ? refresh_period : 0.0,
+                .newer_ready = newer_ready,
+                .cost_in_hand_ms = present_cost_estimate_ms(
+                    &present_cost, slot->header.size_y),
+                .cost_newer_ms = present_cost_estimate_ms(
+                    &present_cost, newer_bytes),
+            };
+            const struct latch_decision decision = latch_decide(&latch);
+            if (decision.action != LATCH_WAIT) {
+                superseded = decision.action == LATCH_SKIP;
+                break;
+            }
+            waited = true;
+            (void)frame_mailbox_wait_ready_until(
+                &frame_mailbox, decision.wait_until);
+        }
+        if (waited) {
+            metrics.latch_waits += 1u;
+        }
+        const bool skip_scanout = drop_late_frame || superseded;
+
         double render_ms = 0.0;
-        const int present_result =
+        int present_result =
             renderer_present(
                 &renderer,
                 slot,
-                !drop_late_frame,
+                !skip_scanout,
                 &render_ms);
+        if (present_result != 0 && renderer.rgb10_frames &&
+            renderer.scanout_format == GBM_FORMAT_XRGB2101010 &&
+            !renderer.modeset_active && slot->header.rect_count == 0u) {
+            fputs("10-bit scanout refused; showing 10-bit frames on an "
+                  "8-bit scanout\n", stderr);
+            if (renderer_rebuild(&renderer, drm_fd, &target, true, false) != 0) {
+                break;
+            }
+            present_result =
+                renderer_present(&renderer, slot, true, &render_ms);
+        }
         if (present_result != 0) {
             break;
         }
+        present_cost_observe(&present_cost, slot->header.size_y, render_ms);
 
-        if (drop_late_frame) {
-            metrics.sync_drops += 1u;
+        if (skip_scanout) {
+            if (drop_late_frame) {
+                metrics.sync_drops += 1u;
+            } else {
+                metrics.latch_skips += 1u;
+            }
             frame_mailbox_release_display(&frame_mailbox, slot);
             continue;
+        }
+
+        /* The first frame sets the mode without a flip, so it has no
+         * flip stamp to report. */
+        if (renderer.flip_pending) {
+            ack_link.pending = true;
+            ack_link.frame_id = slot->header.frame_id;
+            ack_link.received_at = slot->received_at;
         }
 
         const double frame_end = monotonic_seconds();
@@ -1987,7 +2628,8 @@ int main(int argc, char **argv)
 
             printf("visible frames=%llu received=%llu queued=%zu "
                    "recv=%.2fms sync_wait=%.2fms render=%.2fms "
-                   "flip=%.2fms total=%.2fms "
+                   "flip=%.2fms total=%.2fms to_panel=%.2fms "
+                   "latch_skips=%llu "
                    "av_delta=%+.2fms audio_buffer_error=%+.2fms\n",
                    (unsigned long long)metrics.frames,
                    (unsigned long long)received_frames,
@@ -1997,6 +2639,8 @@ int main(int argc, char **argv)
                    timing_mean(&metrics.render),
                    timing_mean(&metrics.flip),
                    timing_mean(&metrics.total),
+                   timing_mean(&metrics.present),
+                   (unsigned long long)metrics.latch_skips,
                    audio_sync_ms,
                    idisplay_audio_sink_buffer_error_ms(audio_sink));
         }

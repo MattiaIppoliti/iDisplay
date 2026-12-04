@@ -1,7 +1,31 @@
 import CoreVideo
 import Darwin
 import Foundation
+import IDisplayWire
 import Metal
+
+/// How the appliance's frames are laid out on the wire; IDisplayWire.h
+/// describes both. A session keeps one layout from its first frame.
+public enum ApplianceFrameFormat: Sendable, Equatable {
+    /// Full-range BT.709 4:2:2, 8 bits, two bytes a pixel. The default: half
+    /// the bytes of `rgb10`, so it keeps 60 fps on a busy screen.
+    case yuv422
+    /// RGB, 10 bits a channel, one little-endian word a pixel (CoreVideo
+    /// 'l10r'). Every pixel keeps its own colour; full frames are twice the
+    /// size of `yuv422`.
+    case rgb10
+
+    var bytesPerPixel: Int { self == .yuv422 ? 2 : 4 }
+    /// Pixels in one 32-bit word of the converted frame.
+    var pixelsPerWord: Int { self == .yuv422 ? 2 : 1 }
+    var fourCC: OSType { self == .yuv422 ? IDS_FOURCC_YUVF : IDS_FOURCC_L10R }
+    /// What ScreenCaptureKit should deliver for this layout.
+    public var capturePixelFormat: OSType {
+        self == .yuv422 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_ARGB2101010LEPacked
+    }
+    var sourceMetalFormat: MTLPixelFormat { self == .yuv422 ? .bgra8Unorm : .bgr10a2Unorm }
+    var name: String { self == .yuv422 ? "4:2:2" : "10-bit RGB" }
+}
 
 struct IDisplayDamageRefinementResult {
     let decision: IDisplayDamageDecision
@@ -21,8 +45,8 @@ private struct IDisplayTileRunKey: Hashable {
 func iDisplayDamageRegionsFromTileFlags(
     _ flags: [UInt32],
     tileSize: Int = 64,
-    frameWidth: Int = YUV422Converter.width,
-    frameHeight: Int = YUV422Converter.height,
+    frameWidth: Int = ApplianceFrameConverter.width,
+    frameHeight: Int = ApplianceFrameConverter.height,
     maximumRegions: Int? = nil
 ) -> [IDisplayDamageRegion] {
     precondition(tileSize > 0)
@@ -147,11 +171,16 @@ private func iDisplayDamageRegionsFromGroupedTileFlags(
     return regions
 }
 
-final class YUV422Converter: @unchecked Sendable {
+/// Turns ScreenCaptureKit frames into the appliance's wire layout on the
+/// GPU, and keeps the last sent frame to drop damage that did not change a
+/// single wire byte.
+final class ApplianceFrameConverter: @unchecked Sendable {
     static let width = 5120
     static let height = 2880
-    static let stride = width * 2
-    static let byteCount = stride * height
+
+    let format: ApplianceFrameFormat
+    var stride: Int { Self.width * format.bytesPerPixel }
+    var byteCount: Int { stride * Self.height }
 
     private static let tileSize = 64
     private static let tileColumns = width / tileSize
@@ -178,6 +207,10 @@ final class YUV422Converter: @unchecked Sendable {
         uint width;
         uint height;
     };
+
+    // Pixels in one 32-bit word of the converted frame: 2 for 4:2:2 pairs,
+    // 1 for 10-bit RGB. Fixed when the pipeline is built.
+    constant uint pixelsPerWord [[function_constant(0)]];
 
     inline uchar pack_unorm(float value)
     {
@@ -231,6 +264,27 @@ final class YUV422Converter: @unchecked Sendable {
         );
     }
 
+    // 'l10r' wire word: blue in bits 0-9, green 10-19, red 20-29, top bits 0.
+    kernel void rgb10_to_wire(
+        texture2d<float, access::read> source [[texture(0)]],
+        device uint *destination [[buffer(0)]],
+        constant DamageRegion &region [[buffer(1)]],
+        uint2 position [[thread_position_in_grid]])
+    {
+        if (position.x >= region.width || position.y >= region.height) {
+            return;
+        }
+
+        const uint x = region.x + position.x;
+        const uint y = region.y + position.y;
+        const uint3 v = uint3(clamp(
+            source.read(uint2(x, y)).rgb * 1023.0f + 0.5f,
+            0.0f,
+            1023.0f
+        ));
+        destination[y * 5120u + x] = (v.r << 20) | (v.g << 10) | v.b;
+    }
+
     kernel void mark_changed_tiles(
         device const uchar4 *current [[buffer(0)]],
         device const uchar4 *reference [[buffer(1)]],
@@ -246,7 +300,7 @@ final class YUV422Converter: @unchecked Sendable {
         constexpr uint tileCount = tilesWide * tilesHigh;
         constexpr uint frameWidth = 5120u;
         constexpr uint frameHeight = 2880u;
-        constexpr uint pairsPerRow = frameWidth / 2u;
+        const uint wordsPerRow = frameWidth / pixelsPerWord;
 
         const uint tileIndex = groupPosition.x;
         if (tileIndex >= tileCount) {
@@ -294,8 +348,8 @@ final class YUV422Converter: @unchecked Sendable {
                 uint deltaSum = 0u;
                 uint maxDelta = 0u;
 
-                for (uint x = x0; x < x1; x += 2u) {
-                    const uint pairIndex = y * pairsPerRow + x / 2u;
+                for (uint x = x0; x < x1; x += pixelsPerWord) {
+                    const uint pairIndex = y * wordsPerRow + x / pixelsPerWord;
                     const uchar4 now = current[pairIndex];
                     const uchar4 before = reference[pairIndex];
                     const uint4 delta = uint4(
@@ -359,21 +413,21 @@ final class YUV422Converter: @unchecked Sendable {
         }
     }
 
-    kernel void copy_yuv422_region(
+    kernel void copy_wire_region(
         device const uchar4 *source [[buffer(0)]],
         device uchar4 *destination [[buffer(1)]],
         constant DamageRegion &region [[buffer(2)]],
         uint2 position [[thread_position_in_grid]])
     {
-        const uint pairsWide = region.width / 2u;
-        if (position.x >= pairsWide || position.y >= region.height) {
+        const uint wordsWide = region.width / pixelsPerWord;
+        if (position.x >= wordsWide || position.y >= region.height) {
             return;
         }
 
-        const uint x = region.x + position.x * 2u;
         const uint y = region.y + position.y;
-        const uint pairIndex = y * 2560u + x / 2u;
-        destination[pairIndex] = source[pairIndex];
+        const uint index =
+            y * (5120u / pixelsPerWord) + region.x / pixelsPerWord + position.x;
+        destination[index] = source[index];
     }
     """
 
@@ -388,7 +442,9 @@ final class YUV422Converter: @unchecked Sendable {
     private let threadsPerThreadgroup: MTLSize
     private var referenceReady = false
 
-    init() throws {
+    init(format: ApplianceFrameFormat = .yuv422) throws {
+        self.format = format
+        let byteCount = Self.width * format.bytesPerPixel * Self.height
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw IDisplayCaptureError(
                 "Metal is unavailable for BGRA->4:2:2 conversion"
@@ -412,23 +468,29 @@ final class YUV422Converter: @unchecked Sendable {
             )
         }
 
-        guard let function = library.makeFunction(name: "bgra_to_yuv422") else {
+        let conversionName = format == .yuv422 ? "bgra_to_yuv422" : "rgb10_to_wire"
+        guard let function = library.makeFunction(name: conversionName) else {
             throw IDisplayCaptureError(
-                "Metal BGRA->4:2:2 kernel is missing"
+                "Metal \(format.name) conversion kernel is missing"
             )
         }
-        guard let diffFunction = library.makeFunction(
-            name: "mark_changed_tiles"
-        ) else {
-            throw IDisplayCaptureError(
-                "Metal content-damage kernel is missing"
+        let constants = MTLFunctionConstantValues()
+        var pixelsPerWord = UInt32(format.pixelsPerWord)
+        constants.setConstantValue(&pixelsPerWord, type: .uint, index: 0)
+        let diffFunction: MTLFunction
+        let referenceCopyFunction: MTLFunction
+        do {
+            diffFunction = try library.makeFunction(
+                name: "mark_changed_tiles",
+                constantValues: constants
             )
-        }
-        guard let referenceCopyFunction = library.makeFunction(
-            name: "copy_yuv422_region"
-        ) else {
+            referenceCopyFunction = try library.makeFunction(
+                name: "copy_wire_region",
+                constantValues: constants
+            )
+        } catch {
             throw IDisplayCaptureError(
-                "Metal 4:2:2 reference-copy kernel is missing"
+                "Metal content-damage kernels are missing: \(error)"
             )
         }
 
@@ -464,7 +526,7 @@ final class YUV422Converter: @unchecked Sendable {
         }
 
         guard let outputBuffer = device.makeBuffer(
-            length: Self.byteCount,
+            length: byteCount,
             options: .storageModeShared
         ) else {
             throw IDisplayCaptureError(
@@ -473,7 +535,7 @@ final class YUV422Converter: @unchecked Sendable {
         }
 
         guard let referenceBuffer = device.makeBuffer(
-            length: Self.byteCount,
+            length: byteCount,
             options: .storageModePrivate
         ) else {
             throw IDisplayCaptureError(
@@ -723,7 +785,7 @@ final class YUV422Converter: @unchecked Sendable {
             )
             encoder.dispatchThreads(
                 MTLSize(
-                    width: region.width / 2,
+                    width: format == .yuv422 ? region.width / 2 : region.width,
                     height: region.height,
                     depth: 1
                 ),
@@ -770,7 +832,7 @@ final class YUV422Converter: @unchecked Sendable {
             encoder.copy(
                 from: outputBuffer, sourceOffset: 0,
                 to: referenceBuffer, destinationOffset: 0,
-                size: Self.byteCount
+                size: byteCount
             )
             encoder.endEncoding()
             commandBuffer.commit()
@@ -803,7 +865,7 @@ final class YUV422Converter: @unchecked Sendable {
             )
             encoder.dispatchThreads(
                 MTLSize(
-                    width: region.width / 2,
+                    width: region.width / format.pixelsPerWord,
                     height: region.height,
                     depth: 1
                 ),
@@ -861,12 +923,13 @@ final class YUV422Converter: @unchecked Sendable {
 
     private func validate(_ pixelBuffer: CVPixelBuffer) throws {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer)
-                == kCVPixelFormatType_32BGRA,
+                == format.capturePixelFormat,
               CVPixelBufferGetWidth(pixelBuffer) == Self.width,
               CVPixelBufferGetHeight(pixelBuffer) == Self.height,
               CVPixelBufferGetPlaneCount(pixelBuffer) == 0 else {
             throw IDisplayCaptureError(
-                "Metal 4:2:2 converter expected packed 5120x2880 BGRA"
+                "Metal \(format.name) converter expected packed 5120x2880 " +
+                (format == .yuv422 ? "BGRA" : "ARGB2101010")
             )
         }
     }
@@ -880,7 +943,7 @@ final class YUV422Converter: @unchecked Sendable {
             textureCache,
             pixelBuffer,
             nil,
-            .bgra8Unorm,
+            format.sourceMetalFormat,
             Self.width,
             Self.height,
             0,
@@ -889,7 +952,7 @@ final class YUV422Converter: @unchecked Sendable {
         guard textureStatus == kCVReturnSuccess,
               let cvTexture else {
             throw IDisplayCaptureError(
-                "failed to map ScreenCaptureKit BGRA into Metal: " +
+                "failed to map ScreenCaptureKit \(format.name) frame into Metal: " +
                 "\(textureStatus)"
             )
         }

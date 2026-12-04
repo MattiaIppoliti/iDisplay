@@ -96,10 +96,21 @@ public final class IDisplayVirtualDisplay {
 
     public let displayID: CGDirectDisplayID
 
+    /// Whether this macOS still has the private CGVirtualDisplay classes and
+    /// methods iDisplay calls. Checked at run time, never bound at launch.
+    public nonisolated static var isSupported: Bool { IDSVirtualDisplayAPIAvailable() }
+
     public init(configuration: IDisplayVirtualDisplayConfiguration) throws {
         self.configuration = configuration
 
-        let descriptor = CGVirtualDisplayDescriptor()
+        // Private API, looked up at run time: see CGVirtualDisplayPrivate.h.
+        guard let descriptor = IDSNewVirtualDisplayDescriptor(),
+              let settings = IDSNewVirtualDisplaySettings() else {
+            throw IDisplayCaptureError(
+                "this version of macOS no longer offers CGVirtualDisplay, " +
+                "so iDisplay cannot add its display"
+            )
+        }
         descriptor.setDispatchQueue(.main)
         descriptor.name = configuration.name
         // Match BetterDisplay exactly: its descriptor ceiling is 7680x4320.
@@ -117,9 +128,11 @@ public final class IDisplayVirtualDisplay {
             fputs("iDisplay virtual display terminated by WindowServer\n", stderr)
         }
 
-        display = CGVirtualDisplay(descriptor: descriptor)
+        guard let display = IDSNewVirtualDisplay(descriptor) else {
+            throw IDisplayCaptureError("macOS refused to create the iDisplay virtual display")
+        }
+        self.display = display
 
-        let settings = CGVirtualDisplaySettings()
         settings.hiDPI = 1
 
         // Match BetterDisplay's raw mode ordering as captured in LLDB.
@@ -127,12 +140,15 @@ public final class IDisplayVirtualDisplay {
         // not put 5120x2880 first.
         let backingSizes = configuration.flexibleScalingBackingSizes
 
-        settings.modes = backingSizes.map { size in
-            CGVirtualDisplayMode(
-                width: UInt(size.width),
-                height: UInt(size.height),
-                refreshRate: configuration.refreshRate
-            )
+        settings.modes = try backingSizes.map { size in
+            guard let mode = IDSNewVirtualDisplayMode(
+                UInt(size.width),
+                UInt(size.height),
+                configuration.refreshRate
+            ) else {
+                throw IDisplayCaptureError("macOS refused virtual display mode \(size.width)x\(size.height)")
+            }
+            return mode
         }
 
         fputs(
@@ -648,15 +664,33 @@ private final class TcpFrameSender: @unchecked Sendable {
     private var socketFD: Int32
     private let capabilities: UInt8?
     var supportsCursor: Bool { capabilities == 1 }
-    private let yuv422Converter: YUV422Converter
+    private let converter: ApplianceFrameConverter
+    var format: ApplianceFrameFormat { converter.format }
     private var deltaStorage: UnsafeMutableRawPointer?
     private var deltaCapacity = 0
+    /// Screen-to-screen latency from the worker's frame acks. A worker that
+    /// sends none leaves it empty.
+    let latency = ApplianceLatencyMeter()
 
-    init(target: String) throws {
-        yuv422Converter = try YUV422Converter()
+    init(target: String, preferredFormat: ApplianceFrameFormat) throws {
         let socket = try LinkSocket.open(try IDisplayTransportEndpoint(target: target), profile: .video)
         socketFD = socket
-        capabilities = Self.readCapabilities(socket)
+        let greeting = Self.readCapabilities(socket)
+        capabilities = greeting.cursor
+        // 10-bit only when the worker said it can show it; an older worker
+        // keeps getting 4:2:2.
+        let format: ApplianceFrameFormat =
+            preferredFormat == .rgb10 && greeting.formats & UInt8(IDS_FORMAT_L10R) != 0
+            ? .rgb10 : .yuv422
+        if format != preferredFormat {
+            fputs("transport: the iMac cannot show \(preferredFormat.name); sending \(format.name)\n", stderr)
+        }
+        do {
+            converter = try ApplianceFrameConverter(format: format)
+        } catch {
+            Darwin.close(socket)
+            throw error
+        }
 
         var sendBufferBytes: Int32 = 0
         var sendBufferLength = socklen_t(MemoryLayout<Int32>.size)
@@ -678,24 +712,43 @@ private final class TcpFrameSender: @unchecked Sendable {
                 stderr
             )
         }
+        // The greeting has been read; from here on the worker only writes
+        // frame acks.
+        latency.startReading(socket: socketFD)
     }
 
     // Older receivers send nothing. They continue to receive ordinary frames.
-    private static func readCapabilities(_ fd: Int32) -> UInt8? {
+    // A worker that shows more than 4:2:2 follows the cursor byte with
+    // IDS_FORMATS_MAGIC and a byte of IDS_FORMAT_* bits, in the same write;
+    // the short wait only costs time against a worker that sends neither.
+    private static func readCapabilities(_ fd: Int32) -> (cursor: UInt8?, formats: UInt8) {
         var timeout = timeval(tv_sec: 0, tv_usec: 750_000)
         let size = socklen_t(MemoryLayout<timeval>.size)
-        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return nil }
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return (nil, 0) }
         var greeting = [UInt8](repeating: 0, count: 8)
         let received = greeting.withUnsafeMutableBytes {
             recv(fd, $0.baseAddress, $0.count, MSG_WAITALL)
         }
         guard received == greeting.count,
-              greeting.elementsEqual(IDS_CAP_MAGIC.utf8) else { return nil }
+              greeting.elementsEqual(IDS_CAP_MAGIC.utf8) else { return (nil, 0) }
         timeout = timeval(tv_sec: 5, tv_usec: 0)
-        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return nil }
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return (nil, 0) }
         var flags: UInt8 = 0
-        guard recv(fd, &flags, 1, 0) == 1, flags == 48 || flags == 49 else { return nil }
-        return flags - 48
+        guard recv(fd, &flags, 1, 0) == 1, flags == 48 || flags == 49 else { return (nil, 0) }
+        return (flags - 48, readFormats(fd))
+    }
+
+    private static func readFormats(_ fd: Int32) -> UInt8 {
+        var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
+        let size = socklen_t(MemoryLayout<timeval>.size)
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, size) == 0 else { return 0 }
+        var message = [UInt8](repeating: 0, count: Int(IDS_FORMATS_MESSAGE_SIZE))
+        let received = message.withUnsafeMutableBytes {
+            recv(fd, $0.baseAddress, $0.count, MSG_WAITALL)
+        }
+        guard received == message.count,
+              message.prefix(8).elementsEqual(IDS_FORMATS_MAGIC.utf8) else { return 0 }
+        return message[8]
     }
 
     func sendCursor(x: UInt32, y: UInt32, visible: Bool) throws {
@@ -708,6 +761,7 @@ private final class TcpFrameSender: @unchecked Sendable {
     }
 
     deinit {
+        latency.stop()
         free(deltaStorage)
         if socketFD >= 0 {
             Darwin.close(socketFD)
@@ -720,7 +774,7 @@ private final class TcpFrameSender: @unchecked Sendable {
         ptsNanos: UInt64,
         decision: IDisplayDamageDecision
     ) throws -> FrameSendOutcome {
-        try sendYUV422(
+        try sendConverted(
             pixelBuffer: pixelBuffer,
             frameID: frameID,
             ptsNanos: ptsNanos,
@@ -728,25 +782,28 @@ private final class TcpFrameSender: @unchecked Sendable {
         )
     }
 
-    private func sendYUV422(
+    private func sendConverted(
         pixelBuffer: CVPixelBuffer,
         frameID: UInt64,
         ptsNanos: UInt64,
         decision: IDisplayDamageDecision
     ) throws -> FrameSendOutcome {
+        let format = converter.format
         guard CVPixelBufferGetPixelFormatType(pixelBuffer)
-                == kCVPixelFormatType_32BGRA else {
+                == format.capturePixelFormat else {
             throw IDisplayCaptureError(
-                "4:2:2 transport expected ScreenCaptureKit BGRA buffers"
+                "\(format.name) transport got a ScreenCaptureKit buffer in another pixel format"
             )
         }
-        guard CVPixelBufferGetWidth(pixelBuffer) == YUV422Converter.width,
-              CVPixelBufferGetHeight(pixelBuffer) == YUV422Converter.height,
+        guard CVPixelBufferGetWidth(pixelBuffer) == ApplianceFrameConverter.width,
+              CVPixelBufferGetHeight(pixelBuffer) == ApplianceFrameConverter.height,
               CVPixelBufferGetPlaneCount(pixelBuffer) == 0 else {
             throw IDisplayCaptureError(
-                "4:2:2 transport expected packed 5120x2880 BGRA"
+                "\(format.name) transport expected a packed 5120x2880 frame"
             )
         }
+        let stride = converter.stride
+        let byteCount = converter.byteCount
 
         let effectiveDecision: IDisplayDamageDecision
         if frameID == 0 {
@@ -760,7 +817,6 @@ private final class TcpFrameSender: @unchecked Sendable {
             effectiveDecision = decision
         }
 
-        let converter = yuv422Converter
         let conversionDamage = converter.conversionDamage(
             for: effectiveDecision
         )
@@ -785,24 +841,24 @@ private final class TcpFrameSender: @unchecked Sendable {
             let header = try ApplianceVideoRecord.frameHeader(
                 frameID: frameID,
                 ptsNanos: ptsNanos,
-                fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
+                fourCC: format.fourCC,
                 planeCount: 1,
-                stride0: YUV422Converter.stride,
+                stride0: stride,
                 stride1: 0,
-                size0: YUV422Converter.byteCount,
+                size0: byteCount,
                 size1: 0,
                 rectCount: 0
             )
 
             let start = DispatchTime.now().uptimeNanoseconds
             try sendHeader(header)
-            try sendAll(converted.base, count: YUV422Converter.byteCount)
+            try sendAll(converted.base, count: byteCount)
             let end = DispatchTime.now().uptimeNanoseconds
             try converter.commitReference(damage: conversionDamage)
 
             return .sent(
                 FrameSendResult(
-                    payloadBytes: YUV422Converter.byteCount,
+                    payloadBytes: byteCount,
                     sendDurationSeconds: Double(end - start) / 1_000_000_000,
                     conversionDurationSeconds: converted.durationSeconds,
                     packingDurationSeconds: 0,
@@ -823,7 +879,8 @@ private final class TcpFrameSender: @unchecked Sendable {
             )
 
         case let .regions(regions):
-            let payloadBytes = regions.reduce(0) { $0 + $1.pixelCount * 2 }
+            let bytesPerPixel = format.bytesPerPixel
+            let payloadBytes = regions.reduce(0) { $0 + $1.pixelCount * bytesPerPixel }
             if payloadBytes > deltaCapacity {
                 free(deltaStorage)
                 deltaStorage = malloc(payloadBytes)
@@ -847,11 +904,11 @@ private final class TcpFrameSender: @unchecked Sendable {
                     at: descriptorOffset
                 )
 
-                let rowBytes = region.width * 2
+                let rowBytes = region.width * bytesPerPixel
                 for row in 0..<region.height {
                     let sourceOffset =
-                        (region.y + row) * YUV422Converter.stride
-                        + region.x * 2
+                        (region.y + row) * stride
+                        + region.x * bytesPerPixel
                     deltaStorage
                         .advanced(by: payloadOffset)
                         .copyMemory(
@@ -869,9 +926,9 @@ private final class TcpFrameSender: @unchecked Sendable {
             let header = try ApplianceVideoRecord.frameHeader(
                 frameID: frameID,
                 ptsNanos: ptsNanos,
-                fourCC: kCVPixelFormatType_422YpCbCr8FullRange,
+                fourCC: format.fourCC,
                 planeCount: 1,
-                stride0: YUV422Converter.stride,
+                stride0: stride,
                 stride1: 0,
                 size0: payloadBytes,
                 size1: 0,
@@ -961,6 +1018,10 @@ private final class TcpFrameSender: @unchecked Sendable {
 private struct PendingTransportFrame {
     let pixelBuffer: CVPixelBuffer
     let ptsNanos: UInt64
+    /// When the oldest change this update carries was drawn. A frame that
+    /// replaces an unsent one inherits its damage, and its age with it, so
+    /// latency is measured from the change that waited longest.
+    let capturedNanos: UInt64
     let decision: IDisplayDamageDecision
 
     var damage: IDisplayPendingDamage {
@@ -993,6 +1054,10 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
     private var pendingCursor: (x: UInt32, y: UInt32, visible: Bool)?
     private var cursorWriteScheduled = false
     public var supportsCursor: Bool { sender.supportsCursor }
+    /// The layout this session sends: the one asked for, or 4:2:2 when the
+    /// worker cannot show it. ScreenCaptureKit must deliver
+    /// `format.capturePixelFormat`.
+    public var format: ApplianceFrameFormat { sender.format }
 
     public func submitCursor(x: UInt32, y: UInt32, visible: Bool) {
         guard supportsCursor else { return }
@@ -1041,8 +1106,15 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
     private var refinementChangedWireBytes: UInt64 = 0
     private var transportError: String?
 
-    public init(target: String) throws {
-        sender = try TcpFrameSender(target: target)
+    public init(target: String, preferredFormat: ApplianceFrameFormat = .yuv422) throws {
+        sender = try TcpFrameSender(target: target, preferredFormat: preferredFormat)
+    }
+
+    /// Screen-to-screen latency over the last few seconds; nil until the
+    /// iMac has reported a frame on its panel, and always nil with a worker
+    /// older than frame acks.
+    public var latency: IDisplayApplianceLatency? {
+        sender.latency.latency()
     }
 
     public var error: String? {
@@ -1051,10 +1123,14 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
         return transportError
     }
 
+    /// `capturedNanos` is when the window server displayed the frame
+    /// (`iDisplayFrameDisplayNanoseconds`); latency is measured from it.
+    /// Without it the presentation time stands in.
     public func submit(
         pixelBuffer: CVPixelBuffer,
         ptsNanos: UInt64,
-        damageRects: [CGRect]? = nil
+        damageRects: [CGRect]? = nil,
+        capturedNanos: UInt64? = nil
     ) {
         var shouldSchedule = false
 
@@ -1092,6 +1168,7 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
                 self.pendingFrame = PendingTransportFrame(
                     pixelBuffer: pixelBuffer,
                     ptsNanos: ptsNanos,
+                    capturedNanos: pendingFrame.capturedNanos,
                     decision: iDisplayMergeDamageDecision(
                         pendingFrame.decision,
                         incomingDecision
@@ -1101,6 +1178,7 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
                 pendingFrame = PendingTransportFrame(
                     pixelBuffer: pixelBuffer,
                     ptsNanos: ptsNanos,
+                    capturedNanos: capturedNanos ?? ptsNanos,
                     decision: incomingDecision
                 )
             }
@@ -1159,6 +1237,14 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
             let frameID = nextFrameID
             lock.unlock()
 
+            sender.latency.sent(
+                frameID: frameID,
+                ApplianceLatencyMeter.SentFrame(
+                    capturedNanos: frame.capturedNanos,
+                    pickedNanos: iDisplayUptimeNanoseconds(),
+                    sentNanos: 0
+                )
+            )
             do {
                 let outcome = try sender.sendFrame(
                     pixelBuffer: frame.pixelBuffer,
@@ -1179,6 +1265,10 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
                     continue
                 }
 
+                sender.latency.finished(
+                    frameID: frameID,
+                    at: iDisplayUptimeNanoseconds()
+                )
                 lock.lock()
                 nextFrameID &+= 1
                 sentFrames += 1
@@ -1226,16 +1316,22 @@ public final class IDisplayAsyncFrameTransport: @unchecked Sendable {
                     }
                     let damageText: String
                     if result.refinementApplied {
+                        let format = sender.format
                         let totalPairs =
-                            Double(YUV422Converter.width)
-                                * Double(YUV422Converter.height) / 2.0
+                            Double(ApplianceFrameConverter.width)
+                                * Double(ApplianceFrameConverter.height)
+                                / Double(format.pixelsPerWord)
                         let pairChangedPercent =
                             Double(result.refinementChangedPairCount)
                                 * 100.0 / totalPairs
                         let wireChangedPercent =
                             Double(result.refinementChangedWireByteCount)
                                 * 100.0
-                                / Double(YUV422Converter.byteCount)
+                                / Double(
+                                    ApplianceFrameConverter.width
+                                        * ApplianceFrameConverter.height
+                                        * format.bytesPerPixel
+                                )
                         damageText =
                             "candidate=\(percentText(frame.decision.pixelCount)) " +
                             "tile-coverage=\(percentText(result.decision.pixelCount)) " +

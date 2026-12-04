@@ -22,6 +22,11 @@ final class ControllerModel: ObservableObject {
     /// The receiver's display as macOS has it; nil without a session.
     @Published private(set) var display: DisplayState?
     @Published private(set) var audio = AudioState()
+    /// What the user last chose for the receiver panel, shown until the
+    /// helper's status catches up (the receiver reports, then the helper
+    /// writes, then this model reads: up to about 3 s).
+    @Published private var heldBrightness: HeldValue<Double>?
+    @Published private var heldNightShift: HeldValue<Bool>?
 
     let store: IDisplaySharedStore
     let logDirectory: URL
@@ -237,6 +242,50 @@ final class ControllerModel: ObservableObject {
         refresh()
     }
 
+    // MARK: Receiver panel and sound
+
+    /// The receiver panel's backlight, 0 to 1; nil when no session streams
+    /// or the receiver cannot report it.
+    var receiverBrightness: Double? {
+        guard isStreaming, let reported = status?.receiverBrightness else { return nil }
+        return heldBrightness?.value(at: Date()) ?? reported
+    }
+
+    /// Nil when no session streams or the receiver has no Night Shift.
+    var receiverNightShift: Bool? {
+        guard isStreaming, let reported = status?.receiverNightShift else { return nil }
+        return heldNightShift?.value(at: Date()) ?? reported
+    }
+
+    func setReceiverBrightness(_ level: Double) {
+        heldBrightness = HeldValue(level)
+        IDisplayReceiverCommand.brightness(level).post()
+    }
+
+    func setReceiverNightShift(_ enabled: Bool) {
+        heldNightShift = HeldValue(enabled)
+        IDisplayReceiverCommand.nightShift(enabled).post()
+        log("receiver Night Shift \(enabled ? "on" : "off")")
+    }
+
+    /// The default output's volume. With iDisplay Audio as the output the
+    /// helper passes it on to the receiver's speakers.
+    func setVolume(_ volume: Float) {
+        if IDisplayAudioDevices.setOutputVolume(volume) {
+            audio.volume = volume
+            // setOutputVolume unmutes when it raises the volume.
+            if volume > 0, audio.muted == true { audio.muted = false }
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        if IDisplayAudioDevices.setOutputMuted(muted) {
+            audio.muted = muted
+        } else {
+            log("could not \(muted ? "mute" : "unmute") the output")
+        }
+    }
+
     func openDisplaySettings() {
         openSettingsPane("com.apple.Displays-Settings.extension")
     }
@@ -437,13 +486,39 @@ struct AudioState: Equatable {
     var inputs: [IDisplayAudioDevice] = []
     var output: AudioObjectID?
     var input: AudioObjectID?
+    /// The default output's volume; nil when it has no volume control.
+    var volume: Float?
+    /// Nil when the default output cannot mute.
+    var muted: Bool?
 
     static func current() -> AudioState {
         AudioState(
             outputs: IDisplayAudioDevices.devices(.output),
             inputs: IDisplayAudioDevices.devices(.input),
             output: IDisplayAudioDevices.defaultDevice(.output),
-            input: IDisplayAudioDevices.defaultDevice(.input)
+            input: IDisplayAudioDevices.defaultDevice(.input),
+            volume: IDisplayAudioDevices.outputVolume,
+            muted: IDisplayAudioDevices.outputMuted
         )
+    }
+}
+
+/// A value the user just set, which wins over the reported one for a few
+/// seconds so a slider or switch does not jump back while the report is
+/// still on its way.
+struct HeldValue<Value: Equatable>: Equatable {
+    static var holdSeconds: TimeInterval { 3 }
+
+    let value: Value
+    let setAt: Date
+
+    init(_ value: Value, at setAt: Date = Date()) {
+        self.value = value
+        self.setAt = setAt
+    }
+
+    /// Nil once the hold has run out.
+    func value(at now: Date) -> Value? {
+        now.timeIntervalSince(setAt) < Self.holdSeconds ? value : nil
     }
 }

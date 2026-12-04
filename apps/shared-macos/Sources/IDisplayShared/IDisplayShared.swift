@@ -21,6 +21,21 @@ public enum IDisplayCodecPreference: String, Codable, CaseIterable, Sendable {
     case h264
 }
 
+/// Colour depth for the 5K iMac running the Linux appliance. Mac receivers
+/// get a compressed stream and ignore it.
+public enum IDisplayApplianceColour: String, Codable, CaseIterable, Sendable {
+    /// 8-bit 4:2:2, the default. Half the data of `tenBit`, so the iMac
+    /// keeps 60 fps while video plays or pages scroll.
+    case eightBit
+    /// 10-bit RGB: every pixel keeps its own colour, with no chroma shared
+    /// between neighbours. Full frames are twice as large, so video and
+    /// scrolling drop to about 30 fps at 5K.
+    case tenBit
+
+    /// The value the status reports, in bits per channel.
+    public var bitsPerChannel: Int { self == .tenBit ? 10 : 8 }
+}
+
 public struct IDisplaySettings: Codable, Equatable, Sendable {
     /// Start/Stop from the menu bar. When false the helper ends any session,
     /// removes the virtual display and waits.
@@ -32,19 +47,23 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
     public var macReceiverKeyboardEnabled: Bool
     /// Keep the Mac from idle-sleeping while a session streams.
     public var keepAwake: Bool
+    /// 8 or 10 bits for the 5K iMac. A change reconnects the session.
+    public var applianceColour: IDisplayApplianceColour
 
     public init(
         streamingEnabled: Bool = true,
         allowWiFi: Bool = false,
         codec: IDisplayCodecPreference = .automatic,
         keepAwake: Bool = true,
-        macReceiverKeyboardEnabled: Bool = false
+        macReceiverKeyboardEnabled: Bool = false,
+        applianceColour: IDisplayApplianceColour = .eightBit
     ) {
         self.streamingEnabled = streamingEnabled
         self.allowWiFi = allowWiFi
         self.codec = codec
         self.keepAwake = keepAwake
         self.macReceiverKeyboardEnabled = macReceiverKeyboardEnabled
+        self.applianceColour = applianceColour
     }
 
     // Decode field by field so a settings file written by an older or newer
@@ -63,6 +82,9 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         macReceiverKeyboardEnabled = (try? container.decode(
             Bool.self, forKey: .macReceiverKeyboardEnabled
         )) ?? defaults.macReceiverKeyboardEnabled
+        applianceColour = (try? container.decode(
+            IDisplayApplianceColour.self, forKey: .applianceColour
+        )) ?? defaults.applianceColour
     }
 }
 
@@ -114,6 +136,20 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
     public var framesPerSecond: Double?
     public var megabitsPerSecond: Double?
     public var roundTripMilliseconds: Double?
+    /// Screen to screen: from the moment the Mac finished drawing a frame to
+    /// the moment the receiver put it on its panel. The median of the last
+    /// few seconds, nil until the receiver has reported a frame.
+    public var displayLatencyMilliseconds: Double?
+    /// Bits per colour channel on the wire: 8 or 10 for the 5K iMac, nil
+    /// for Mac receivers.
+    public var bitsPerChannel: Int?
+    /// The receiver panel's backlight, 0 to 1. Nil when the receiver cannot
+    /// report it, which also means the app has no slider to show.
+    public var receiverBrightness: Double?
+    /// Night Shift on the receiver panel. Nil when the receiver has none:
+    /// a Mac receiver without CoreBrightness, or an iMac daemon older than
+    /// the warm tint.
+    public var receiverNightShift: Bool?
     public var updatedAt: Date
 
     public init(
@@ -128,6 +164,10 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
         framesPerSecond: Double? = nil,
         megabitsPerSecond: Double? = nil,
         roundTripMilliseconds: Double? = nil,
+        displayLatencyMilliseconds: Double? = nil,
+        bitsPerChannel: Int? = nil,
+        receiverBrightness: Double? = nil,
+        receiverNightShift: Bool? = nil,
         updatedAt: Date = Date()
     ) {
         self.state = state
@@ -141,19 +181,26 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
         self.framesPerSecond = framesPerSecond
         self.megabitsPerSecond = megabitsPerSecond
         self.roundTripMilliseconds = roundTripMilliseconds
+        self.displayLatencyMilliseconds = displayLatencyMilliseconds
+        self.bitsPerChannel = bitsPerChannel
+        self.receiverBrightness = receiverBrightness
+        self.receiverNightShift = receiverNightShift
         self.updatedAt = updatedAt
     }
 
     /// One line for the menu bar, for example
-    /// "Thunderbolt · 5120×2880 · 60 fps · 142 Mb/s · 2 ms".
+    /// "Thunderbolt · 5120×2880 · 60 fps · 142 Mb/s · 27 ms latency".
+    /// The screen-to-screen latency replaces the network round trip once
+    /// the receiver reports it, since it already contains that trip.
     public var detailLine: String? {
         let parts = [
             link?.displayName,
             resolutionText,
             framesPerSecondText,
             megabitsPerSecondText,
-            roundTripText,
+            displayLatencyText ?? roundTripText,
             codec,
+            colourDepthText,
         ].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -179,9 +226,19 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
         megabitsPerSecond.map { "\(Self.wholeNumberText($0)) Mb/s" }
     }
 
+    /// "10 bit"
+    public var colourDepthText: String? {
+        bitsPerChannel.map { "\($0) bit" }
+    }
+
     /// "2 ms"
     public var roundTripText: String? {
         roundTripMilliseconds.map { "\(Self.wholeNumberText($0)) ms" }
+    }
+
+    /// "27 ms latency"
+    public var displayLatencyText: String? {
+        displayLatencyMilliseconds.map { "\(Self.wholeNumberText($0)) ms latency" }
     }
 
     /// The number alone, "60" for 59.6, for a view that draws the unit itself.
@@ -212,6 +269,53 @@ public struct IDisplaySessionStatus: Codable, Equatable, Sendable {
     /// second as "after".
     public func wasWritten(atOrAfter instant: Date) -> Bool {
         updatedAt.timeIntervalSince1970 >= instant.timeIntervalSince1970.rounded(.down)
+    }
+}
+
+/// A change the app asks the helper to make on the receiver panel now. It is
+/// not a setting: the panel keeps it, and the next status reports it back.
+public enum IDisplayReceiverCommand: Equatable, Sendable {
+    /// 0 to 1; values outside are clamped.
+    case brightness(Double)
+    case nightShift(Bool)
+
+    /// Posted on DistributedNotificationCenter by the app; the helper
+    /// forwards it to the session that is streaming, if any.
+    public static let notification = Notification.Name(
+        "com.mattiaippoliti.idisplay.receiver-command"
+    )
+
+    private static let brightnessKey = "brightness"
+    private static let nightShiftKey = "nightShift"
+
+    /// Distributed notifications carry property-list values only.
+    public var userInfo: [String: Any] {
+        switch self {
+        case .brightness(let level):
+            return [Self.brightnessKey: min(1, max(0, level.isFinite ? level : 0))]
+        case .nightShift(let enabled):
+            return [Self.nightShiftKey: enabled]
+        }
+    }
+
+    /// Nil for anything that did not come from `userInfo`.
+    public init?(userInfo: [AnyHashable: Any]?) {
+        if let level = userInfo?[Self.brightnessKey] as? Double, level.isFinite {
+            self = .brightness(min(1, max(0, level)))
+        } else if let enabled = userInfo?[Self.nightShiftKey] as? Bool {
+            self = .nightShift(enabled)
+        } else {
+            return nil
+        }
+    }
+
+    public func post() {
+        DistributedNotificationCenter.default().postNotificationName(
+            Self.notification,
+            object: nil,
+            userInfo: userInfo,
+            deliverImmediately: true
+        )
     }
 }
 

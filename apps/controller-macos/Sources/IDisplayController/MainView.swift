@@ -903,7 +903,7 @@ private struct DisplayPage: View {
         ) {
             IMacHero(theme: theme, lit: model.isStreaming)
         } details: {
-            EmptyView()
+            ReceiverPanelCard(model: model, tint: theme.orbBottom)
         }
     }
 
@@ -1146,8 +1146,10 @@ private struct PerformancePage: View {
             GlassCard(padding: 14) {
                 HStack(spacing: 10) {
                     StatTile(label: "Frame rate", value: status?.framesPerSecond.map(IDisplaySessionStatus.wholeNumberText), unit: "fps")
+                    // Screen to screen. The network round trip alone is on
+                    // the Connection page.
+                    StatTile(label: "Latency", value: status?.displayLatencyMilliseconds.map(IDisplaySessionStatus.wholeNumberText), unit: "ms")
                     StatTile(label: "Bitrate", value: status?.megabitsPerSecond.map(IDisplaySessionStatus.wholeNumberText), unit: "Mb/s")
-                    StatTile(label: "TCP RTT", value: status?.roundTripMilliseconds.map(IDisplaySessionStatus.wholeNumberText), unit: "ms")
                     StatTile(label: "Resolution", value: status?.resolutionText, unit: "")
                 }
                 .padding(.bottom, 8)
@@ -1164,6 +1166,24 @@ private struct PerformancePage: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 190)
+                }
+                CardDivider()
+                CardRow(
+                    title: "iMac colour",
+                    caption: model.settings.applianceColour == .tenBit
+                        ? "5K iMac only. Every pixel in 10-bit colour; video and scrolling run at about 30 fps"
+                        : "5K iMac only. 8-bit keeps 60 fps; 10-bit gives full colour at about 30 fps"
+                ) {
+                    Picker("", selection: Binding(
+                        get: { model.settings.applianceColour },
+                        set: { value in model.update { $0.applianceColour = value } }
+                    )) {
+                        Text("8 bit").tag(IDisplayApplianceColour.eightBit)
+                        Text("10 bit").tag(IDisplayApplianceColour.tenBit)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 140)
                 }
                 CardDivider()
                 CardRow(title: "Keep Mac awake while streaming") {
@@ -1275,6 +1295,31 @@ private struct AudioKeyboardPage: View {
             GlossyBadge(symbol: MainSection.audioKeyboard.symbol, theme: theme)
         } details: {
             GlassCard {
+                if let volume = model.audio.volume {
+                    CardRow(title: "Volume", caption: "iDisplay Audio passes it on to the receiver") {
+                        HStack(spacing: 10) {
+                            if let muted = model.audio.muted {
+                                Button {
+                                    model.setMuted(!muted)
+                                } label: {
+                                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(muted ? 0.55 : 0.85))
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(muted ? "Unmute" : "Mute")
+                            }
+                            Slider(value: Binding(get: { Double(volume) }, set: { model.setVolume(Float($0)) }), in: 0...1)
+                                .controlSize(.small)
+                                .frame(width: 180)
+                                .tint(theme.orbBottom)
+                                .opacity(model.audio.muted == true ? 0.5 : 1)
+                        }
+                    }
+                    CardDivider()
+                }
                 CardRow(title: "Output") {
                     AudioPicker(
                         devices: model.audio.outputs,
@@ -1312,6 +1357,47 @@ private struct AudioKeyboardPage: View {
                     CardDivider()
                     CardRow(title: "Allow Accessibility so the keyboard can type") {
                         PillButton(title: "Open Settings") { model.openAccessibilitySettings() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The receiver panel's brightness and Night Shift, while a receiver that
+/// reports them streams.
+private struct ReceiverPanelCard: View {
+    @ObservedObject var model: ControllerModel
+    let tint: Color
+
+    var body: some View {
+        let brightness = model.receiverBrightness
+        let night = model.receiverNightShift
+        if brightness != nil || night != nil {
+            GlassCard {
+                if let brightness {
+                    CardRow(title: "Brightness") {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sun.min.fill")
+                                .foregroundStyle(.white.opacity(0.6))
+                            Slider(value: Binding(get: { brightness }, set: { model.setReceiverBrightness($0) }), in: 0...1)
+                                .controlSize(.small)
+                                .frame(width: 200)
+                                .tint(tint)
+                            Image(systemName: "sun.max.fill")
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
+                }
+                if brightness != nil, night != nil {
+                    CardDivider()
+                }
+                if let night {
+                    CardRow(title: "Night Shift", caption: "Warmer colours on the receiver") {
+                        Toggle("", isOn: Binding(get: { night }, set: { model.setReceiverNightShift($0) }))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .tint(tint)
                     }
                 }
             }

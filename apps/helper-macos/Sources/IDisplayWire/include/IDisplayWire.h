@@ -36,12 +36,15 @@
 #define TB_PKT_CURSOR           0x32
 #define TB_PKT_INPUT_EVENT      0x33
 #define TB_PKT_INPUT_CONTROL    0x34
+/* Sender -> receiver JSON {"level":0..1}: the receiver's panel backlight. */
 #define TB_PKT_BRIGHTNESS       0x35
 #define TB_PKT_CLIPBOARD        0x36
 #define TB_PKT_VOLUME           0x37
 /* Display tweaks on the receiver's panel: JSON {"nightShift":bool,"trueTone":bool}.
  * Both are private CoreBrightness features, so the receiver reports whether it
- * can honour them in its display profile. */
+ * can honour them in its display profile. The receiver sends the same packet
+ * back whenever its state changes, with "brightness":0..1 added when it can
+ * read its backlight, so the sender shows the panel's real values. */
 #define TB_PKT_DISPLAY_TWEAKS   0x38
 /* [action, key, modifiers]. Actions: up=0, down=1, repeat=2, release all=3
  * take a Mac virtual key code; media down=4, media up=5 take an NX_KEYTYPE
@@ -134,6 +137,26 @@ static inline void ids_put64(uint8_t *b, uint64_t v) {
 static inline uint32_t ids_record_declared_size(const uint8_t *record) {
     return ids_get32(record + 8);
 }
+
+/* The two pixel layouts a frame header's fourcc can name. A session keeps the
+ * layout of its first frame.
+ *
+ * YUVF (CoreVideo 'yuvf'), the default: full-range BT.709 4:2:2, 8 bits, two
+ *   bytes a pixel as [Y0 Cb Y1 Cr] per pixel pair.
+ * L10R (CoreVideo 'l10r'): RGB, 10 bits a channel, four bytes a pixel as one
+ *   little-endian word with blue in bits 0-9, green in 10-19, red in 20-29;
+ *   bits 30-31 are zero. The same layout as DRM_FORMAT_XRGB2101010, and twice
+ *   the bytes of YUVF. */
+#define IDS_FOURCC_YUVF 0x79757666u
+#define IDS_FOURCC_L10R 0x6c313072u
+
+/* After the cursor byte that follows IDS_CAP_MAGIC on the video port, a worker
+ * that can show more than YUVF sends this magic and one byte of
+ * IDS_FORMAT_* bits. A sender that reads it may send any layout named there;
+ * a sender that does not read it keeps sending YUVF. */
+#define IDS_FORMATS_MAGIC "IDSFMT01"
+#define IDS_FORMATS_MESSAGE_SIZE 9u
+#define IDS_FORMAT_L10R 0x01u
 
 /* One video update: this header, then rect_count rects, then size_y + size_uv
  * bytes of pixels. rect_count 0 is a full frame; otherwise the pixels are the
@@ -297,6 +320,47 @@ static inline int ids_stop_record_decode(const uint8_t in[IDS_FRAME_HEADER_SIZE]
     return IDS_RECORD_OK;
 }
 
+/* The one record the worker writes back on the video port after its greeting:
+ * a frame reached the panel. The sender turns it into screen-to-screen
+ * latency on its own clock, so the two hosts never compare clocks:
+ *
+ *   on panel = time this record arrived - ack_delay_us
+ *   latency  = on panel - the frame's pts_nanos
+ *
+ * present_us is the worker's share of that: from the last payload byte read
+ * to the page flip. Both times stop at the vblank that starts scanning the
+ * frame out, as the kernel stamps it. The worker writes without blocking and
+ * drops the record when the socket is full, so a sender that never reads
+ * costs it nothing. */
+#define IDS_ACK_MAGIC "IDSACK01"
+#define IDS_ACK_SIZE 32u
+
+struct ids_frame_ack {
+    uint64_t frame_id;
+    uint32_t present_us;
+    uint32_t ack_delay_us;
+};
+
+static inline void ids_frame_ack_encode(uint8_t out[IDS_ACK_SIZE],
+                                        const struct ids_frame_ack *a) {
+    memset(out, 0, IDS_ACK_SIZE);
+    memcpy(out, IDS_ACK_MAGIC, 8);
+    ids_put32(out + 8, IDS_ACK_SIZE);
+    ids_put64(out + 12, a->frame_id);
+    ids_put32(out + 20, a->present_us);
+    ids_put32(out + 24, a->ack_delay_us);
+}
+
+static inline int ids_frame_ack_decode(const uint8_t in[IDS_ACK_SIZE],
+                                       struct ids_frame_ack *a) {
+    if (memcmp(in, IDS_ACK_MAGIC, 8) != 0) return IDS_RECORD_MAGIC;
+    if (ids_get32(in + 8) != IDS_ACK_SIZE) return IDS_RECORD_SIZE;
+    a->frame_id = ids_get64(in + 12);
+    a->present_us = ids_get32(in + 20);
+    a->ack_delay_us = ids_get32(in + 24);
+    return IDS_RECORD_OK;
+}
+
 /* ---- Appliance control port ----------------------------------------------
  * The Mac sender and the iMac daemon exchange nine-byte messages: eight bytes
  * of magic and one value byte. The daemon answers every request it accepts
@@ -316,5 +380,16 @@ static inline int ids_stop_record_decode(const uint8_t in[IDS_FRAME_HEADER_SIZE]
 /* Value: 0 or 1. Answer: MUTE_VALUE. */
 #define IDS_MUTE_SET_MAGIC "IDSMTS01"
 #define IDS_MUTE_VALUE_MAGIC "IDSMTR01"
+/* Night Shift: the worker warms the picture. Value: 0 off, 1 on. Answer:
+ * NIGHT_VALUE. A daemon older than these ends the client on the unknown magic. */
+#define IDS_NIGHT_SET_MAGIC "IDSNTS01"
+/* Value: 0. Answer: NIGHT_VALUE. */
+#define IDS_NIGHT_QUERY_MAGIC "IDSNTQ01"
+#define IDS_NIGHT_VALUE_MAGIC "IDSNTR01"
+
+/* The daemon tells the video worker about the panel over one pipe, a byte at
+ * a time: 0 to 64 is the brightness unit, these two are Night Shift. */
+#define IDS_WORKER_NIGHT_OFF 128
+#define IDS_WORKER_NIGHT_ON 129
 
 #endif

@@ -136,6 +136,69 @@ updates such as cursor movement do not require transmitting an entire 5K frame.
 On the iMac, the Radeon Pro GPU performs the YUV → RGB conversion and the
 result is presented directly to the original panel through DRM/KMS.
 
+#### Colour depth
+
+**iMac colour** in the Performance page (or the menu bar panel) picks one of
+two layouts for the 5K appliance:
+
+| | 8 bit (default) | 10 bit |
+| --- | --- | --- |
+| Wire format | 4:2:2 YUV, 2 bytes a pixel | RGB 10:10:10, 4 bytes a pixel (`l10r`) |
+| Full 5K frame | 29.5 MB | 59 MB |
+| Busy screen (video, scrolling) | 60 fps | about 30 fps |
+| Colour | two neighbouring pixels share their colour | every pixel keeps its own colour, 1024 levels a channel |
+| iMac scanout | XRGB8888 | XRGB2101010, connector `max bpc` raised to 10 |
+
+Changing it reconnects the session within a couple of seconds. Small updates
+such as typing or the pointer cost the same in both modes; only large changes
+double. ScreenCaptureKit delivers the 10-bit frames, but WindowServer decides
+the depth it composites the virtual display in, so content may reach the
+capture with fewer than 10 real bits. An iMac running an older appliance
+keeps getting 8 bit, and so does a session whose kernel refuses the 10-bit
+scanout buffer: the worker then shows the 10-bit frames on an 8-bit one.
+
+#### Latency
+
+The **Latency** tile in the Performance page is screen to screen: from the
+moment WindowServer finished drawing a frame on the Mac to the vblank at which
+the iMac's panel starts scanning it out. It is the median of the last three
+seconds, and the menu bar line shows the same number.
+
+Nothing compares the two computers' clocks. After each page flip the worker
+writes a 32-byte record back on the video connection with the frame's number,
+how long the frame took from its last byte to the flip, and how long ago the
+flip was. The Mac subtracts that from the time the record arrived and from
+the frame's own display time. The record's trip back stays in the number,
+well under a millisecond on Thunderbolt.
+
+Every ten seconds the helper log splits the number into its three parts. The
+line below shows the format; its numbers are placeholders, not a measurement:
+
+```text
+latency: screen to screen p50=27.4 ms p95=35.0 ms (capture 9.1 + send 4.6 + iMac 13.2) samples=180
+```
+
+- **capture**: WindowServer drew the frame, then the transport picked it up.
+  This is ScreenCaptureKit's delivery, plus the wait behind a frame that was
+  still being sent.
+- **send**: conversion on the GPU, the diff against the last frame, and the
+  socket. A full 5K frame is 29.5 MB, so this is the part that grows when the
+  whole screen changes.
+- **iMac**: upload, render and the wait for the next vblank. At 60 Hz that
+  wait alone averages 8 ms and cannot go below zero or above 16.7.
+
+The panel shows one frame per refresh. When two frames reach the iMac inside
+the same refresh, the worker applies both and flips only the newer one, and a
+frame that is already a refresh old waits a few milliseconds for its
+successor when that one would still make the same vblank. Without this the
+worker could settle one refresh (16.7 ms) behind for as long as the picture
+kept moving. `IDISPLAY_LATE_LATCH=0` in the worker's environment turns it off;
+the worker's log counts what it skipped as `latch_skips`.
+
+An iMac running an older appliance sends no such record: the tile stays
+empty until the iMac is updated (`scripts/install-imac`). The figure stops at
+the vblank, so it leaves out the time the LCD takes to change.
+
 ### Brightness
 
 The Mac's brightness keys control the physical iMac backlight.
@@ -144,6 +207,26 @@ The normal macOS brightness experience is preserved:
 
 - F1 / F2 use **16 brightness levels**;
 - Shift + Option + F1 / F2 expose **64 fine-grained levels**.
+
+The iDisplay app has a **Brightness** slider too, in the menu bar panel and on
+the iDisplay page of the main window. It moves the same 64 levels as the fine
+keys, and shows up once the receiver reports its backlight.
+
+### Night Shift
+
+**Night Shift** in the same places warms the receiver's picture.
+
+- On the 5K iMac the video worker multiplies every pixel by a warm white
+  (about 3400 K) in its shader, after the brightness scaling, so it costs no
+  extra pass and works in 8-bit and 10-bit sessions alike. The daemon keeps
+  the setting while the appliance runs, across reconnects. An appliance
+  older than this feature answers nothing, and the app hides the switch.
+- On iDisplay Receiver it switches the receiving Mac's own Night Shift,
+  where that Mac has one (CoreBrightness). A change made on the receiving Mac
+  shows in the app within a couple of seconds.
+
+The receiver's Night Shift is separate from the sending Mac's: the virtual
+display gets no Night Shift from macOS.
 
 ### Audio
 
@@ -154,7 +237,9 @@ sound goes over Thunderbolt to the iMac's internal speakers. iDisplay keeps no
 audio setting of its own: its Output and Input menus change the same defaults
 as Sound settings, and choosing the Mac's speakers again brings the sound back.
 
-macOS volume and mute controls are relayed to the iMac as well.
+macOS volume and mute controls are relayed to the iMac as well. The app's
+**Volume** slider and mute button set the Mac's default output, as the Sound
+menu does, so with iDisplay Audio chosen they reach the receiver's speakers.
 
 ## Getting started
 
@@ -360,9 +445,11 @@ appliance advertises `_idisplay-5k._tcp`. Update both sides to use these service
 | --- | --- | --- |
 | Receiving Mac | iMac18,3, iMac19,1 (experimental) | Intel Mac on macOS 10.15 or newer with the Catalina build, or Apple silicon with a native build |
 | Software on the receiver | Omarchy, booted into iDisplay Appliance | an app on its normal macOS |
-| Video | uncompressed 4:2:2, 5120×2880 | HEVC or H.264, at the receiver's native resolution (H.264 caps at 4096 pixels wide) |
+| Video | uncompressed 4:2:2 8-bit, or RGB 10-bit, 5120×2880 | HEVC or H.264, at the receiver's native resolution (H.264 caps at 4096 pixels wide) |
 | Links | Thunderbolt | Thunderbolt, USB, Ethernet, Wi-Fi (opt-in) |
 | Brightness keys | yes | no |
+| Brightness slider in the app | yes | yes |
+| Night Shift switch in the app | yes (a warm tint) | yes, when the receiving Mac has Night Shift |
 | Speakers and volume keys | yes | yes |
 | Microphone | no | yes |
 
@@ -403,8 +490,15 @@ in the helper log or the receiver output. The receiver reports keyboard
 timings under the same label while keyboard sharing is active. Each sample
 runs from enqueue to acknowledgment of presentation, audio consumption, or
 posting the key event. It includes the return trip. Physical panel scanout
-and speaker output require external measurement. The Performance view shows
-the TCP round-trip time separately.
+and speaker output require external measurement.
+
+The **Latency** tile in the Performance page is the video figure with the
+time before the queue added: from WindowServer drawing the frame, through
+capture and encoding, to the receiver presenting it. It is the median of the
+samples of the last three seconds, two a second. The receiver presents
+without waiting for its vblank, so up to one refresh (16.7 ms at 60 Hz) can
+follow before the frame is on the panel. The Connection page shows the TCP
+round-trip time separately.
 
 ### Use the macOS receiver for video only
 
@@ -416,7 +510,8 @@ open "iDisplay Receiver.app" --args --monitor-only
 
 Video, the sender's pointer, and discovery remain available. The receiver
 skips audio, keyboard forwarding, and remote Night Shift and True
-Tone controls. An updated sender also skips its audio relay. To restore
+Tone controls; it reports no panel state either, so the app shows no
+brightness or Night Shift controls for it. An updated sender also skips its audio relay. To restore
 these features, quit the receiver and open it again from Finder.
 
 macOS and WindowServer continue to run in this mode. If the receiver is a
@@ -427,15 +522,21 @@ receiver without a desktop session.
 ## Menu bar
 
 iDisplay adds a display icon to the menu bar. It shows the live link,
-resolution, frame rate, bitrate, round-trip time and codec, and lets you:
+resolution, frame rate, bitrate, screen-to-screen latency and codec, and lets
+you:
 
 - start and stop streaming;
 - turn mirroring on or off, place the iMac left, right, above or below the
   main display and pick its resolution. These are the macOS display settings
   themselves: a change here shows in System Settings → Displays and the other
   way round, and macOS remembers them for the next session;
-- choose the sound output and input, the same defaults as Sound settings;
+- set the receiver's brightness and turn its Night Shift on or off, while a
+  receiver that reports them streams;
+- set the Mac's volume and mute it, and choose the sound output and input,
+  the same defaults as Sound settings;
 - choose the codec for Mac receivers (Automatic, HEVC, H.264);
+- choose the colour depth for the 5K iMac (8 bit at 60 fps, or 10 bit at
+  about 30 fps on a busy screen);
 - allow Wi-Fi connections, which are off by default;
 - keep the Mac awake while streaming;
 - export a diagnostics zip (logs, settings, status, system summary) to the

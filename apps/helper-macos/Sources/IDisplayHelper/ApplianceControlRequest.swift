@@ -31,6 +31,13 @@ struct ApplianceControlRequest: Equatable {
         Self(IDS_MUTE_SET_MAGIC, muted ? 1 : 0, reply: IDS_MUTE_VALUE_MAGIC)
     }
 
+    static func nightShift(_ enabled: Bool) -> Self {
+        Self(IDS_NIGHT_SET_MAGIC, enabled ? 1 : 0, reply: IDS_NIGHT_VALUE_MAGIC)
+    }
+
+    static let nightShiftQuery =
+        Self(IDS_NIGHT_QUERY_MAGIC, 0, reply: IDS_NIGHT_VALUE_MAGIC)
+
     /// The value byte of `reply`, or nil when the daemon answered another
     /// request or sent something that is not a control message.
     func value(in reply: [UInt8]) -> UInt8? {

@@ -1066,6 +1066,24 @@ void tb_disp_render_status(struct tb_display *d, const struct tb_receiver_status
     tb_receiver_window_update(status);
 }
 
+double tb_disp_get_brightness(void) {
+    typedef int (*GetBrightnessFunc)(CGDirectDisplayID display, float *brightness);
+    static GetBrightnessFunc get_brightness;
+    static int looked_up;
+    if (!looked_up) {
+        looked_up = 1;
+        /* Kept open: this runs twice a second for the whole session. */
+        void *lib = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/Versions/A/DisplayServices", RTLD_LAZY);
+        if (lib) get_brightness = (GetBrightnessFunc)dlsym(lib, "DisplayServicesGetBrightness");
+    }
+    if (!get_brightness) return -1.0;
+    float level = 0.0f;
+    if (get_brightness(CGMainDisplayID(), &level) != 0) return -1.0;
+    if (level < 0.0f) level = 0.0f;
+    if (level > 1.0f) level = 1.0f;
+    return (double)level;
+}
+
 void tb_disp_set_brightness(struct tb_display *d, double level) {
     (void)d;
     if (level < 0.0) level = 0.0;

@@ -4,6 +4,12 @@ fn main() {
     let path = "../helper-macos/Sources/IDisplayWire/include/IDisplayWire.h";
     println!("cargo:rerun-if-changed={path}");
     let header = fs::read_to_string(path).expect("read iDisplay wire constants");
+    for name in ["IDS_WORKER_NIGHT_OFF", "IDS_WORKER_NIGHT_ON"] {
+        let value: u8 = definition(&header, name)
+            .parse()
+            .expect("worker pipe byte is a u8");
+        println!("cargo:rustc-env={name}={value}");
+    }
     for name in ["IDS_VIDEO_PORT", "IDS_CONTROL_PORT"] {
         let value: u16 = definition(&header, name)
             .parse()
@@ -24,6 +30,9 @@ fn main() {
         "IDS_VOLUME_VALUE_MAGIC",
         "IDS_MUTE_SET_MAGIC",
         "IDS_MUTE_VALUE_MAGIC",
+        "IDS_NIGHT_SET_MAGIC",
+        "IDS_NIGHT_QUERY_MAGIC",
+        "IDS_NIGHT_VALUE_MAGIC",
     ] {
         let magic = definition(&header, name)
             .strip_prefix('"')

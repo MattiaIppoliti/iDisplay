@@ -352,13 +352,13 @@ final class MacReceiverEncoderSlot: @unchecked Sendable {
         return previous
     }
 
-    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime, capturedNanos: UInt64? = nil) {
         guard let encoder = current,
               CVPixelBufferGetWidth(pixelBuffer) == encoder.width,
               CVPixelBufferGetHeight(pixelBuffer) == encoder.height else {
             return
         }
-        encoder.encode(pixelBuffer, presentationTime: presentationTime)
+        encoder.encode(pixelBuffer, presentationTime: presentationTime, capturedNanos: capturedNanos)
     }
 }
 
@@ -378,6 +378,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     private var closed = false
     private var queuedVideoPackets = 0
     private var receiverNeedsKeyframe = false
+    /// What the receiver last reported about its panel, or what this side
+    /// last asked for, whichever came later.
+    private var panelBrightness: Double?
+    private var panelNightShift: Bool?
     private var realtime = ReceiverRealtimePackets()
     private var realtimeScheduled = false
     // Negotiated features, set once by start(features:). Until then the
@@ -386,6 +390,11 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     private var supportsSlices = false
     private var supportsProbes = false
     private var probes = [UInt8: ids_latency]()
+    /// How old a probed video frame already was when it was queued, in
+    /// milliseconds by probe stamp: capture and encoding, which the probe
+    /// itself does not see.
+    private var videoCaptureAges = [UInt32: Double]()
+    private var displayLatency = IDisplayLatencyWindow()
     private var bytesSent: UInt64 = 0
     private var videoFramesSent: UInt64 = 0
     private var videoFramesDropped: UInt64 = 0
@@ -550,6 +559,11 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
                         let sink = camera
                         lock.unlock()
                         sink?.send(jpeg)
+                    case .displayTweaks(let night, let brightness):
+                        lock.lock()
+                        if let night { panelNightShift = night }
+                        if let brightness { panelBrightness = brightness }
+                        lock.unlock()
                     case .displayProfile, .malformedDisplayProfile, .ignored:
                         break
                     }
@@ -580,6 +594,31 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         return failure
     }
 
+    /// The receiver panel's backlight and Night Shift, nil until the
+    /// receiver reports them. A receiver older than the report never does.
+    func panelState() -> (brightness: Double?, nightShift: Bool?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (panelBrightness, panelNightShift)
+    }
+
+    /// Sends the change and shows it in `panelState` at once; the receiver's
+    /// next report corrects it if the panel did something else.
+    func setPanelBrightness(_ level: Double) {
+        let clamped = min(1, max(0, level))
+        lock.lock()
+        panelBrightness = clamped
+        lock.unlock()
+        send(.brightness(level: clamped))
+    }
+
+    func setPanelNightShift(_ enabled: Bool) {
+        lock.lock()
+        panelNightShift = enabled
+        lock.unlock()
+        send(.nightShift(enabled))
+    }
+
     private var isClosed: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -600,19 +639,27 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
     }
 
     // Called with lock held at enqueue, so the measurement includes sender backlog.
-    private func probeMarker(_ type: MacReceiverPacketType) -> Data? {
+    private func probeMarker(_ type: MacReceiverPacketType) -> (stamp: UInt32, packet: Data)? {
         guard supportsProbes else { return nil }
         let stamp = ids_probe_start(&probes[type.rawValue, default: ids_latency()], Self.monotonicMilliseconds)
         guard stamp != 0 else { return nil }
-        return MacReceiverOutbound.probe(target: type, stamp: stamp).packet
+        return (stamp, MacReceiverOutbound.probe(target: type, stamp: stamp).packet)
     }
 
     private func recordProbe(target: UInt8, stamp: UInt32) {
         lock.lock()
         defer { lock.unlock() }
+        let now = Self.monotonicMilliseconds
         guard var probe = probes[target],
-              ids_probe_echo(&probe, stamp, Self.monotonicMilliseconds) != 0 else { return }
+              ids_probe_echo(&probe, stamp, now) != 0 else { return }
         probes[target] = probe
+        // The receiver acknowledges a video probe once it has presented the
+        // frame, so queue-to-ack plus the frame's age when queued is the
+        // screen-to-screen time. The ack's trip back is left in.
+        if target == MacReceiverPacketType.frame.rawValue,
+           let age = videoCaptureAges.removeValue(forKey: stamp) {
+            displayLatency.add(Double(now &- stamp) + age, at: iDisplayUptimeNanoseconds())
+        }
         if probe.acknowledged == 1 || probe.acknowledged % 20 == 0 {
             let name = target == MacReceiverPacketType.frame.rawValue ? "video" :
                 (target == MacReceiverPacketType.cursor.rawValue ? "pointer" : "audio")
@@ -640,10 +687,10 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         guard !closed, failure == nil else { lock.unlock(); return }
         switch item {
         case .cursor(let packet):
-            let marker = probeMarker(.cursor)
+            let marker = probeMarker(.cursor)?.packet
             realtime.cursor = marker.map { $0 + packet } ?? packet
         case .pcm(let pcm):
-            let marker = probeMarker(.audioFrame)
+            let marker = probeMarker(.audioFrame)?.packet
             realtime.addPCM(pcm, sequenced: sequencedAudio, marker: marker)
         case .heartbeat(let packet):
             realtime.heartbeat = packet
@@ -685,7 +732,15 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
             return false
         }
         receiverNeedsKeyframe = false
-        let marker = probeMarker(.frame)
+        let probe = probeMarker(.frame)
+        let marker = probe?.packet
+        if let probe, let capturedNanos = output.capturedNanos {
+            // A stamp that is never acknowledged would stay here; they are
+            // few (two a second), so start over long before that matters.
+            if videoCaptureAges.count >= 64 { videoCaptureAges.removeAll() }
+            videoCaptureAges[probe.stamp] =
+                (Double(iDisplayUptimeNanoseconds()) - Double(capturedNanos)) / 1_000_000
+        }
         queuedVideoPackets += 1
         lock.unlock()
 
@@ -708,6 +763,16 @@ final class MacReceiverConnection: IDisplayAudioDestination, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         return (bytesSent, videoFramesSent, videoFramesDropped)
+    }
+
+    /// Screen to screen, the median of the last few seconds: from the window
+    /// server displaying a frame on this Mac to the receiver presenting it.
+    /// Nil until a probed frame has been acknowledged, and always nil with
+    /// a receiver that does not answer probes.
+    func displayLatencyMilliseconds() -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return displayLatency.summary(at: iDisplayUptimeNanoseconds())?.median
     }
 
     /// Smoothed TCP round-trip time from the kernel, in milliseconds.
@@ -927,6 +992,9 @@ final class MacReceiverEncoder: @unchecked Sendable {
         let parameterSets: Data?
         /// Framed FRAME packet.
         let frame: Data
+        /// When the window server displayed the picture this frame encodes,
+        /// on the clock of `iDisplayUptimeNanoseconds`.
+        var capturedNanos: UInt64?
     }
 
     let codec: MacReceiverCodec
@@ -1049,7 +1117,7 @@ final class MacReceiverEncoder: @unchecked Sendable {
         lock.unlock()
     }
 
-    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+    func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime, capturedNanos: UInt64? = nil) {
         lock.lock()
         let keyframe = forceKeyframe
         forceKeyframe = false
@@ -1074,10 +1142,11 @@ final class MacReceiverEncoder: @unchecked Sendable {
             if status == noErr, sampleBuffer == nil { return }
             guard status == noErr,
                   let sampleBuffer,
-                  let output = Self.packets(from: sampleBuffer, codec: codec) else {
+                  var output = Self.packets(from: sampleBuffer, codec: codec) else {
                 self.requestKeyframe()
                 return
             }
+            output.capturedNanos = capturedNanos
             self.deliver(output)
         }
         if status != noErr {

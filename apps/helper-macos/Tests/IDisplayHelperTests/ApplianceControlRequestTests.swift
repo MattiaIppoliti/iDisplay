@@ -17,6 +17,9 @@ struct ApplianceControlRequestTests {
         #expect(ApplianceControlRequest.volume(unit: 153).bytes == message("IDSVLS01", 0x99))
         #expect(ApplianceControlRequest.mute(true).bytes == message("IDSMTS01", 1))
         #expect(ApplianceControlRequest.mute(false).bytes == message("IDSMTS01", 0))
+        #expect(ApplianceControlRequest.nightShift(true).bytes == message("IDSNTS01", 1))
+        #expect(ApplianceControlRequest.nightShift(false).bytes == message("IDSNTS01", 0))
+        #expect(ApplianceControlRequest.nightShiftQuery.bytes == message("IDSNTQ01", 0))
     }
 
     @Test func eachRequestReadsOnlyItsOwnReply() {
@@ -30,6 +33,9 @@ struct ApplianceControlRequestTests {
         #expect(ApplianceControlRequest.volume(unit: 9).value(in: brightness) == nil)
         #expect(ApplianceControlRequest.mute(true).value(in: message("IDSVLR01", 1)) == nil)
         #expect(ApplianceControlRequest.brightnessQuery.value(in: message("IDSBRS01", 0x21)) == nil)
+        #expect(ApplianceControlRequest.nightShift(true).value(in: message("IDSNTR01", 1)) == 1)
+        #expect(ApplianceControlRequest.nightShiftQuery.value(in: message("IDSNTR01", 0)) == 0)
+        #expect(ApplianceControlRequest.nightShiftQuery.value(in: brightness) == nil)
     }
 
     @Test func aReplyOfTheWrongLengthIsNotRead() {

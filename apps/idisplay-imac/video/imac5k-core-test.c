@@ -49,6 +49,15 @@ static const uint8_t GOLDEN_CURSOR[FRAME_HEADER_SIZE] = {
     0x01,
 };
 
+/* Frame 0x0102030405060708 on the panel 20000 us after its last byte, the
+ * record written 500 us after that. */
+static const uint8_t GOLDEN_ACK[IDS_ACK_SIZE] = {
+    0x49, 0x44, 0x53, 0x41, 0x43, 0x4b, 0x30, 0x31,
+    0x00, 0x00, 0x00, 0x20, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x4e, 0x20,
+    0x00, 0x00, 0x01, 0xf4,
+};
+
 /* Reason 4, the capture failed. */
 static const uint8_t GOLDEN_STOP[FRAME_HEADER_SIZE] = {
     0x49, 0x44, 0x53, 0x45, 0x4e, 0x44, 0x30, 0x31,
@@ -210,6 +219,71 @@ static int test_frame_records(void)
     return 0;
 }
 
+/* 10-bit RGB: four bytes a pixel, rects need not sit on pixel pairs. */
+static int test_rgb10_records(void)
+{
+    uint8_t raw[FRAME_HEADER_SIZE];
+    struct ids_frame_header header = {
+        .frame_id = 0u,
+        .pts_nanos = 5u,
+        .width = IDISPLAY_WIDTH,
+        .height = IDISPLAY_HEIGHT,
+        .fourcc = FRAME_FOURCC_L10R,
+        .plane_count = 1u,
+        .stride_y = FRAME_RGB10_STRIDE,
+        .size_y = FRAME_RGB10_BYTES,
+        .rect_count = 0u,
+    };
+    struct ids_frame_header parsed_header;
+
+    CORE_CHECK(FRAME_RGB10_STRIDE == IDISPLAY_WIDTH * 4u);
+    CORE_CHECK(FRAME_RGB10_BYTES == FRAME_RGB10_STRIDE * IDISPLAY_HEIGHT);
+    CORE_CHECK(FRAME_MAX_BYTES >= FRAME_YUV422_BYTES);
+    CORE_CHECK(frame_bytes_per_pixel(FRAME_FOURCC_YUVF) == 2u);
+    CORE_CHECK(frame_bytes_per_pixel(FRAME_FOURCC_L10R) == 4u);
+    CORE_CHECK(frame_bytes_per_pixel(0x34324742u) == 0u);
+    /* 'l10r' is the CoreVideo code the Mac sender puts in the header. */
+    CORE_CHECK(FRAME_FOURCC_L10R ==
+               (((uint32_t)'l' << 24) | ((uint32_t)'1' << 16) |
+                ((uint32_t)'0' << 8) | (uint32_t)'r'));
+
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) == 0);
+    CORE_CHECK(parsed_header.fourcc == FRAME_FOURCC_L10R);
+
+    struct ids_rect parsed[FRAME_MAX_RECTS];
+    uint8_t rects[FRAME_RECT_DESCRIPTOR_SIZE];
+    encode_test_rect(rects, 1u, 3u, 3u, 2u);
+    header.rect_count = 1u;
+    header.size_y = 3u * 2u * 4u;
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) == 0);
+    CORE_CHECK(parse_frame_rects(rects, &parsed_header, parsed) == 0);
+    CORE_CHECK(parsed[0].x == 1u && parsed[0].width == 3u);
+
+    puts("self-test: the next rejections are expected");
+    /* A 4:2:2 stride, a 4:2:2 full size, and a pair-sized payload. */
+    header.rect_count = 0u;
+    header.size_y = FRAME_RGB10_BYTES;
+    header.stride_y = FRAME_YUV422_STRIDE;
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) != 0);
+    header.stride_y = FRAME_RGB10_STRIDE;
+    header.size_y = FRAME_YUV422_BYTES;
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) != 0);
+    header.rect_count = 1u;
+    header.size_y = 3u * 2u * 2u;
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) == 0);
+    CORE_CHECK(parse_frame_rects(rects, &parsed_header, parsed) != 0);
+    header.fourcc = 0x34324742u;
+    ids_frame_header_encode(raw, &header);
+    CORE_CHECK(parse_frame_header(raw, &parsed_header) != 0);
+    puts("self-test: end of expected rejections");
+    return 0;
+}
+
 static int test_audio_records(void)
 {
     uint8_t bytes[AUDIO_HEADER_SIZE];
@@ -357,11 +431,136 @@ static int test_small_rules(void)
     return 0;
 }
 
+static bool near(double a, double b)
+{
+    const double d = a - b;
+    return d < 1e-9 && d > -1e-9;
+}
+
+static int test_frame_ack(void)
+{
+    const struct ids_frame_ack ack = {
+        .frame_id = 0x0102030405060708ull,
+        .present_us = 20000u,
+        .ack_delay_us = 500u,
+    };
+    uint8_t bytes[IDS_ACK_SIZE];
+    ids_frame_ack_encode(bytes, &ack);
+    CORE_CHECK(memcmp(bytes, GOLDEN_ACK, sizeof(bytes)) == 0);
+
+    struct ids_frame_ack parsed = {0};
+    CORE_CHECK(ids_frame_ack_decode(GOLDEN_ACK, &parsed) == IDS_RECORD_OK);
+    CORE_CHECK(parsed.frame_id == ack.frame_id &&
+               parsed.present_us == 20000u && parsed.ack_delay_us == 500u);
+
+    bytes[7] ^= 1u;
+    CORE_CHECK(ids_frame_ack_decode(bytes, &parsed) == IDS_RECORD_MAGIC);
+    bytes[7] ^= 1u;
+    bytes[11] = 0x40;
+    CORE_CHECK(ids_frame_ack_decode(bytes, &parsed) == IDS_RECORD_SIZE);
+
+    CORE_CHECK(span_microseconds(1.0, 1.020) == 20000u ||
+               span_microseconds(1.0, 1.020) == 19999u);
+    CORE_CHECK(span_microseconds(2.0, 1.0) == 0u);
+    CORE_CHECK(span_microseconds(0.0, 5000.0) == UINT32_MAX);
+    return 0;
+}
+
+static int test_present_timing(void)
+{
+    /* 5120x2880 at 60 Hz: 5280 x 2962 totals on a 938.36 MHz clock. */
+    const double period = refresh_period_seconds(938360u, 5280u, 2962u, 60u);
+    CORE_CHECK(period > 0.01666 && period < 0.01667);
+    CORE_CHECK(near(refresh_period_seconds(0u, 0u, 0u, 60u), 1.0 / 60.0));
+    CORE_CHECK(refresh_period_seconds(0u, 0u, 0u, 0u) == 0.0);
+    CORE_CHECK(refresh_period_seconds(1u, 5280u, 2962u, 60u) == 0.0);
+
+    /* The next vblank is counted on from the last stamped one. */
+    CORE_CHECK(near(next_vblank_after(10.001, 10.0, 0.016), 10.016));
+    CORE_CHECK(near(next_vblank_after(10.033, 10.0, 0.016), 10.048));
+    CORE_CHECK(next_vblank_after(10.0, 0.0, 0.016) == 0.0);
+    CORE_CHECK(next_vblank_after(10.0, 10.5, 0.016) == 0.0);
+    CORE_CHECK(next_vblank_after(12.0, 10.0, 0.016) == 0.0);
+    CORE_CHECK(next_vblank_after(10.001, 10.0, 0.0) == 0.0);
+
+    /* The cost estimate follows the slowest frame seen lately, then decays. */
+    struct present_cost cost = PRESENT_COST_INITIAL;
+    const uint32_t full = FRAME_YUV422_BYTES;
+    CORE_CHECK(present_cost_estimate_ms(&cost, 0u) > 2.0);
+    present_cost_observe(&cost, 4096u, 5.0);
+    CORE_CHECK(near(cost.base_ms, 5.0));
+    present_cost_observe(&cost, 4096u, 1.0);
+    CORE_CHECK(near(cost.base_ms, 4.8));
+    const double before = cost.ms_per_mib;
+    present_cost_observe(&cost, full, 4.8 + 28.125 * 1.0);
+    CORE_CHECK(cost.ms_per_mib > before && near(cost.ms_per_mib, 1.0));
+    present_cost_observe(&cost, full, 1.0);
+    CORE_CHECK(near(cost.ms_per_mib, 0.95));
+    present_cost_observe(&cost, full, -1.0);
+    CORE_CHECK(near(cost.ms_per_mib, 0.95));
+    CORE_CHECK(present_cost_estimate_ms(&cost, full) >
+               present_cost_estimate_ms(&cost, full / 2u));
+
+    /* A vblank at 1.0166. Costs of 2 ms each, 2 ms of margin. */
+    struct latch_input in = {
+        .now = 1.0005,
+        .next_vblank = 1.0166,
+        .received_at = 0.9900,
+        .source_interval = 0.0166,
+        .newer_ready = true,
+        .cost_in_hand_ms = 2.0,
+        .cost_newer_ms = 2.0,
+    };
+    /* A newer frame is there and both fit: the one in hand is not flipped. */
+    CORE_CHECK(latch_decide(&in).action == LATCH_SKIP);
+    /* Too close to the vblank for both: show what is in hand. */
+    in.now = 1.0120;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    /* Two full frames never fit in one refresh. */
+    in.now = 1.0005;
+    in.cost_in_hand_ms = 9.0;
+    in.cost_newer_ms = 9.0;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+
+    /* One refresh behind: the frame in hand arrived 10.5 ms ago, so its
+     * successor is due 6.1 ms from now plus the grace, well before the
+     * vblank. Wait for it. */
+    in.newer_ready = false;
+    in.cost_in_hand_ms = 2.0;
+    in.cost_newer_ms = 2.0;
+    struct latch_decision decision = latch_decide(&in);
+    CORE_CHECK(decision.action == LATCH_WAIT);
+    CORE_CHECK(near(decision.wait_until, 0.9900 + 0.0166 + 0.0015));
+    /* It did not come: once the wait is over the frame in hand is shown,
+     * and still makes the vblank. */
+    in.now = decision.wait_until;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    CORE_CHECK(in.now + in.cost_in_hand_ms / 1000.0 + LATCH_MARGIN_SECONDS <
+               in.next_vblank);
+
+    /* A frame picked up as it arrives has no successor due before the
+     * vblank: nothing to wait for, as before these rules. */
+    in.now = 1.0005;
+    in.received_at = 1.0004;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    /* The source is not sending a frame per refresh. */
+    in.received_at = 0.9900;
+    in.source_interval = 0.0;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    /* The vblank is unknown. */
+    in.source_interval = 0.0166;
+    in.next_vblank = 0.0;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    in.newer_ready = true;
+    CORE_CHECK(latch_decide(&in).action == LATCH_PRESENT);
+    return 0;
+}
+
 int idisplay_core_self_test(void)
 {
     return test_golden_records() || test_frame_records() ||
-           test_audio_records() || test_redraw_planning() ||
-           test_small_rules();
+           test_rgb10_records() || test_audio_records() || test_redraw_planning() ||
+           test_small_rules() || test_frame_ack() || test_present_timing();
 }
 
 #ifdef IDISPLAY_CORE_TEST_MAIN

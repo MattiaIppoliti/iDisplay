@@ -1,7 +1,9 @@
 #include "imac5k-kms.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <xf86drmMode.h>
 
@@ -142,4 +144,85 @@ int idisplay_restore_crtc(int fd,
     }
 
     return drmModeSetCrtc(fd, previous->crtc_id, 0, 0, 0, NULL, 0, NULL);
+}
+
+/* The "max bpc" property of a connector: its id, current value and range. */
+static int find_max_bpc(int fd, uint32_t connector_id, uint32_t *property_id,
+                        uint64_t *value, uint64_t *minimum, uint64_t *maximum)
+{
+    drmModeObjectProperties *properties = drmModeObjectGetProperties(
+        fd, connector_id, DRM_MODE_OBJECT_CONNECTOR);
+    if (properties == NULL) {
+        return -1;
+    }
+
+    int result = 0;
+    for (uint32_t i = 0; i < properties->count_props && result == 0; ++i) {
+        drmModePropertyRes *property =
+            drmModeGetProperty(fd, properties->props[i]);
+        if (property == NULL) {
+            continue;
+        }
+        if (strcmp(property->name, "max bpc") == 0 &&
+            (property->flags & DRM_MODE_PROP_RANGE) != 0 &&
+            property->count_values == 2) {
+            *property_id = property->prop_id;
+            *value = properties->prop_values[i];
+            *minimum = property->values[0];
+            *maximum = property->values[1];
+            result = 1;
+        }
+        drmModeFreeProperty(property);
+    }
+
+    drmModeFreeObjectProperties(properties);
+    return result;
+}
+
+int idisplay_raise_max_bpc(int fd, uint32_t connector_id, uint64_t wanted,
+                           uint64_t *previous)
+{
+    uint32_t property_id = 0;
+    uint64_t value = 0, minimum = 0, maximum = 0;
+    const int found = find_max_bpc(fd, connector_id, &property_id, &value,
+                                   &minimum, &maximum);
+    if (found <= 0) {
+        return found;
+    }
+
+    uint64_t target = wanted < minimum ? minimum : wanted;
+    if (target > maximum) {
+        target = maximum;
+    }
+    if (value >= target) {
+        return 0;
+    }
+
+    if (drmModeObjectSetProperty(fd, connector_id, DRM_MODE_OBJECT_CONNECTOR,
+                                 property_id, target) != 0) {
+        return -1;
+    }
+    *previous = value;
+    return 1;
+}
+
+int idisplay_set_max_bpc(int fd, uint32_t connector_id, uint64_t value)
+{
+    uint32_t property_id = 0;
+    uint64_t current = 0, minimum = 0, maximum = 0;
+    const int found = find_max_bpc(fd, connector_id, &property_id, &current,
+                                   &minimum, &maximum);
+    if (found < 0) {
+        return -1;
+    }
+    if (found == 0 || current == value) {
+        return 0;
+    }
+    if (value < minimum || value > maximum) {
+        errno = ERANGE;
+        return -1;
+    }
+    return drmModeObjectSetProperty(fd, connector_id,
+                                    DRM_MODE_OBJECT_CONNECTOR,
+                                    property_id, value);
 }

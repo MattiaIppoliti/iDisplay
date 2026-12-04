@@ -222,7 +222,8 @@ private final class MacReceiverVideoOutput: NSObject, SCStreamOutput, @unchecked
         }
         encoder.encode(
             pixelBuffer,
-            presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+            capturedNanos: iDisplayFrameDisplayNanoseconds(sampleBuffer)
         )
     }
 }
@@ -367,6 +368,18 @@ func runMacReceiverSession(
         )
     }
     keyboardSettings.async(execute: refreshKeyboard)
+
+    // The app's brightness slider and Night Shift switch.
+    let receiverHasNightShift = profile.supportsNightShift == true
+    let commandRelay = ReceiverCommandRelay { command in
+        switch command {
+        case .brightness(let level):
+            connection.setPanelBrightness(level)
+        case .nightShift(let enabled):
+            if receiverHasNightShift { connection.setPanelNightShift(enabled) }
+        }
+    }
+    defer { commandRelay.stop() }
     let keyboardObserver = DistributedNotificationCenter.default().addObserver(
         forName: IDisplaySharedStore.settingsChangedNotification, object: nil, queue: nil
     ) { _ in keyboardSettings.async(execute: refreshKeyboard) }
@@ -431,7 +444,10 @@ func runMacReceiverSession(
     configuration.width = size.width
     configuration.height = size.height
     configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-    configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+    // CoreVideo's name for the matrix. The CGDisplayStream constant with the
+    // same value belongs to the capture API ScreenCaptureKit replaced, which
+    // Apple deprecated in macOS 14.
+    configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
     configuration.minimumFrameInterval = CMTime(
         value: 1,
         timescale: CMTimeScale(size.framesPerSecond)
@@ -543,6 +559,7 @@ func runMacReceiverSession(
                 }
             }
 
+            let panel = connection.panelState()
             status.update(IDisplaySessionStatus(
                 state: .streaming,
                 message: "Streaming to \(receiverName)",
@@ -554,7 +571,10 @@ func runMacReceiverSession(
                 height: size.height,
                 framesPerSecond: rates.fps,
                 megabitsPerSecond: rates.megabits,
-                roundTripMilliseconds: connection.roundTripMilliseconds()
+                roundTripMilliseconds: connection.roundTripMilliseconds(),
+                displayLatencyMilliseconds: connection.displayLatencyMilliseconds(),
+                receiverBrightness: panel.brightness,
+                receiverNightShift: receiverHasNightShift ? panel.nightShift : nil
             ))
             // The status above still goes out on the tick that fails.
             if let qualityFailure {

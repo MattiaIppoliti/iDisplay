@@ -22,6 +22,25 @@ const VOLUME_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_SET_MAGIC"));
 const VOLUME_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_VALUE_MAGIC"));
 const MUTE_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_SET_MAGIC"));
 const MUTE_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_VALUE_MAGIC"));
+const NIGHT_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_NIGHT_SET_MAGIC"));
+const NIGHT_QUERY_MAGIC: &[u8; 8] = wire_magic(env!("IDS_NIGHT_QUERY_MAGIC"));
+const NIGHT_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_NIGHT_VALUE_MAGIC"));
+const WORKER_NIGHT_OFF: u8 = wire_byte(env!("IDS_WORKER_NIGHT_OFF"));
+const WORKER_NIGHT_ON: u8 = wire_byte(env!("IDS_WORKER_NIGHT_ON"));
+
+/// A decimal byte from the wire header, at compile time.
+const fn wire_byte(text: &str) -> u8 {
+    let bytes = text.as_bytes();
+    let mut value: u32 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        assert!(bytes[index].is_ascii_digit(), "a wire byte is decimal");
+        value = value * 10 + (bytes[index] - b'0') as u32;
+        index += 1;
+    }
+    assert!(value <= 255, "a wire byte fits in a u8");
+    value as u8
+}
 
 const fn wire_size(text: &str) -> usize {
     let digits = text.as_bytes();
@@ -69,20 +88,39 @@ enum ControlRequest {
     QueryBrightness,
     SetVolumeUnit(u8),
     SetMute(bool),
+    SetNight(bool),
+    QueryNight,
 }
 
-/// The panel's brightness, as one unit in 0...64.
+/// What the panel shows besides the picture: brightness as one unit in
+/// 0...64, and whether Night Shift warms the picture.
 ///
-/// Three things have to agree on it: the sysfs backlight, the unit this process
-/// remembers, and the byte the video worker reads to dim the picture below the
-/// backlight's floor. A change holds one lock across all three, so two clients
-/// stepping at once cannot leave the backlight and the worker on different units.
+/// Three things have to agree on the brightness: the sysfs backlight, the unit
+/// this process remembers, and the byte the video worker reads to dim the
+/// picture below the backlight's floor. A change holds one lock across all
+/// three, so two clients stepping at once cannot leave the backlight and the
+/// worker on different units. Night Shift lives only in the worker, which
+/// gets it on the same pipe.
 pub struct Brightness {
     backlight_root: PathBuf,
     max_brightness: u32,
-    unit: Mutex<u8>,
+    unit: Mutex<PanelState>,
     worker_read: OwnedFd,
     worker_write: OwnedFd,
+}
+
+#[derive(Clone, Copy)]
+struct PanelState {
+    unit: u8,
+    night: bool,
+}
+
+fn night_byte(night: bool) -> u8 {
+    if night {
+        WORKER_NIGHT_ON
+    } else {
+        WORKER_NIGHT_OFF
+    }
 }
 
 impl Brightness {
@@ -123,7 +161,7 @@ impl Brightness {
         Ok(Self {
             backlight_root: backlight_root.to_path_buf(),
             max_brightness,
-            unit: Mutex::new(unit),
+            unit: Mutex::new(PanelState { unit, night: false }),
             worker_read,
             worker_write,
         })
@@ -134,10 +172,11 @@ impl Brightness {
         self.worker_read.as_raw_fd()
     }
 
-    /// Call before starting a video worker. Units queued for a worker that has
-    /// exited are discarded, and the new one finds exactly the current unit.
+    /// Call before starting a video worker. Bytes queued for a worker that has
+    /// exited are discarded, and the new one finds exactly the current unit
+    /// and Night Shift.
     pub fn reseed_worker(&self) -> io::Result<()> {
-        let unit = self.lock()?;
+        let state = self.lock()?;
 
         let mut buffer = [0_u8; 256];
         loop {
@@ -164,11 +203,26 @@ impl Brightness {
             return Err(error);
         }
 
-        publish_output(self.worker_write.as_raw_fd(), *unit)
+        publish_output(self.worker_write.as_raw_fd(), state.unit)?;
+        if state.night {
+            publish_output(self.worker_write.as_raw_fd(), night_byte(true))?;
+        }
+        Ok(())
     }
 
     fn current(&self) -> io::Result<u8> {
-        Ok(*self.lock()?)
+        Ok(self.lock()?.unit)
+    }
+
+    fn night(&self) -> io::Result<bool> {
+        Ok(self.lock()?.night)
+    }
+
+    fn set_night(&self, night: bool) -> io::Result<bool> {
+        let mut state = self.lock()?;
+        state.night = night;
+        publish_output(self.worker_write.as_raw_fd(), night_byte(night))?;
+        Ok(night)
     }
 
     fn set(&self, unit: u32) -> io::Result<u8> {
@@ -182,8 +236,8 @@ impl Brightness {
     /// Backlight first: a unit the backlight refused is neither remembered nor
     /// sent to the worker.
     fn change(&self, target: impl FnOnce(u32) -> u32) -> io::Result<u8> {
-        let mut unit = self.lock()?;
-        let old_unit = u32::from(*unit);
+        let mut state = self.lock()?;
+        let old_unit = u32::from(state.unit);
         let target_unit = target(old_unit);
         apply_unit(
             &self.backlight_root,
@@ -191,12 +245,12 @@ impl Brightness {
             old_unit,
             target_unit,
         )?;
-        *unit = target_unit as u8;
+        state.unit = target_unit as u8;
         publish_output(self.worker_write.as_raw_fd(), target_unit as u8)?;
         Ok(target_unit as u8)
     }
 
-    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, u8>> {
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, PanelState>> {
         self.unit
             .lock()
             .map_err(|_| io::Error::other("brightness state lock poisoned"))
@@ -274,6 +328,13 @@ fn handle_client(stream: &mut (impl Read + Write), brightness: &Brightness) -> i
                 apply_mute(muted)?;
                 write_response(stream, MUTE_RESPONSE_MAGIC, u8::from(muted))?;
             }
+            ControlRequest::SetNight(night) => {
+                let night = brightness.set_night(night)?;
+                write_response(stream, NIGHT_RESPONSE_MAGIC, u8::from(night))?;
+            }
+            ControlRequest::QueryNight => {
+                write_response(stream, NIGHT_RESPONSE_MAGIC, u8::from(brightness.night()?))?;
+            }
         }
     }
 }
@@ -328,6 +389,24 @@ fn parse_message(message: &[u8; MESSAGE_SIZE]) -> io::Result<ControlRequest> {
             }
         };
         return Ok(ControlRequest::SetMute(muted));
+    }
+
+    if &message[..NIGHT_SET_MAGIC.len()] == NIGHT_SET_MAGIC {
+        let night = match message[NIGHT_SET_MAGIC.len()] {
+            0 => false,
+            1 => true,
+            value => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid night shift value {value}"),
+                ))
+            }
+        };
+        return Ok(ControlRequest::SetNight(night));
+    }
+
+    if &message[..NIGHT_QUERY_MAGIC.len()] == NIGHT_QUERY_MAGIC {
+        return Ok(ControlRequest::QueryNight);
     }
 
     Err(io::Error::new(
@@ -770,6 +849,37 @@ mod tests {
     }
 
     #[test]
+    fn night_shift_reaches_the_worker_and_survives_a_reseed() {
+        let (_class, brightness) = panel("night", 79, 79);
+        let (result, responses) = converse(&brightness, b"IDSNTQ01\x00IDSNTS01\x01IDSNTQ01\x00");
+        assert!(result.is_ok());
+        assert_eq!(responses, b"IDSNTR01\x00IDSNTR01\x01IDSNTR01\x01");
+        assert_eq!(worker_bytes(&brightness), [64, WORKER_NIGHT_ON]);
+
+        // A new worker gets the unit, then Night Shift on top.
+        brightness.set(30).unwrap();
+        brightness.reseed_worker().unwrap();
+        assert_eq!(worker_bytes(&brightness), [30, WORKER_NIGHT_ON]);
+
+        let (result, responses) = converse(&brightness, b"IDSNTS01\x00");
+        assert!(result.is_ok());
+        assert_eq!(responses, b"IDSNTR01\x00");
+        assert_eq!(worker_bytes(&brightness), [WORKER_NIGHT_OFF]);
+        brightness.reseed_worker().unwrap();
+        assert_eq!(worker_bytes(&brightness), [30]);
+
+        let (result, _) = converse(&brightness, b"IDSNTS01\x02");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn worker_night_bytes_sit_above_every_brightness_unit() {
+        assert_eq!(WORKER_NIGHT_OFF, 128);
+        assert_eq!(WORKER_NIGHT_ON, 129);
+        assert!(u32::from(WORKER_NIGHT_OFF) > BRIGHTNESS_FINE_STEPS);
+    }
+
+    #[test]
     fn a_malformed_request_ends_the_client_after_the_answers_so_far() {
         let (_class, brightness) = panel("malformed", 79, 79);
         let (result, responses) = converse(&brightness, b"IDSBRQ01\x00IDSXXX01\x00IDSBRS01\x25");
@@ -878,6 +988,9 @@ mod tests {
         assert_eq!(VOLUME_RESPONSE_MAGIC, b"IDSVLR01");
         assert_eq!(MUTE_SET_MAGIC, b"IDSMTS01");
         assert_eq!(MUTE_RESPONSE_MAGIC, b"IDSMTR01");
+        assert_eq!(NIGHT_SET_MAGIC, b"IDSNTS01");
+        assert_eq!(NIGHT_QUERY_MAGIC, b"IDSNTQ01");
+        assert_eq!(NIGHT_RESPONSE_MAGIC, b"IDSNTR01");
         assert_eq!(MESSAGE_SIZE, 9);
         assert_eq!(RESPONSE_SIZE, 9);
     }

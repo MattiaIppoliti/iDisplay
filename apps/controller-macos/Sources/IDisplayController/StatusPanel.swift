@@ -306,10 +306,19 @@ private struct NowTab: View {
                     PanelRow(symbol: "speedometer", tint: Color(hex: 0x8E8E93), title: "Bitrate") {
                         RowValue(text: bitrate(status))
                     }
+                    if let latency = status.displayLatencyMilliseconds {
+                        PanelRow(symbol: "timer", tint: Color(hex: 0x34A6F2), title: "Latency") {
+                            RowValue(text: "\(IDisplaySessionStatus.wholeNumberText(latency)) ms")
+                        }
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 20)
             }
+
+            PanelControls(model: model)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
         }
     }
 
@@ -358,7 +367,7 @@ private struct NowTab: View {
     }
 
     private func picture(_ status: IDisplaySessionStatus) -> String {
-        let parts = [status.resolutionText, status.framesPerSecondText].compactMap { $0 }
+        let parts = [status.resolutionText, status.framesPerSecondText, status.colourDepthText].compactMap { $0 }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 
@@ -412,15 +421,14 @@ private struct SettingsTab: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            PanelRow(symbol: "speaker.wave.2.fill", tint: Color(hex: 0x7C5CFF), title: "Output") {
-                AudioPicker(devices: model.audio.outputs, selected: model.audio.output) {
-                    model.setDefaultAudio($0, .output)
+            PanelRow(symbol: "paintpalette.fill", tint: Color(hex: 0xB548C6), title: "iMac colour") {
+                Picker("", selection: binding(\.applianceColour)) {
+                    Text("8 bit").tag(IDisplayApplianceColour.eightBit)
+                    Text("10 bit (30 fps)").tag(IDisplayApplianceColour.tenBit)
                 }
-            }
-            PanelRow(symbol: "mic.fill", tint: Color(hex: 0xE0457B), title: "Input") {
-                AudioPicker(devices: model.audio.inputs, selected: model.audio.input) {
-                    model.setDefaultAudio($0, .input)
-                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
             }
             PanelRow(symbol: "keyboard", tint: Color(hex: 0x6E7A8A), title: "External keyboard") {
                 Toggle("", isOn: Binding(
@@ -465,6 +473,67 @@ private struct SettingsTab: View {
             get: { model.settings[keyPath: keyPath] },
             set: { value in model.update { $0[keyPath: keyPath] = value } }
         )
+    }
+}
+
+// MARK: Controls
+
+/// The receiver panel's brightness and Night Shift, then the Mac's volume and
+/// sound devices. The panel rows appear only while a receiver that reports
+/// them is streaming.
+private struct PanelControls: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let brightness = model.receiverBrightness {
+                PanelRow(symbol: "sun.max.fill", tint: Color(hex: 0xF2A93B), title: "Brightness") {
+                    Slider(value: Binding(get: { brightness }, set: { model.setReceiverBrightness($0) }), in: 0...1)
+                        .controlSize(.small)
+                        .frame(width: 150)
+                }
+            }
+            if let night = model.receiverNightShift {
+                PanelRow(symbol: "moon.fill", tint: Color(hex: 0xE07A2E), title: "Night Shift") {
+                    Toggle("", isOn: Binding(get: { night }, set: { model.setReceiverNightShift($0) }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                }
+            }
+            if let volume = model.audio.volume {
+                PanelRow(symbol: "speaker.wave.2.fill", tint: Color(hex: 0x7C5CFF), title: "Volume") {
+                    HStack(spacing: 8) {
+                        if let muted = model.audio.muted {
+                            Button {
+                                model.setMuted(!muted)
+                            } label: {
+                                Image(systemName: muted ? "speaker.slash.fill" : "speaker.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(muted ? 0.55 : 0.9))
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressStyle())
+                            .help(muted ? "Unmute" : "Mute")
+                        }
+                        Slider(value: Binding(get: { Double(volume) }, set: { model.setVolume(Float($0)) }), in: 0...1)
+                            .controlSize(.small)
+                            .frame(width: 128)
+                            .opacity(model.audio.muted == true ? 0.5 : 1)
+                    }
+                }
+            }
+            PanelRow(symbol: "hifispeaker.fill", tint: Color(hex: 0x5B6BFF), title: "Output") {
+                AudioPicker(devices: model.audio.outputs, selected: model.audio.output) {
+                    model.setDefaultAudio($0, .output)
+                }
+            }
+            PanelRow(symbol: "mic.fill", tint: Color(hex: 0xE0457B), title: "Input") {
+                AudioPicker(devices: model.audio.inputs, selected: model.audio.input) {
+                    model.setDefaultAudio($0, .input)
+                }
+            }
+        }
     }
 }
 

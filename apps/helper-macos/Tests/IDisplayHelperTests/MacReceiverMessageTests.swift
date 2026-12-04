@@ -115,6 +115,19 @@ struct MacReceiverOutboundTests {
         #expect(packet(0.3) == wire([0, 0, 0, 30, 0x37], #"{"level":0.30000001192092896}"#))
     }
 
+    @Test func brightness() {
+        #expect(MacReceiverOutbound.brightness(level: 0.25).packet == wire([0, 0, 0, 15, 0x35], #"{"level":0.25}"#))
+        #expect(MacReceiverOutbound.brightness(level: 1.4).packet == wire([0, 0, 0, 12, 0x35], #"{"level":1}"#))
+        #expect(MacReceiverOutbound.brightness(level: -1).packet == wire([0, 0, 0, 12, 0x35], #"{"level":0}"#))
+    }
+
+    /// The receiver's parser (sender_messages.c) reads each field on its
+    /// own, so Night Shift goes out without a True Tone field.
+    @Test func nightShift() {
+        #expect(MacReceiverOutbound.nightShift(true).packet == wire([0, 0, 0, 20, 0x38], #"{"nightShift":true}"#))
+        #expect(MacReceiverOutbound.nightShift(false).packet == wire([0, 0, 0, 21, 0x38], #"{"nightShift":false}"#))
+    }
+
     @Test func probe() {
         let packet = MacReceiverOutbound.probe(target: .frame, stamp: 0x0102_0304).packet
         #expect(Array(packet) == [0, 0, 0, 6, 0x3E, 0x21, 1, 2, 3, 4])
@@ -301,6 +314,32 @@ struct MacReceiverInboundTests {
         _ = ids_keyboard_packet(&encoded, UInt8(IDS_KEY_REPEAT), 0x31, 2, 0xDEAD_BEEF)
         #expect(inbound(encoded[4], Array(encoded.dropFirst(5)), stampedKeyboard: true)
             == .keyboard(key(.repeat, 0x31, 2), stamp: 0xDEAD_BEEF))
+    }
+
+    /// Written as tb_receiver_send_display_tweaks_if_changed in main.c
+    /// writes them.
+    @Test func displayTweaksReportThePanel() {
+        func report(_ json: String) -> MacReceiverInbound { inbound(0x38, Array(json.utf8)) }
+        #expect(report(#"{"nightShift":true,"trueTone":false,"brightness":0.42}"#)
+            == .displayTweaks(nightShift: true, brightness: 0.42))
+        // A Mac that cannot read its backlight leaves the field out.
+        #expect(report(#"{"nightShift":false,"trueTone":true}"#)
+            == .displayTweaks(nightShift: false, brightness: nil))
+        // JSON true and 1 both arrive as NSNumber; each key takes only its own type.
+        #expect(report(#"{"nightShift":1,"brightness":true}"#) == .ignored)
+        #expect(report(#"{"nightShift":true,"brightness":1}"#) == .displayTweaks(nightShift: true, brightness: 1))
+        #expect(report(#"{"trueTone":true}"#) == .ignored)
+        #expect(report("not json") == .ignored)
+    }
+
+    @Test func profileSaysWhetherTheReceiverHasNightShift() throws {
+        let json = #"{"panelWidth":2560,"panelHeight":1600,"supportsNightShift":true}"#
+        let profile = try JSONDecoder().decode(MacReceiverDisplayProfile.self, from: Data(json.utf8))
+        #expect(profile.supportsNightShift == true)
+        let old = try JSONDecoder().decode(
+            MacReceiverDisplayProfile.self, from: Data(#"{"panelWidth":2560,"panelHeight":1600}"#.utf8)
+        )
+        #expect(old.supportsNightShift == nil)
     }
 
     @Test func keyframeRequestCarriesNoPayload() {
