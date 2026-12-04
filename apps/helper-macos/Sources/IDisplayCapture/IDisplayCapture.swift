@@ -555,15 +555,16 @@ private enum FrameSendOutcome {
     case unchanged(candidatePixels: Int)
 }
 
+/// IDS_STOP_* in IDisplayWire.h; the worker shows a sentence for each.
 public enum IDisplayStreamStopReason: UInt8, Sendable {
     case asleep = 1
-    case stopped
-    case quit
-    case captureFailed
-    case restarting
+    case stopped = 2
+    case quit = 3
+    case captureFailed = 4
+    case restarting = 5
 }
 
-/// The two records the appliance's video worker reads ahead of the pixels.
+/// The records the appliance's video worker reads on the video port.
 /// IDisplayWire.h owns their layout: the worker decodes with the functions
 /// that sit beside these encoders.
 enum ApplianceVideoRecord {
@@ -609,6 +610,19 @@ enum ApplianceVideoRecord {
         return header
     }
 
+    static func cursor(x: UInt32, y: UInt32, visible: Bool) -> [UInt8] {
+        var record = ids_cursor_record(x: x, y: y, visible: visible ? 1 : 0)
+        var bytes = [UInt8](repeating: 0, count: Self.headerSize)
+        ids_cursor_record_encode(&bytes, &record)
+        return bytes
+    }
+
+    static func stop(_ reason: IDisplayStreamStopReason) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: Self.headerSize)
+        ids_stop_record_encode(&bytes, reason.rawValue)
+        return bytes
+    }
+
     /// Writes one rect descriptor at `offset` of `descriptors`.
     static func put(
         _ region: IDisplayDamageRegion,
@@ -629,7 +643,6 @@ enum ApplianceVideoRecord {
 }
 
 private final class TcpFrameSender: @unchecked Sendable {
-    private static let headerSize = ApplianceVideoRecord.headerSize
     private static let rectDescriptorSize = ApplianceVideoRecord.rectSize
 
     private var socketFD: Int32
@@ -686,20 +699,12 @@ private final class TcpFrameSender: @unchecked Sendable {
     }
 
     func sendCursor(x: UInt32, y: UInt32, visible: Bool) throws {
-        var header = [UInt8](repeating: 0, count: Self.headerSize)
-        header.replaceSubrange(0..<8, with: IDS_CURSOR_MAGIC.utf8)
-        putUInt32(x, into: &header, at: 8)
-        putUInt32(y, into: &header, at: 12)
-        header[16] = visible ? 1 : 0
-        try sendHeader(header)
+        try sendHeader(ApplianceVideoRecord.cursor(x: x, y: y, visible: visible))
     }
 
     func sendStop(_ reason: IDisplayStreamStopReason) throws {
         guard capabilities != nil else { return }
-        var header = [UInt8](repeating: 0, count: Self.headerSize)
-        header.replaceSubrange(0..<8, with: IDS_STOP_MAGIC.utf8)
-        header[8] = reason.rawValue
-        try sendHeader(header)
+        try sendHeader(ApplianceVideoRecord.stop(reason))
     }
 
     deinit {
@@ -949,17 +954,6 @@ private final class TcpFrameSender: @unchecked Sendable {
             }
             offset += sent
         }
-    }
-
-    private func putUInt32(
-        _ value: UInt32,
-        into bytes: inout [UInt8],
-        at offset: Int
-    ) {
-        bytes[offset] = UInt8((value >> 24) & 0xff)
-        bytes[offset + 1] = UInt8((value >> 16) & 0xff)
-        bytes[offset + 2] = UInt8((value >> 8) & 0xff)
-        bytes[offset + 3] = UInt8(value & 0xff)
     }
 
 }

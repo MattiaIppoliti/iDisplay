@@ -40,8 +40,6 @@
 #define IDS_STRINGIFY_(v) #v
 #define IDS_STRINGIFY(v) IDS_STRINGIFY_(v)
 #define DEFAULT_BIND "[::]:" IDS_STRINGIFY(IDS_VIDEO_PORT)
-#define CURSOR_MAGIC IDS_CURSOR_MAGIC
-#define STOP_MAGIC IDS_STOP_MAGIC
 #define FRAME_MAILBOX_SLOTS 3u
 #define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
 #define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
@@ -676,15 +674,13 @@ static void present_cursor(struct frame_mailbox *mailbox)
     }
 }
 
-static void receive_cursor(struct frame_mailbox *mailbox, const uint8_t *header)
+static void receive_cursor(struct frame_mailbox *mailbox,
+                           const struct ids_cursor_record *cursor)
 {
-    uint32_t x, y;
-    memcpy(&x, header + 8, sizeof(x));
-    memcpy(&y, header + 12, sizeof(y));
     pthread_mutex_lock(&mailbox->mutex);
-    mailbox->cursor_x = ntohl(x);
-    mailbox->cursor_y = ntohl(y);
-    mailbox->cursor_visible = header[16]
+    mailbox->cursor_x = cursor->x;
+    mailbox->cursor_y = cursor->y;
+    mailbox->cursor_visible = cursor->visible
         && mailbox->cursor_x < IDISPLAY_WIDTH
         && mailbox->cursor_y < IDISPLAY_HEIGHT;
     if (mailbox->cursor_ready) present_cursor(mailbox);
@@ -739,14 +735,16 @@ static void *receiver_thread_main(void *data)
             return NULL;
         }
 
-        if (memcmp(raw_header, STOP_MAGIC, 8) == 0) {
-            mailbox->stop_message = stop_message(raw_header[8]);
+        uint8_t stop_reason;
+        struct ids_cursor_record cursor;
+        if (ids_stop_record_decode(raw_header, &stop_reason) == IDS_RECORD_OK) {
+            mailbox->stop_message = stop_message(stop_reason);
             frame_mailbox_cancel_receive(mailbox, slot);
             frame_mailbox_close(mailbox, false);
             return NULL;
         }
-        if (memcmp(raw_header, CURSOR_MAGIC, 8) == 0) {
-            receive_cursor(mailbox, raw_header);
+        if (ids_cursor_record_decode(raw_header, &cursor) == IDS_RECORD_OK) {
+            receive_cursor(mailbox, &cursor);
             frame_mailbox_cancel_receive(mailbox, slot);
             continue;
         }
@@ -1659,16 +1657,11 @@ static int self_test(void)
     struct frame_mailbox mailbox;
     SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
-    memset(raw, 0, sizeof(raw));
-    memcpy(raw, CURSOR_MAGIC, 8);
-    ids_put32(raw + 8, 320u);
-    ids_put32(raw + 12, 240u);
-    raw[16] = 1u;
+    const struct ids_cursor_record cursor = {.x = 320u, .y = 240u, .visible = 1u};
+    ids_cursor_record_encode(raw, &cursor);
     SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
 
-    memset(raw, 0, sizeof(raw));
-    memcpy(raw, STOP_MAGIC, 8);
-    raw[8] = 2u;
+    ids_stop_record_encode(raw, IDS_STOP_STOPPED);
     SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
     receiver_thread_main(&mailbox);
     SELF_TEST_CHECK(mailbox.closed && !mailbox.failed && mailbox.ready_count == 0);

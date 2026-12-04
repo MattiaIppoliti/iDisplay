@@ -178,11 +178,11 @@ static inline bool audio_clock_is_fresh(uint64_t now_nanos,
 static inline const char *stop_message(uint8_t reason)
 {
     switch (reason) {
-    case 1: return "Your Mac is asleep";
-    case 2: return "Streaming stopped";
-    case 3: return "iDisplay was quit";
-    case 4: return "Screen capture failed";
-    case 5: return "Reconnecting";
+    case IDS_STOP_ASLEEP: return "Your Mac is asleep";
+    case IDS_STOP_STOPPED: return "Streaming stopped";
+    case IDS_STOP_QUIT: return "iDisplay was quit";
+    case IDS_STOP_CAPTURE_FAILED: return "Screen capture failed";
+    case IDS_STOP_RESTARTING: return "Reconnecting";
     default: return "Connection lost";
     }
 }

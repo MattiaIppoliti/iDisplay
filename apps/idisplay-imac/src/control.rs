@@ -11,15 +11,24 @@ pub const DEFAULT_CONTROL_BIND: &str = concat!("[::]:", env!("IDS_CONTROL_PORT")
 pub const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight/acpi_video0";
 pub const BACKLIGHT_CLASS_ROOT: &str = "/sys/class/backlight";
 
-const MESSAGE_MAGIC: &[u8; 8] = b"IDSBRT01";
-const MESSAGE_SET_MAGIC: &[u8; 8] = b"IDSBRS01";
-const MESSAGE_QUERY_MAGIC: &[u8; 8] = b"IDSBRQ01";
+// The Mac sender builds its messages from the same definitions in
+// IDisplayWire.h; build.rs reads them from that file.
+const MESSAGE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_STEP_MAGIC"));
+const MESSAGE_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_SET_MAGIC"));
+const MESSAGE_QUERY_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_QUERY_MAGIC"));
 const MESSAGE_SIZE: usize = 9;
-const RESPONSE_MAGIC: &[u8; 8] = b"IDSBRV01";
-const VOLUME_SET_MAGIC: &[u8; 8] = b"IDSVLS01";
-const VOLUME_RESPONSE_MAGIC: &[u8; 8] = b"IDSVLR01";
-const MUTE_SET_MAGIC: &[u8; 8] = b"IDSMTS01";
-const MUTE_RESPONSE_MAGIC: &[u8; 8] = b"IDSMTR01";
+const RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_VALUE_MAGIC"));
+const VOLUME_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_SET_MAGIC"));
+const VOLUME_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_VALUE_MAGIC"));
+const MUTE_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_SET_MAGIC"));
+const MUTE_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_VALUE_MAGIC"));
+
+const fn wire_magic(text: &'static str) -> &'static [u8; 8] {
+    match text.as_bytes().first_chunk::<8>() {
+        Some(magic) if text.len() == 8 => magic,
+        _ => panic!("a wire magic is eight bytes"),
+    }
+}
 const RESPONSE_SIZE: usize = 9;
 const COMMAND_BRIGHTNESS_DOWN: u8 = 1;
 const COMMAND_BRIGHTNESS_UP: u8 = 2;
@@ -845,6 +854,18 @@ mod tests {
         assert_eq!(bytes.len(), RESPONSE_SIZE);
         assert_eq!(&bytes[..RESPONSE_MAGIC.len()], RESPONSE_MAGIC);
         assert_eq!(bytes[RESPONSE_MAGIC.len()], 37);
+    }
+
+    #[test]
+    fn magics_read_from_the_wire_header_are_the_published_ones() {
+        assert_eq!(MESSAGE_MAGIC, b"IDSBRT01");
+        assert_eq!(MESSAGE_SET_MAGIC, b"IDSBRS01");
+        assert_eq!(MESSAGE_QUERY_MAGIC, b"IDSBRQ01");
+        assert_eq!(RESPONSE_MAGIC, b"IDSBRV01");
+        assert_eq!(VOLUME_SET_MAGIC, b"IDSVLS01");
+        assert_eq!(VOLUME_RESPONSE_MAGIC, b"IDSVLR01");
+        assert_eq!(MUTE_SET_MAGIC, b"IDSMTS01");
+        assert_eq!(MUTE_RESPONSE_MAGIC, b"IDSMTR01");
     }
 
     #[test]

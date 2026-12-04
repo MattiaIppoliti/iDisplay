@@ -244,4 +244,77 @@ static inline int ids_audio_header_decode(const uint8_t in[IDS_AUDIO_HEADER_SIZE
     return IDS_RECORD_OK;
 }
 
+/* Between video updates the sender can write two short records on the video
+ * port. Each fills the same IDS_FRAME_HEADER_SIZE bytes as a frame header, so
+ * the worker reads one fixed block and tells the three apart by magic. Neither
+ * carries a size field; the bytes after the fields are zero. */
+
+/* Where the pointer is, in panel pixels. The worker hides the pointer when
+ * visible is 0 or the position is off the panel. */
+struct ids_cursor_record {
+    uint32_t x;
+    uint32_t y;
+    uint8_t visible;
+};
+
+static inline void ids_cursor_record_encode(uint8_t out[IDS_FRAME_HEADER_SIZE],
+                                            const struct ids_cursor_record *c) {
+    memset(out, 0, IDS_FRAME_HEADER_SIZE);
+    memcpy(out, IDS_CURSOR_MAGIC, 8);
+    ids_put32(out + 8, c->x);
+    ids_put32(out + 12, c->y);
+    out[16] = c->visible ? 1 : 0;
+}
+
+static inline int ids_cursor_record_decode(const uint8_t in[IDS_FRAME_HEADER_SIZE],
+                                           struct ids_cursor_record *c) {
+    if (memcmp(in, IDS_CURSOR_MAGIC, 8) != 0) return IDS_RECORD_MAGIC;
+    c->x = ids_get32(in + 8);
+    c->y = ids_get32(in + 12);
+    c->visible = in[16] ? 1 : 0;
+    return IDS_RECORD_OK;
+}
+
+/* Why the sender ends the stream. The worker shows a sentence for each and
+ * "Connection lost" for a stream that ends without this record. */
+#define IDS_STOP_ASLEEP 1
+#define IDS_STOP_STOPPED 2
+#define IDS_STOP_QUIT 3
+#define IDS_STOP_CAPTURE_FAILED 4
+#define IDS_STOP_RESTARTING 5
+
+static inline void ids_stop_record_encode(uint8_t out[IDS_FRAME_HEADER_SIZE],
+                                          uint8_t reason) {
+    memset(out, 0, IDS_FRAME_HEADER_SIZE);
+    memcpy(out, IDS_STOP_MAGIC, 8);
+    out[8] = reason;
+}
+
+static inline int ids_stop_record_decode(const uint8_t in[IDS_FRAME_HEADER_SIZE],
+                                         uint8_t *reason) {
+    if (memcmp(in, IDS_STOP_MAGIC, 8) != 0) return IDS_RECORD_MAGIC;
+    *reason = in[8];
+    return IDS_RECORD_OK;
+}
+
+/* ---- Appliance control port ----------------------------------------------
+ * The Mac sender and the iMac daemon exchange nine-byte messages: eight bytes
+ * of magic and one value byte. The daemon answers every request it accepts
+ * with the matching VALUE message. The daemon reads these magics from this
+ * file at build time (apps/idisplay-imac/build.rs). */
+#define IDS_CONTROL_MESSAGE_SIZE 9u
+/* Value: 1 down, 2 up, 3 fine down, 4 fine up. Answer: BRIGHTNESS_VALUE. */
+#define IDS_BRIGHTNESS_STEP_MAGIC "IDSBRT01"
+/* Value: 0 to 64. Answer: BRIGHTNESS_VALUE. */
+#define IDS_BRIGHTNESS_SET_MAGIC "IDSBRS01"
+/* Value: 0. Answer: BRIGHTNESS_VALUE. */
+#define IDS_BRIGHTNESS_QUERY_MAGIC "IDSBRQ01"
+#define IDS_BRIGHTNESS_VALUE_MAGIC "IDSBRV01"
+/* Value: 0 to 255. Answer: VOLUME_VALUE. */
+#define IDS_VOLUME_SET_MAGIC "IDSVLS01"
+#define IDS_VOLUME_VALUE_MAGIC "IDSVLR01"
+/* Value: 0 or 1. Answer: MUTE_VALUE. */
+#define IDS_MUTE_SET_MAGIC "IDSMTS01"
+#define IDS_MUTE_VALUE_MAGIC "IDSMTR01"
+
 #endif

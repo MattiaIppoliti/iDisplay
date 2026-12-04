@@ -5,14 +5,36 @@ fn main() {
     println!("cargo:rerun-if-changed={path}");
     let header = fs::read_to_string(path).expect("read iDisplay wire constants");
     for name in ["IDS_VIDEO_PORT", "IDS_CONTROL_PORT"] {
-        let prefix = format!("#define {name} ");
-        let value: u16 = header
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix))
-            .expect("wire port is defined")
-            .trim()
+        let value: u16 = definition(&header, name)
             .parse()
             .expect("wire port is a u16");
         println!("cargo:rustc-env={name}={value}");
     }
+    for name in [
+        "IDS_BRIGHTNESS_STEP_MAGIC",
+        "IDS_BRIGHTNESS_SET_MAGIC",
+        "IDS_BRIGHTNESS_QUERY_MAGIC",
+        "IDS_BRIGHTNESS_VALUE_MAGIC",
+        "IDS_VOLUME_SET_MAGIC",
+        "IDS_VOLUME_VALUE_MAGIC",
+        "IDS_MUTE_SET_MAGIC",
+        "IDS_MUTE_VALUE_MAGIC",
+    ] {
+        let magic = definition(&header, name)
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .expect("wire magic is a string literal");
+        assert_eq!(magic.len(), 8, "{name} is eight bytes");
+        println!("cargo:rustc-env={name}={magic}");
+    }
+}
+
+/// The text after `#define NAME ` on the line that defines it.
+fn definition<'a>(header: &'a str, name: &str) -> &'a str {
+    let prefix = format!("#define {name} ");
+    header
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("{name} is defined in the wire header"))
+        .trim()
 }

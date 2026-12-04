@@ -42,6 +42,19 @@ static const uint8_t GOLDEN_AUDIO_HEADER[AUDIO_HEADER_SIZE] = {
     0x00, 0x00, 0xbb, 0x80, 0x00, 0x02, 0x00, 0x01,
 };
 
+/* x 5119, y 2879, visible. The rest of the block is zero. */
+static const uint8_t GOLDEN_CURSOR[FRAME_HEADER_SIZE] = {
+    0x49, 0x44, 0x53, 0x43, 0x55, 0x52, 0x30, 0x31,
+    0x00, 0x00, 0x13, 0xff, 0x00, 0x00, 0x0b, 0x3f,
+    0x01,
+};
+
+/* Reason 4, the capture failed. */
+static const uint8_t GOLDEN_STOP[FRAME_HEADER_SIZE] = {
+    0x49, 0x44, 0x53, 0x45, 0x4e, 0x44, 0x30, 0x31,
+    0x04,
+};
+
 static void encode_test_header(uint8_t bytes[FRAME_HEADER_SIZE],
                                uint64_t frame_id,
                                uint32_t size_y,
@@ -112,6 +125,31 @@ static int test_golden_records(void)
     ids_audio_header_encode(audio_bytes, &audio);
     CORE_CHECK(memcmp(audio_bytes, GOLDEN_AUDIO_HEADER,
                       sizeof(audio_bytes)) == 0);
+
+    struct ids_cursor_record cursor = {0};
+    CORE_CHECK(ids_cursor_record_decode(GOLDEN_CURSOR, &cursor) ==
+               IDS_RECORD_OK);
+    CORE_CHECK(cursor.x == 5119u && cursor.y == 2879u && cursor.visible == 1u);
+    memset(bytes, 0xee, sizeof(bytes));
+    ids_cursor_record_encode(bytes, &cursor);
+    CORE_CHECK(memcmp(bytes, GOLDEN_CURSOR, sizeof(bytes)) == 0);
+
+    uint8_t reason = 0u;
+    CORE_CHECK(ids_stop_record_decode(GOLDEN_STOP, &reason) == IDS_RECORD_OK);
+    CORE_CHECK(reason == 4u);
+    memset(bytes, 0xee, sizeof(bytes));
+    ids_stop_record_encode(bytes, reason);
+    CORE_CHECK(memcmp(bytes, GOLDEN_STOP, sizeof(bytes)) == 0);
+
+    /* The worker reads one block and asks each decoder in turn. */
+    CORE_CHECK(ids_stop_record_decode(GOLDEN_CURSOR, &reason) ==
+               IDS_RECORD_MAGIC);
+    CORE_CHECK(ids_cursor_record_decode(GOLDEN_STOP, &cursor) ==
+               IDS_RECORD_MAGIC);
+    CORE_CHECK(ids_cursor_record_decode(GOLDEN_DELTA_HEADER, &cursor) ==
+               IDS_RECORD_MAGIC);
+    CORE_CHECK(ids_frame_header_decode(GOLDEN_STOP, &header) ==
+               IDS_RECORD_MAGIC);
     return 0;
 }
 
@@ -286,6 +324,9 @@ static int test_redraw_planning(void)
 static int test_small_rules(void)
 {
     CORE_CHECK(strcmp(stop_message(1), "Your Mac is asleep") == 0);
+    CORE_CHECK(strcmp(stop_message(2), "Streaming stopped") == 0);
+    CORE_CHECK(strcmp(stop_message(3), "iDisplay was quit") == 0);
+    CORE_CHECK(strcmp(stop_message(5), "Reconnecting") == 0);
     CORE_CHECK(strcmp(stop_message(4), "Screen capture failed") == 0);
     CORE_CHECK(strcmp(stop_message(255), "Connection lost") == 0);
 

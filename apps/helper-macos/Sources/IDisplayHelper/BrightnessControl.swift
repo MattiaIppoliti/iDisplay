@@ -5,14 +5,6 @@ import Darwin
 import Foundation
 import IDisplayCapture
 
-private let iDisplayBrightnessMagic = Array("IDSBRT01".utf8)
-private let iDisplayBrightnessSetMagic = Array("IDSBRS01".utf8)
-private let iDisplayBrightnessQueryMagic = Array("IDSBRQ01".utf8)
-private let iDisplayBrightnessResponseMagic = Array("IDSBRV01".utf8)
-private let iDisplayVolumeSetMagic = Array("IDSVLS01".utf8)
-private let iDisplayVolumeResponseMagic = Array("IDSVLR01".utf8)
-private let iDisplayMuteSetMagic = Array("IDSMTS01".utf8)
-private let iDisplayMuteResponseMagic = Array("IDSMTR01".utf8)
 private let iDisplayBrightnessFineSteps: Float = 64
 private let iDisplayVolumeWireSteps: Float = 255
 
@@ -84,15 +76,11 @@ final class IDisplayControlSender: @unchecked Sendable {
         _ command: IDisplayBrightnessCommand,
         completion: @escaping (Float) -> Void
     ) {
-        var message = iDisplayBrightnessMagic
-        message.append(command.rawValue)
-        enqueueBrightness(message: message, completion: completion)
+        enqueueBrightness(.brightnessStep(command.rawValue), completion: completion)
     }
 
     fileprivate func query(completion: @escaping (Float) -> Void) {
-        var message = iDisplayBrightnessQueryMagic
-        message.append(0)
-        enqueueBrightness(message: message, completion: completion)
+        enqueueBrightness(.brightnessQuery, completion: completion)
     }
 
     func setVolume(_ scalar: Float) {
@@ -116,13 +104,8 @@ final class IDisplayControlSender: @unchecked Sendable {
 
     func setMute(_ muted: Bool) {
         queue.async { [self] in
-            var message = iDisplayMuteSetMagic
-            message.append(muted ? 1 : 0)
             do {
-                _ = try exchange(
-                    message,
-                    responseMagic: iDisplayMuteResponseMagic
-                )
+                _ = try exchange(.mute(muted))
             } catch {
                 resetSocket()
                 fputs(
@@ -167,14 +150,8 @@ final class IDisplayControlSender: @unchecked Sendable {
             pendingSet = nil
             setLock.unlock()
 
-            var message = iDisplayBrightnessSetMagic
-            message.append(request.unit)
-
             do {
-                let value = try exchange(
-                    message,
-                    responseMagic: iDisplayBrightnessResponseMagic
-                )
+                let value = try exchange(.brightnessSet(fineUnit: request.unit))
                 request.completion(
                     Float(value) / iDisplayBrightnessFineSteps
                 )
@@ -199,14 +176,8 @@ final class IDisplayControlSender: @unchecked Sendable {
             pendingVolumeUnit = nil
             volumeLock.unlock()
 
-            var message = iDisplayVolumeSetMagic
-            message.append(unit)
-
             do {
-                _ = try exchange(
-                    message,
-                    responseMagic: iDisplayVolumeResponseMagic
-                )
+                _ = try exchange(.volume(unit: unit))
             } catch {
                 resetSocket()
                 fputs(
@@ -218,15 +189,12 @@ final class IDisplayControlSender: @unchecked Sendable {
     }
 
     private func enqueueBrightness(
-        message: [UInt8],
+        _ request: ApplianceControlRequest,
         completion: @escaping (Float) -> Void
     ) {
         queue.async { [self] in
             do {
-                let value = try exchange(
-                    message,
-                    responseMagic: iDisplayBrightnessResponseMagic
-                )
+                let value = try exchange(request)
                 completion(Float(value) / iDisplayBrightnessFineSteps)
             } catch {
                 resetSocket()
@@ -245,10 +213,7 @@ final class IDisplayControlSender: @unchecked Sendable {
         }
     }
 
-    private func exchange(
-        _ message: [UInt8],
-        responseMagic: [UInt8]
-    ) throws -> UInt8 {
+    private func exchange(_ request: ApplianceControlRequest) throws -> UInt8 {
         if socketFD < 0 {
             socketFD = try LinkSocket.open(endpoint, profile: .control)
             print(
@@ -257,7 +222,7 @@ final class IDisplayControlSender: @unchecked Sendable {
             )
         }
 
-        try message.withUnsafeBytes { bytes in
+        try request.bytes.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else {
                 throw IDisplayCaptureError(
                     "failed to access control message"
@@ -292,7 +257,7 @@ final class IDisplayControlSender: @unchecked Sendable {
 
         var response = [UInt8](
             repeating: 0,
-            count: responseMagic.count + 1
+            count: ApplianceControlRequest.replySize
         )
         try response.withUnsafeMutableBytes { bytes in
             guard let base = bytes.baseAddress else {
@@ -327,17 +292,13 @@ final class IDisplayControlSender: @unchecked Sendable {
             }
         }
 
-        guard Array(response.prefix(responseMagic.count))
-                == responseMagic else {
+        guard let value = request.value(in: response) else {
             throw IDisplayCaptureError(
                 "control returned invalid response magic"
             )
         }
-
-        return response[responseMagic.count]
+        return value
     }
-
-
 }
 
 private let iDisplayBrightnessEventTapCallback: CGEventTapCallBack = {

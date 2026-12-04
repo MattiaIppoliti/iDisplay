@@ -48,6 +48,31 @@ import Testing
         ] + [UInt8](repeating: 0xee, count: 16))
     }
 
+    /// GOLDEN_CURSOR and GOLDEN_STOP in the worker's test are these bytes.
+    @Test func cursorAndStopRecordsMatchTheBytesTheWorkerParses() {
+        let zeros = { (count: Int) in [UInt8](repeating: 0, count: count) }
+        #expect(ApplianceVideoRecord.cursor(x: 5119, y: 2879, visible: true) == [
+            0x49, 0x44, 0x53, 0x43, 0x55, 0x52, 0x30, 0x31,
+            0x00, 0x00, 0x13, 0xff, 0x00, 0x00, 0x0b, 0x3f,
+            0x01,
+        ] + zeros(47))
+        #expect(ApplianceVideoRecord.cursor(x: 0, y: 0, visible: false)
+            == [0x49, 0x44, 0x53, 0x43, 0x55, 0x52, 0x30, 0x31] + zeros(56))
+        #expect(ApplianceVideoRecord.stop(.captureFailed) == [
+            0x49, 0x44, 0x53, 0x45, 0x4e, 0x44, 0x30, 0x31,
+            0x04,
+        ] + zeros(55))
+    }
+
+    /// The worker turns these numbers into the sentence it shows on the iMac.
+    @Test func stopReasonsAreTheNumbersTheWorkerKnows() {
+        #expect(IDisplayStreamStopReason.asleep.rawValue == 1)
+        #expect(IDisplayStreamStopReason.stopped.rawValue == 2)
+        #expect(IDisplayStreamStopReason.quit.rawValue == 3)
+        #expect(IDisplayStreamStopReason.captureFailed.rawValue == 4)
+        #expect(IDisplayStreamStopReason.restarting.rawValue == 5)
+    }
+
     @Test func frameHeaderRefusesSizesTheWireCannotCarry() {
         #expect(throws: IDisplayCaptureError.self) {
             try ApplianceVideoRecord.frameHeader(
