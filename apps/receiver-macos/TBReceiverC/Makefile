@@ -145,6 +145,7 @@ test: test-decoder-vt
 .PHONY: test-decoder-vt
 test-decoder-vt: test_decoder_vt
 	./test_decoder_vt
+	IDISPLAY_SOFTWARE_DECODER=1 ./test_decoder_vt
 endif
 
 test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker

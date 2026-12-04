@@ -216,7 +216,7 @@ static void decode_all(const struct stream *s, int through_pixel_buffers) {
     garbage[0] = garbage[1] = garbage[2] = 0;
     garbage[3] = sizeof(garbage) - 4;
     const int before = seen.pictures;
-    (void)tb_dec_feed_frame(d, garbage, sizeof(garbage), 9);
+    assert(tb_dec_feed_frame(d, garbage, sizeof(garbage), 9) == -1);
     assert(seen.pictures == before);
     seen.source_frame = KEYFRAME_EVERY;
     assert(tb_dec_set_param_sets(d, s->params, s->params_size) == 0);

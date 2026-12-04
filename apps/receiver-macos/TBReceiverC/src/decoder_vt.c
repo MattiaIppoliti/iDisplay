@@ -42,6 +42,14 @@ struct tb_decoder {
     CMVideoFormatDescriptionRef format;
     VTDecompressionSessionRef   session;
     unsigned      failed_frames;
+    /* Set by the output callback when the frame in flight became a picture. */
+    int           delivered;
+    /* A frame failed in this session. What a decoder does next differs:
+     * the hardware ones decode the following keyframe, the software H.264
+     * decoder on Intel accepts it and shows nothing. The parameter sets
+     * that come with the next keyframe open a new session instead of
+     * finding out. */
+    int           stale;
 };
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -62,6 +70,7 @@ static void on_frame(void *refcon, void *frame_refcon, OSStatus status,
         return;
     }
     d->failed_frames = 0;
+    d->delivered = 1;
     int64_t stamp = (int64_t)(intptr_t)frame_refcon;
     CVPixelBufferRef pb = (CVPixelBufferRef)image;
     if (d->pixbuf_cb) {
@@ -102,7 +111,11 @@ static int open_session(struct tb_decoder *d) {
     CFDictionaryRef image = CFDictionaryCreate(NULL, image_keys, image_values, 2,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     const void *spec_keys[] = { kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder };
-    const void *spec_values[] = { kCFBooleanTrue };
+    /* IDISPLAY_SOFTWARE_DECODER=1 keeps VideoToolbox off the hardware
+     * decoder: the test runs both, and it rules the GPU in or out when a
+     * picture is wrong. */
+    const char *software = getenv("IDISPLAY_SOFTWARE_DECODER");
+    const void *spec_values[] = { software && strcmp(software, "1") == 0 ? kCFBooleanFalse : kCFBooleanTrue };
     CFDictionaryRef spec = CFDictionaryCreate(NULL, spec_keys, spec_values, 1,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
@@ -119,6 +132,7 @@ static int open_session(struct tb_decoder *d) {
     }
     VTSessionSetProperty(d->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     d->failed_frames = 0;
+    d->stale = 0;
 
     CFBooleanRef hardware = NULL;
     VTSessionCopyProperty(d->session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
@@ -212,7 +226,9 @@ void tb_dec_destroy(struct tb_decoder *d) {
 int tb_dec_set_param_sets(struct tb_decoder *d, const uint8_t *payload, size_t len) {
     if (!d || !payload) return -1;
     if (d->session && d->params && d->params_size == len && memcmp(d->params, payload, len) == 0) {
-        return 0;
+        if (!d->stale) return 0;
+        fprintf(stderr, "[dec] reopening the decoder after a failed frame\n");
+        return open_session(d);
     }
 
     CMVideoFormatDescriptionRef format = format_from_payload(payload, len);
@@ -229,7 +245,7 @@ int tb_dec_set_param_sets(struct tb_decoder *d, const uint8_t *payload, size_t l
 
     /* New parameter sets a running session can decode (the same size and
      * profile, as after an encoder restart) keep the session. */
-    const int reusable = d->session &&
+    const int reusable = d->session && !d->stale &&
         VTDecompressionSessionCanAcceptFormatDescription(d->session, format);
     if (d->format) CFRelease(d->format);
     d->format = format;
@@ -254,8 +270,12 @@ static OSStatus decode(struct tb_decoder *d, const uint8_t *avcc, size_t len, in
     }
     if (status == noErr) {
         VTDecodeInfoFlags info = 0;
+        d->delivered = 0;
         status = VTDecompressionSessionDecodeFrame(
             d->session, sample, 0, (void *)(intptr_t)stamp, &info);
+        /* The call can succeed while the callback reports the failure, or
+         * while no picture comes out at all. */
+        if (status == noErr && !d->delivered) status = kVTVideoDecoderBadDataErr;
     }
     if (sample) CFRelease(sample);
     if (block) CFRelease(block);
@@ -273,5 +293,7 @@ int tb_dec_feed_frame(struct tb_decoder *d, const uint8_t *avcc, size_t len, int
         if (open_session(d) != 0) return -1;
         status = decode(d, avcc, len, stamp);
     }
-    return status == noErr ? 0 : -1;
+    if (status == noErr) return 0;
+    d->stale = 1;
+    return -1;
 }
