@@ -52,15 +52,8 @@ final class IDisplayControlSender: @unchecked Sendable {
         qos: .userInitiated
     )
     private var socketFD: Int32 = -1
-    private let setLock = NSLock()
-    private var pendingSet: (
-        unit: UInt8,
-        completion: (Float) -> Void
-    )?
-    private var setDrainActive = false
-    private let volumeLock = NSLock()
-    private var pendingVolumeUnit: UInt8?
-    private var volumeDrainActive = false
+    private let pendingSets = LatestWinsMailbox<(unit: UInt8, completion: (Float) -> Void)>()
+    private let pendingVolumes = LatestWinsMailbox<UInt8>()
 
     init(videoTarget: String) throws {
         endpoint = try IDisplayTransportEndpoint(target: videoTarget, portOverride: WirePorts.control)
@@ -87,32 +80,17 @@ final class IDisplayControlSender: @unchecked Sendable {
         let clamped = min(1, max(0, scalar.isFinite ? scalar : 0))
         let unit = UInt8((clamped * iDisplayVolumeWireSteps).rounded())
 
-        volumeLock.lock()
-        pendingVolumeUnit = unit
-        let shouldStartDrain = !volumeDrainActive
-        if shouldStartDrain {
-            volumeDrainActive = true
-        }
-        volumeLock.unlock()
-
-        if shouldStartDrain {
-            queue.async { [self] in
-                drainPendingVolumes()
+        guard pendingVolumes.offer(unit) else { return }
+        queue.async { [self] in
+            while let unit = pendingVolumes.take() {
+                _ = attempt(.volume(unit: unit), named: "speaker volume")
             }
         }
     }
 
     func setMute(_ muted: Bool) {
         queue.async { [self] in
-            do {
-                _ = try exchange(.mute(muted))
-            } catch {
-                resetSocket()
-                fputs(
-                    "iDisplay Helper: speaker mute control failed: \(error)\n",
-                    stderr
-                )
-            }
+            _ = attempt(.mute(muted), named: "speaker mute")
         }
     }
 
@@ -124,66 +102,12 @@ final class IDisplayControlSender: @unchecked Sendable {
             return
         }
 
-        setLock.lock()
-        pendingSet = (fineUnit, completion)
-        let shouldStartDrain = !setDrainActive
-        if shouldStartDrain {
-            setDrainActive = true
-        }
-        setLock.unlock()
-
-        if shouldStartDrain {
-            queue.async { [self] in
-                drainPendingSets()
-            }
-        }
-    }
-
-    private func drainPendingSets() {
-        while true {
-            setLock.lock()
-            guard let request = pendingSet else {
-                setDrainActive = false
-                setLock.unlock()
-                return
-            }
-            pendingSet = nil
-            setLock.unlock()
-
-            do {
-                let value = try exchange(.brightnessSet(fineUnit: request.unit))
-                request.completion(
-                    Float(value) / iDisplayBrightnessFineSteps
-                )
-            } catch {
-                resetSocket()
-                fputs(
-                    "iDisplay Helper: brightness slider control failed: \(error)\n",
-                    stderr
-                )
-            }
-        }
-    }
-
-    private func drainPendingVolumes() {
-        while true {
-            volumeLock.lock()
-            guard let unit = pendingVolumeUnit else {
-                volumeDrainActive = false
-                volumeLock.unlock()
-                return
-            }
-            pendingVolumeUnit = nil
-            volumeLock.unlock()
-
-            do {
-                _ = try exchange(.volume(unit: unit))
-            } catch {
-                resetSocket()
-                fputs(
-                    "iDisplay Helper: speaker volume control failed: \(error)\n",
-                    stderr
-                )
+        guard pendingSets.offer((fineUnit, completion)) else { return }
+        queue.async { [self] in
+            while let request = pendingSets.take() {
+                if let value = attempt(.brightnessSet(fineUnit: request.unit), named: "brightness slider") {
+                    request.completion(Float(value) / iDisplayBrightnessFineSteps)
+                }
             }
         }
     }
@@ -193,16 +117,21 @@ final class IDisplayControlSender: @unchecked Sendable {
         completion: @escaping (Float) -> Void
     ) {
         queue.async { [self] in
-            do {
-                let value = try exchange(request)
+            if let value = attempt(request, named: "brightness") {
                 completion(Float(value) / iDisplayBrightnessFineSteps)
-            } catch {
-                resetSocket()
-                fputs(
-                    "iDisplay Helper: brightness control failed: \(error)\n",
-                    stderr
-                )
             }
+        }
+    }
+
+    /// Runs on `queue`. A failed exchange closes the socket, so the next
+    /// request reconnects, and returns nil.
+    private func attempt(_ request: ApplianceControlRequest, named name: String) -> UInt8? {
+        do {
+            return try exchange(request)
+        } catch {
+            resetSocket()
+            fputs("iDisplay Helper: \(name) control failed: \(error)\n", stderr)
+            return nil
         }
     }
 
