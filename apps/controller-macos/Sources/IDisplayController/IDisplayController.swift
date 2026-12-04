@@ -205,6 +205,8 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
             log("login-item registration failed: \(error)")
         }
 
+        model.updater.start()
+
         if !launchedAsLoginItem {
             mainWindow.show()
         }

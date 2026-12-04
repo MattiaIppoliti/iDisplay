@@ -96,6 +96,13 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        if let update = model.updater.update {
+            let item = actionItem("Install iDisplay \(update.version)…", #selector(installUpdate))
+            item.isEnabled = !model.updater.isBusy
+            menu.addItem(item)
+            menu.addItem(.separator())
+        }
+
         menu.addItem(actionItem("Open iDisplay…", #selector(openMainWindow)))
         menu.addItem(actionItem(
             model.streamingActionTitle,
@@ -153,6 +160,13 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         }
         menu.addItem(actionItem("Export Diagnostics…", #selector(exportDiagnostics)))
         menu.addItem(actionItem("Open Logs Folder", #selector(openLogs)))
+        if model.updater.installedVersion != nil {
+            menu.addItem(checkItem(
+                "Check for Updates Automatically",
+                on: model.updater.checksAutomatically,
+                #selector(toggleAutomaticUpdateChecks)
+            ))
+        }
         menu.addItem(.separator())
         menu.addItem(actionItem("Quit iDisplay", #selector(quit)))
     }
@@ -161,6 +175,14 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
 
     @objc private func openMainWindow() {
         openWindow()
+    }
+
+    @objc private func installUpdate() {
+        model.updater.install()
+    }
+
+    @objc private func toggleAutomaticUpdateChecks() {
+        model.updater.checksAutomatically.toggle()
     }
 
     @objc private func performStreamingAction() {

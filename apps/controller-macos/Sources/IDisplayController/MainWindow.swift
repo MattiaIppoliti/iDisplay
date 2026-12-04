@@ -134,6 +134,12 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         return window
     }
 
+    /// Shows the result where the update row lives.
+    @objc private func checkForUpdates() {
+        state.section = .diagnostics
+        model.updater.checkNow()
+    }
+
     /// A menu bar app has no main menu; give the window Quit, Close and
     /// Minimize shortcuts while it is a regular app.
     private func installMainMenu() {
@@ -147,6 +153,14 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
             keyEquivalent: ""
         )
+        if model.updater.installedVersion != nil {
+            let check = appMenu.addItem(
+                withTitle: "Check for Updates…",
+                action: #selector(checkForUpdates),
+                keyEquivalent: ""
+            )
+            check.target = self
+        }
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide iDisplay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())

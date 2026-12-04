@@ -30,6 +30,7 @@ final class ControllerModel: ObservableObject {
 
     let store: IDisplaySharedStore
     let logDirectory: URL
+    let updater: SoftwareUpdater
     private let helperRunning: () -> Bool
     private let startHelper: () -> Void
     private let restartHelper: () -> Void
@@ -51,6 +52,7 @@ final class ControllerModel: ObservableObject {
         self.startHelper = startHelper
         self.restartHelper = restartHelper
         self.log = log
+        updater = SoftwareUpdater(installedVersion: Self.version, log: log)
         settings = store.loadSettings()
         refresh()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in

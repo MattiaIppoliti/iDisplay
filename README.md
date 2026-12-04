@@ -336,6 +336,26 @@ automatically) and registers itself to start at login. If iDisplay needs
 Settings. If macOS asks you to quit and reopen iDisplay, do so to apply the
 permission.
 
+#### Updates
+
+iDisplay asks GitHub for the latest release shortly after it starts and then
+once a day. When a newer one exists, a round download button appears in the
+top right corner of the iDisplay window, the menu bar panel shows an
+**Install** row, the right-click menu shows **Install iDisplay x.y.z…**, and
+**Diagnostics** shows the version and an **Install** button. **Check for
+Updates…** in the iDisplay menu checks at once.
+
+Installing downloads **iDisplay.pkg** or **iDisplay-Intel.pkg**, whichever
+matches the running app, and rejects it if its size or SHA-256 differs from
+what the release lists. A Developer ID build also requires the package to be
+signed by the same team. macOS then asks for an administrator password, the
+installer replaces the app, and iDisplay reopens. A stream in progress stops
+for the few seconds this takes.
+
+Turn off **Check for Updates Automatically** in the right-click menu to check
+only by hand. Version 0.4.4 and older have no updater: install the latest
+release once from the download link above.
+
 ### 3. Connect
 
 Power on the iMac and connect it to the Mac with the **40 Gbps Thunderbolt 3

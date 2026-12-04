@@ -165,7 +165,7 @@ struct MainView: View {
             }
 
             HStack(spacing: 0) {
-                Sidebar(model: model, selection: $state.section)
+                Sidebar(model: model, updater: model.updater, selection: $state.section)
                     .frame(width: Self.sidebarWidth)
 
                 LinearGradient(
@@ -181,6 +181,11 @@ struct MainView: View {
                     .transition(.opacity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .overlay(alignment: .topTrailing) {
+            UpdateButton(updater: model.updater)
+                .padding(.top, 12)
+                .padding(.trailing, 16)
         }
     }
 
@@ -210,10 +215,74 @@ struct MainView: View {
     }
 }
 
+// MARK: Update button
+
+/// A round download button in the window's top right corner while a newer
+/// iDisplay is waiting. A click installs it: macOS asks for an administrator
+/// password, then iDisplay quits and reopens.
+private struct UpdateButton: View {
+    @ObservedObject var updater: SoftwareUpdater
+    @StateObject private var hover = ViewValue(false)
+
+    var body: some View {
+        ZStack {
+            if let update = updater.update {
+                Button {
+                    updater.install()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(hex: 0x4F95FF), Color(hex: 0x2464E0)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                        Circle()
+                            .strokeBorder(.white.opacity(hover.value ? 0.6 : 0.35), lineWidth: 1)
+                        if updater.isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .shadow(color: Color(hex: 0x2464E0).opacity(0.7), radius: hover.value ? 10 : 6, y: 3)
+                    .scaleEffect(hover.value ? 1.06 : 1)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(updater.isBusy)
+                .onHover { hover.value = $0 }
+                .animation(.easeOut(duration: 0.15), value: hover.value)
+                .help(help(update))
+                .accessibilityLabel("Install iDisplay \(update.version.description)")
+                .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.35, dampingFraction: 0.7), value: updater.update)
+    }
+
+    private func help(_ update: AvailableUpdate) -> String {
+        switch updater.state {
+        case .downloading: return "Downloading iDisplay \(update.version)…"
+        case .installing: return "Installing iDisplay \(update.version)…"
+        case .failed(let message, _): return "\(message). Click to try again."
+        default: return "iDisplay \(update.version) is available. Click to install; iDisplay quits and reopens."
+        }
+    }
+}
+
 // MARK: Sidebar
 
 private struct Sidebar: View {
     @ObservedObject var model: ControllerModel
+    @ObservedObject var updater: SoftwareUpdater
     @Binding var selection: MainSection
 
     var body: some View {
@@ -237,7 +306,8 @@ private struct Sidebar: View {
 
     private var needsAttention: Bool {
         !model.canCaptureScreen || model.keyboardNeedsAccess ||
-            (model.connectionRequested && !model.helperIsRunning)
+            (model.connectionRequested && !model.helperIsRunning) ||
+            updater.update != nil
     }
 }
 
@@ -1287,8 +1357,71 @@ private struct DiagnosticsPage: View {
                 CardRow(title: "Logs") {
                     PillButton(title: "Show in Finder") { model.openLogs() }
                 }
+                CardDivider()
+                SoftwareUpdateRow(updater: model.updater)
             }
         }
+    }
+}
+
+/// The installed version, what the last check found, and the one action
+/// that fits: check, install, or open the release page.
+private struct SoftwareUpdateRow: View {
+    @ObservedObject var updater: SoftwareUpdater
+
+    var body: some View {
+        CardRow(title: title, caption: caption) {
+            switch updater.state {
+            case .unavailable:
+                EmptyView()
+            case .checking, .downloading, .installing:
+                ProgressView()
+                    .controlSize(.small)
+            case .available(let update):
+                PillButton(title: "Install \(update.version)") { updater.install() }
+            case .failed(_, let update?):
+                PillButton(title: "Try Again") { updater.install() }
+                    .help("Install \(update.version.description)")
+            case .newerWithoutPackage:
+                PillButton(title: "Release Page") { updater.openReleasePage() }
+            case .idle, .upToDate, .failed(_, .none):
+                PillButton(title: "Check Now") { updater.checkNow() }
+            }
+        }
+    }
+
+    private var title: String {
+        updater.installedVersion.map { "iDisplay \($0)" } ?? "iDisplay"
+    }
+
+    private var caption: String {
+        switch updater.state {
+        case .unavailable:
+            return "Development build: no update checks"
+        case .idle:
+            if !updater.checksAutomatically { return "Automatic update checks are off" }
+            return updater.lastCheck.map { "Checked \(Self.relative($0))" } ?? "Checks for updates once a day"
+        case .checking:
+            return "Checking for updates…"
+        case .upToDate:
+            return "Up to date"
+        case .available(let update):
+            return "Version \(update.version) is available. iDisplay quits and reopens to install it"
+        case .newerWithoutPackage(let version, _):
+            return "Version \(version) has no \(SoftwareUpdate.packageName) yet"
+        case .downloading(let update):
+            return "Downloading \(update.version)…"
+        case .installing:
+            return "Enter your administrator password to install. iDisplay reopens when it is done"
+        case .failed(let message, _):
+            return message
+        }
+    }
+
+    private static func relative(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 }
 

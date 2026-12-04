@@ -204,6 +204,8 @@ struct StatusPanelView: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
 
+            UpdateBanner(updater: model.updater)
+
             switch tab.value {
             case .now: NowTab(model: model)
             case .settings: SettingsTab(model: model)
@@ -534,6 +536,37 @@ private struct PanelControls: View {
                 }
             }
         }
+    }
+}
+
+// MARK: Update
+
+/// A row above both tabs while a newer iDisplay is waiting to be installed.
+private struct UpdateBanner: View {
+    @ObservedObject var updater: SoftwareUpdater
+
+    var body: some View {
+        if let update = updater.update {
+            PanelRow(symbol: "arrow.down.circle.fill", tint: Color(hex: 0x2F7CF6), title: "iDisplay \(update.version)") {
+                switch updater.state {
+                case .downloading, .installing:
+                    ProgressView()
+                        .controlSize(.small)
+                default:
+                    Button("Install") { updater.install() }
+                        .buttonStyle(PressStyle())
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .help(failure ?? "Install iDisplay \(update.version); iDisplay quits and reopens")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+        }
+    }
+
+    private var failure: String? {
+        if case .failed(let message, _) = updater.state { return message }
+        return nil
     }
 }
 
