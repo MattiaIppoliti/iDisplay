@@ -30,6 +30,7 @@
 #include "imac5k-core.h"
 #include "imac5k-kms.h"
 #include "imac5k-overlay.h"
+#include "imac5k-receiver.h"
 
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D7
@@ -42,7 +43,6 @@
 #define IDS_STRINGIFY_(v) #v
 #define IDS_STRINGIFY(v) IDS_STRINGIFY_(v)
 #define DEFAULT_BIND "[::]:" IDS_STRINGIFY(IDS_VIDEO_PORT)
-#define FRAME_MAILBOX_SLOTS 3u
 #define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
 #define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
@@ -55,12 +55,6 @@ static volatile sig_atomic_t stop_requested = 0;
 
 struct drm_fb {
     uint32_t fb_id;
-};
-
-struct timing_stat {
-    uint64_t count;
-    double sum_ms;
-    double max_ms;
 };
 
 struct stream_metrics {
@@ -83,61 +77,6 @@ struct stream_metrics {
     struct timing_stat render;
     struct timing_stat flip;
     struct timing_stat total;
-};
-
-enum frame_slot_state {
-    FRAME_SLOT_FREE = 0,
-    FRAME_SLOT_RECEIVING,
-    FRAME_SLOT_READY,
-    FRAME_SLOT_DISPLAY,
-};
-
-struct frame_slot {
-    struct ids_frame_header header;
-    struct ids_rect rects[FRAME_MAX_RECTS];
-    uint8_t *plane_y;
-    double receive_ms;
-    /* When the last payload byte was read, and how long after the frame
-     * before it; 0 for the first frame. Monotonic seconds. */
-    double received_at;
-    double arrival_gap;
-    enum frame_slot_state state;
-};
-
-struct frame_mailbox {
-    pthread_mutex_t mutex;
-    pthread_cond_t ready;
-    pthread_cond_t free_slot;
-    struct frame_slot slots[FRAME_MAILBOX_SLOTS];
-    int ready_queue[FRAME_MAILBOX_SLOTS];
-    size_t ready_head;
-    size_t ready_tail;
-    size_t ready_count;
-    size_t max_ready_count;
-    uint64_t received_frames;
-    uint64_t received_full_frames;
-    uint64_t received_delta_frames;
-    uint64_t received_delta_rects;
-    uint64_t transport_sequence_errors;
-    uint64_t previous_received_id;
-    bool have_previous_received_id;
-    uint64_t first_pts_nanos;
-    uint64_t last_pts_nanos;
-    struct timing_stat receive;
-    struct timing_stat free_slot_wait;
-    double last_received_at;
-    bool closed;
-    bool failed;
-    int client_fd;
-    /* The first frame's fourcc; every later frame must match it. */
-    uint32_t session_fourcc;
-    struct idisplay_overlay *cursor;
-    uint32_t crtc_id;
-    const char *stop_message;
-    bool cursor_ready;
-    bool cursor_visible;
-    uint32_t cursor_x;
-    uint32_t cursor_y;
 };
 
 struct renderer {
@@ -290,16 +229,6 @@ static int disable_target_crtc(
     return drmModeSetCrtc(fd, target->crtc_id, 0, 0, 0, NULL, 0, NULL);
 }
 
-static double monotonic_seconds(void)
-{
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-        return 0.0;
-    }
-
-    return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
-}
-
 static double wait_for_audio_timeline(
     const struct idisplay_audio_sink *audio_sink,
     uint64_t frame_pts_nanos,
@@ -361,20 +290,6 @@ static double wait_for_audio_timeline(
             1000000.0;
     }
     return 0.0;
-}
-
-static void timing_add(struct timing_stat *stat, double milliseconds)
-{
-    stat->count += 1;
-    stat->sum_ms += milliseconds;
-    if (milliseconds > stat->max_ms) {
-        stat->max_ms = milliseconds;
-    }
-}
-
-static double timing_mean(const struct timing_stat *stat)
-{
-    return stat->count == 0 ? 0.0 : stat->sum_ms / (double)stat->count;
 }
 
 static int create_listener(const char *bind_address)
@@ -456,493 +371,6 @@ static int create_listener(const char *bind_address)
 
     freeaddrinfo(addresses);
     return fd;
-}
-
-static int receive_exact(int fd, void *buffer, size_t length)
-{
-    uint8_t *bytes = buffer;
-    size_t offset = 0;
-
-    while (offset < length) {
-        const ssize_t received = recv(fd, bytes + offset, length - offset, 0);
-        if (received > 0) {
-            offset += (size_t)received;
-            continue;
-        }
-        if (received == 0) {
-            return offset == 0 ? 0 : -2;
-        }
-        if (errno == EINTR && stop_requested) {
-            return -3;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        return -1;
-    }
-
-    return 1;
-}
-
-
-static int frame_mailbox_init(struct frame_mailbox *mailbox, int client_fd)
-{
-    memset(mailbox, 0, sizeof(*mailbox));
-    mailbox->client_fd = client_fd;
-
-    if (pthread_mutex_init(&mailbox->mutex, NULL) != 0) {
-        return -1;
-    }
-    if (pthread_cond_init(&mailbox->ready, NULL) != 0) {
-        pthread_mutex_destroy(&mailbox->mutex);
-        return -1;
-    }
-    if (pthread_cond_init(&mailbox->free_slot, NULL) != 0) {
-        pthread_cond_destroy(&mailbox->ready);
-        pthread_mutex_destroy(&mailbox->mutex);
-        return -1;
-    }
-
-    for (size_t i = 0; i < FRAME_MAILBOX_SLOTS; ++i) {
-        /* Room for a full 10-bit frame. A 4:2:2 session only touches the
-         * first half, so its pages stay untouched. */
-        mailbox->slots[i].plane_y = malloc(FRAME_MAX_BYTES);
-        mailbox->slots[i].state = FRAME_SLOT_FREE;
-        if (mailbox->slots[i].plane_y == NULL) {
-            for (size_t j = 0; j <= i; ++j) {
-                free(mailbox->slots[j].plane_y);
-            }
-            pthread_cond_destroy(&mailbox->free_slot);
-            pthread_cond_destroy(&mailbox->ready);
-            pthread_mutex_destroy(&mailbox->mutex);
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-static void frame_mailbox_destroy(struct frame_mailbox *mailbox)
-{
-    for (size_t i = 0; i < FRAME_MAILBOX_SLOTS; ++i) {
-        free(mailbox->slots[i].plane_y);
-    }
-    pthread_cond_destroy(&mailbox->free_slot);
-    pthread_cond_destroy(&mailbox->ready);
-    pthread_mutex_destroy(&mailbox->mutex);
-}
-
-static void frame_mailbox_close(struct frame_mailbox *mailbox, bool failed)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    mailbox->closed = true;
-    mailbox->failed = mailbox->failed || failed;
-    pthread_cond_broadcast(&mailbox->ready);
-    pthread_cond_broadcast(&mailbox->free_slot);
-    pthread_mutex_unlock(&mailbox->mutex);
-}
-
-static struct frame_slot *frame_mailbox_begin_receive(
-    struct frame_mailbox *mailbox)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-
-    struct frame_slot *slot = NULL;
-    while (slot == NULL && !mailbox->closed && !stop_requested) {
-        for (size_t i = 0; i < FRAME_MAILBOX_SLOTS; ++i) {
-            if (mailbox->slots[i].state == FRAME_SLOT_FREE) {
-                slot = &mailbox->slots[i];
-                slot->state = FRAME_SLOT_RECEIVING;
-                break;
-            }
-        }
-
-        if (slot == NULL) {
-            struct timespec deadline;
-            if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
-                break;
-            }
-            deadline.tv_nsec += 100000000L;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
-            (void)pthread_cond_timedwait(
-                &mailbox->free_slot, &mailbox->mutex, &deadline);
-        }
-    }
-
-    pthread_mutex_unlock(&mailbox->mutex);
-    return slot;
-}
-
-static void frame_mailbox_cancel_receive(struct frame_mailbox *mailbox,
-                                         struct frame_slot *slot)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    if (slot != NULL && slot->state == FRAME_SLOT_RECEIVING) {
-        slot->state = FRAME_SLOT_FREE;
-        pthread_cond_signal(&mailbox->free_slot);
-    }
-    pthread_mutex_unlock(&mailbox->mutex);
-}
-
-static int frame_slot_index(const struct frame_mailbox *mailbox,
-                            const struct frame_slot *slot)
-{
-    for (size_t i = 0; i < FRAME_MAILBOX_SLOTS; ++i) {
-        if (&mailbox->slots[i] == slot) {
-            return (int)i;
-        }
-    }
-
-    return -1;
-}
-
-static int frame_mailbox_publish(struct frame_mailbox *mailbox,
-                                 struct frame_slot *slot,
-                                 double receive_ms)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-
-    const int slot_index = frame_slot_index(mailbox, slot);
-    if (slot_index < 0 || slot->state != FRAME_SLOT_RECEIVING) {
-        pthread_mutex_unlock(&mailbox->mutex);
-        return -1;
-    }
-
-    if (mailbox->have_previous_received_id) {
-        if (slot->header.frame_id != mailbox->previous_received_id + 1u) {
-            mailbox->transport_sequence_errors += 1u;
-        }
-    } else {
-        if (slot->header.frame_id != 0u) {
-            mailbox->transport_sequence_errors += 1u;
-        }
-        mailbox->first_pts_nanos = slot->header.pts_nanos;
-        mailbox->have_previous_received_id = true;
-    }
-
-    mailbox->previous_received_id = slot->header.frame_id;
-    mailbox->last_pts_nanos = slot->header.pts_nanos;
-    mailbox->received_frames += 1u;
-    if (slot->header.rect_count == 0u) {
-        mailbox->received_full_frames += 1u;
-    } else {
-        mailbox->received_delta_frames += 1u;
-        mailbox->received_delta_rects += slot->header.rect_count;
-    }
-    timing_add(&mailbox->receive, receive_ms);
-    slot->receive_ms = receive_ms;
-    slot->received_at = monotonic_seconds();
-    slot->arrival_gap = mailbox->last_received_at > 0.0
-        ? slot->received_at - mailbox->last_received_at
-        : 0.0;
-    mailbox->last_received_at = slot->received_at;
-
-    if (mailbox->ready_count >= FRAME_MAILBOX_SLOTS) {
-        pthread_mutex_unlock(&mailbox->mutex);
-        return -1;
-    }
-
-    slot->state = FRAME_SLOT_READY;
-    mailbox->ready_queue[mailbox->ready_tail] = slot_index;
-    mailbox->ready_tail =
-        (mailbox->ready_tail + 1u) % FRAME_MAILBOX_SLOTS;
-    mailbox->ready_count += 1u;
-    if (mailbox->ready_count > mailbox->max_ready_count) {
-        mailbox->max_ready_count = mailbox->ready_count;
-    }
-
-    pthread_cond_signal(&mailbox->ready);
-    pthread_mutex_unlock(&mailbox->mutex);
-    return 0;
-}
-
-/* The next update to show. With `idle` set, returns NULL and sets *idle
- * after one 100 ms wait without an update, so the caller can act on panel
- * changes while the picture stands still. */
-static struct frame_slot *frame_mailbox_acquire_next(
-    struct frame_mailbox *mailbox, bool *idle)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-
-    while (mailbox->ready_count == 0u &&
-           !mailbox->closed && !stop_requested) {
-        if (idle != NULL && *idle) {
-            break;
-        }
-        struct timespec deadline;
-        if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
-            pthread_mutex_unlock(&mailbox->mutex);
-            return NULL;
-        }
-
-        deadline.tv_nsec += 100000000L;
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec += 1;
-            deadline.tv_nsec -= 1000000000L;
-        }
-
-        if (pthread_cond_timedwait(&mailbox->ready, &mailbox->mutex,
-                                   &deadline) == ETIMEDOUT &&
-            idle != NULL) {
-            *idle = true;
-        }
-    }
-
-    struct frame_slot *slot = NULL;
-    if (mailbox->ready_count > 0u) {
-        if (idle != NULL) {
-            *idle = false;
-        }
-        const int slot_index = mailbox->ready_queue[mailbox->ready_head];
-        mailbox->ready_head =
-            (mailbox->ready_head + 1u) % FRAME_MAILBOX_SLOTS;
-        mailbox->ready_count -= 1u;
-        slot = &mailbox->slots[(size_t)slot_index];
-        slot->state = FRAME_SLOT_DISPLAY;
-    }
-
-    pthread_mutex_unlock(&mailbox->mutex);
-    return slot;
-}
-
-static bool frame_mailbox_has_ready(struct frame_mailbox *mailbox)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    const bool has_ready = mailbox->ready_count > 0u;
-    pthread_mutex_unlock(&mailbox->mutex);
-    return has_ready;
-}
-
-/* Waits for a ready frame until the monotonic time `until`. */
-static bool frame_mailbox_wait_ready_until(struct frame_mailbox *mailbox,
-                                           double until)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    while (mailbox->ready_count == 0u &&
-           !mailbox->closed && !stop_requested) {
-        const double remaining = until - monotonic_seconds();
-        struct timespec deadline;
-        if (remaining <= 0.0 ||
-            clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
-            break;
-        }
-        const long long nanos = (long long)(remaining * 1000000000.0);
-        deadline.tv_sec += (time_t)(nanos / 1000000000LL);
-        deadline.tv_nsec += (long)(nanos % 1000000000LL);
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec += 1;
-            deadline.tv_nsec -= 1000000000L;
-        }
-        (void)pthread_cond_timedwait(&mailbox->ready, &mailbox->mutex,
-                                     &deadline);
-    }
-    const bool ready = mailbox->ready_count > 0u;
-    pthread_mutex_unlock(&mailbox->mutex);
-    return ready;
-}
-
-/* The payload size of the frame next in line. False when none is ready. */
-static bool frame_mailbox_next_ready_bytes(struct frame_mailbox *mailbox,
-                                           uint32_t *bytes)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    const bool ready = mailbox->ready_count > 0u;
-    if (ready) {
-        const int slot_index = mailbox->ready_queue[mailbox->ready_head];
-        *bytes = mailbox->slots[(size_t)slot_index].header.size_y;
-    }
-    pthread_mutex_unlock(&mailbox->mutex);
-    return ready;
-}
-
-static void frame_mailbox_release_display(struct frame_mailbox *mailbox,
-                                          struct frame_slot *slot)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    if (slot != NULL && slot->state == FRAME_SLOT_DISPLAY) {
-        slot->state = FRAME_SLOT_FREE;
-        pthread_cond_signal(&mailbox->free_slot);
-    }
-    pthread_mutex_unlock(&mailbox->mutex);
-}
-
-static void present_cursor(struct frame_mailbox *mailbox)
-{
-    if (mailbox->cursor_visible) {
-        idisplay_cursor_show(mailbox->cursor, mailbox->crtc_id,
-                              (int)mailbox->cursor_x, (int)mailbox->cursor_y);
-    } else {
-        idisplay_cursor_hide(mailbox->cursor, mailbox->crtc_id);
-    }
-}
-
-static void receive_cursor(struct frame_mailbox *mailbox,
-                           const struct ids_cursor_record *cursor)
-{
-    pthread_mutex_lock(&mailbox->mutex);
-    mailbox->cursor_x = cursor->x;
-    mailbox->cursor_y = cursor->y;
-    mailbox->cursor_visible = cursor->visible
-        && mailbox->cursor_x < IDISPLAY_WIDTH
-        && mailbox->cursor_y < IDISPLAY_HEIGHT;
-    if (mailbox->cursor_ready) present_cursor(mailbox);
-    pthread_mutex_unlock(&mailbox->mutex);
-}
-
-static void *receiver_thread_main(void *data)
-{
-    struct frame_mailbox *mailbox = data;
-
-    while (!stop_requested) {
-        const double slot_wait_start = monotonic_seconds();
-        struct frame_slot *slot = frame_mailbox_begin_receive(mailbox);
-        const double slot_wait_end = monotonic_seconds();
-        timing_add(
-            &mailbox->free_slot_wait,
-            (slot_wait_end - slot_wait_start) * 1000.0
-        );
-        if (slot == NULL) {
-            pthread_mutex_lock(&mailbox->mutex);
-            const bool closed = mailbox->closed;
-            pthread_mutex_unlock(&mailbox->mutex);
-
-            if (stop_requested || closed) {
-                frame_mailbox_close(mailbox, false);
-                return NULL;
-            }
-
-            fprintf(stderr,
-                    "frame mailbox failed while waiting for a free slot\n");
-            frame_mailbox_close(mailbox, true);
-            return NULL;
-        }
-
-        uint8_t raw_header[FRAME_HEADER_SIZE];
-        const int header_result =
-            receive_exact(mailbox->client_fd, raw_header, sizeof(raw_header));
-        if (header_result == 0) {
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, false);
-            return NULL;
-        }
-        if (header_result == -3 && stop_requested) {
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, false);
-            return NULL;
-        }
-        if (header_result != 1) {
-            fprintf(stderr, "failed to receive complete frame header\n");
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, true);
-            return NULL;
-        }
-
-        uint8_t stop_reason;
-        struct ids_cursor_record cursor;
-        if (ids_stop_record_decode(raw_header, &stop_reason) == IDS_RECORD_OK) {
-            mailbox->stop_message = stop_message(stop_reason);
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, false);
-            return NULL;
-        }
-        if (ids_cursor_record_decode(raw_header, &cursor) == IDS_RECORD_OK) {
-            receive_cursor(mailbox, &cursor);
-            frame_mailbox_cancel_receive(mailbox, slot);
-            continue;
-        }
-
-        if (parse_frame_header(raw_header, &slot->header) != 0) {
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, true);
-            return NULL;
-        }
-
-        /* Deltas build on the frames before them, so a session cannot
-         * switch layout halfway. */
-        if (mailbox->session_fourcc == 0u) {
-            mailbox->session_fourcc = slot->header.fourcc;
-            printf("session pixel format: %s\n",
-                   frame_format_name(slot->header.fourcc));
-            fflush(stdout);
-        } else if (slot->header.fourcc != mailbox->session_fourcc) {
-            fprintf(stderr, "frame format changed mid-session: %s to %s\n",
-                    frame_format_name(mailbox->session_fourcc),
-                    frame_format_name(slot->header.fourcc));
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, true);
-            return NULL;
-        }
-
-        const double receive_start = monotonic_seconds();
-
-        if (slot->header.rect_count > 0u) {
-            uint8_t raw_rects[
-                FRAME_MAX_RECTS * FRAME_RECT_DESCRIPTOR_SIZE
-            ];
-            const size_t rect_bytes =
-                (size_t)slot->header.rect_count *
-                FRAME_RECT_DESCRIPTOR_SIZE;
-            if (receive_exact(mailbox->client_fd, raw_rects,
-                              rect_bytes) != 1 ||
-                parse_frame_rects(raw_rects, &slot->header,
-                                  slot->rects) != 0) {
-                if (!stop_requested) {
-                    fprintf(stderr,
-                            "failed to receive/parse delta descriptors\n");
-                }
-                frame_mailbox_cancel_receive(mailbox, slot);
-                frame_mailbox_close(mailbox, !stop_requested);
-                return NULL;
-            }
-        }
-
-        if (receive_exact(mailbox->client_fd, slot->plane_y,
-                          slot->header.size_y) != 1) {
-            if (!stop_requested) {
-                fprintf(stderr, "failed to receive complete frame payload\n");
-            }
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, !stop_requested);
-            return NULL;
-        }
-        const double receive_end = monotonic_seconds();
-        const double receive_ms =
-            (receive_end - receive_start) * 1000.0;
-
-        if (receive_ms > 16.667) {
-            const uint64_t payload_bytes =
-                (uint64_t)slot->header.size_y +
-                (uint64_t)slot->header.rect_count *
-                    FRAME_RECT_DESCRIPTOR_SIZE;
-            const double receive_gbps =
-                receive_ms > 0.0
-                    ? (double)payload_bytes * 8.0 / receive_ms / 1000000.0
-                    : 0.0;
-            fprintf(stderr,
-                    "slow receive pipeline: frame=%llu type=%s rects=%u "
-                    "bytes=%.2fMiB receive=%.3fms rate=%.2fGb/s\n",
-                    (unsigned long long)slot->header.frame_id,
-                    slot->header.rect_count == 0u ? "FULL" : "DELTA",
-                    slot->header.rect_count,
-                    (double)payload_bytes / (1024.0 * 1024.0),
-                    receive_ms,
-                    receive_gbps);
-        }
-
-        if (frame_mailbox_publish(
-                mailbox, slot, receive_ms) != 0) {
-            fprintf(stderr, "failed to publish received frame\n");
-            frame_mailbox_cancel_receive(mailbox, slot);
-            frame_mailbox_close(mailbox, true);
-            return NULL;
-        }
-    }
-
-    frame_mailbox_close(mailbox, false);
-    return NULL;
 }
 
 static GLuint compile_shader(GLenum type, const char *source)
@@ -1903,14 +1331,14 @@ static void metrics_record(struct stream_metrics *metrics,
 }
 
 static void print_metrics(const struct stream_metrics *metrics,
-                          const struct frame_mailbox *mailbox,
+                          const struct frame_mailbox_stats *received,
                           const struct renderer *renderer)
 {
     double source_seconds = 0.0;
-    if (mailbox->received_frames > 1u &&
-        mailbox->last_pts_nanos > mailbox->first_pts_nanos) {
+    if (received->received_frames > 1u &&
+        received->last_pts_nanos > received->first_pts_nanos) {
         source_seconds =
-            (double)(mailbox->last_pts_nanos - mailbox->first_pts_nanos) /
+            (double)(received->last_pts_nanos - received->first_pts_nanos) /
             1000000000.0;
     }
 
@@ -1923,7 +1351,7 @@ static void print_metrics(const struct stream_metrics *metrics,
 
     const double source_fps =
         source_seconds > 0.0
-            ? (double)(mailbox->received_frames - 1u) / source_seconds
+            ? (double)(received->received_frames - 1u) / source_seconds
             : 0.0;
     const double presented_fps =
         wall_seconds > 0.0
@@ -1933,19 +1361,19 @@ static void print_metrics(const struct stream_metrics *metrics,
     printf("\niDisplay 5K stream viewer\n");
     printf("---------------------------\n");
     printf("received frames: %llu\n",
-           (unsigned long long)mailbox->received_frames);
+           (unsigned long long)received->received_frames);
     printf("full updates: %llu\n",
-           (unsigned long long)mailbox->received_full_frames);
+           (unsigned long long)received->received_full_frames);
     printf("delta updates: %llu rects=%llu\n",
-           (unsigned long long)mailbox->received_delta_frames,
-           (unsigned long long)mailbox->received_delta_rects);
+           (unsigned long long)received->received_delta_frames,
+           (unsigned long long)received->received_delta_rects);
     printf("transport sequence errors: %llu\n",
-           (unsigned long long)mailbox->transport_sequence_errors);
+           (unsigned long long)received->transport_sequence_errors);
     printf("source cadence: %.3f fps\n", source_fps);
     printf("presented frames: %llu\n",
            (unsigned long long)metrics->frames);
     printf("receiver max queued updates: %zu\n",
-           mailbox->max_ready_count);
+           received->max_ready_count);
     printf("A/V sync catch-up drops: %llu\n",
            (unsigned long long)metrics->sync_drops);
     printf("late-latch: skipped=%llu waited=%llu\n",
@@ -1959,10 +1387,10 @@ static void print_metrics(const struct stream_metrics *metrics,
            (unsigned long long)metrics->presentation_order_errors);
     printf("local present cadence: %.3f fps\n", presented_fps);
     printf("receiver: mean=%.3f ms max=%.3f ms\n",
-           timing_mean(&mailbox->receive), mailbox->receive.max_ms);
+           timing_mean(&received->receive), received->receive.max_ms);
     printf("receiver free-slot wait: mean=%.3f ms max=%.3f ms\n",
-           timing_mean(&mailbox->free_slot_wait),
-           mailbox->free_slot_wait.max_ms);
+           timing_mean(&received->free_slot_wait),
+           received->free_slot_wait.max_ms);
     printf("GPU upload+render: mean=%.3f ms max=%.3f ms\n",
            timing_mean(&metrics->render), metrics->render.max_ms);
     printf("Radeon redraws: full=%llu partial=%llu rects=%llu\n",
@@ -1986,6 +1414,23 @@ static void print_metrics(const struct stream_metrics *metrics,
            timing_mean(&metrics->total), metrics->total.max_ms);
 }
 
+struct panel_cursor {
+    struct idisplay_overlay *overlay;
+    uint32_t crtc_id;
+};
+
+/* The receiver's cursor sink: the pointer plane of the panel's CRTC. */
+static void panel_cursor_move(void *context, bool visible,
+                              uint32_t x, uint32_t y)
+{
+    const struct panel_cursor *cursor = context;
+    if (visible) {
+        idisplay_cursor_show(cursor->overlay, cursor->crtc_id, (int)x, (int)y);
+    } else {
+        idisplay_cursor_hide(cursor->overlay, cursor->crtc_id);
+    }
+}
+
 #define SELF_TEST_CHECK(condition)                                        \
     do {                                                                  \
         if (!(condition)) {                                               \
@@ -1996,20 +1441,19 @@ static void print_metrics(const struct stream_metrics *metrics,
     } while (0)
 
 /*
- * Hardware-free checks. The rules in imac5k-core.h first, then the receiver
- * thread against a socket pair: a cursor record, then a stop record.
+ * Hardware-free checks. The rules in imac5k-core.h and the receiver thread
+ * of imac5k-receiver.h first, each with the checks `make host-test` runs,
+ * then what only this file knows: the frame report and the panel controls.
  */
 static int self_test(void)
 {
-    if (idisplay_core_self_test() != 0) {
+    if (idisplay_core_self_test() != 0 ||
+        idisplay_receiver_self_test() != 0) {
         return 1;
     }
 
-    uint8_t raw[FRAME_HEADER_SIZE];
     int sockets[2];
-    struct frame_mailbox mailbox;
     SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
     /* A flipped frame is reported on the sender's end of the socket, with
      * the 20 ms between its last byte and the flip. */
     struct stream_metrics metrics = {0};
@@ -2028,60 +1472,6 @@ static int self_test(void)
     SELF_TEST_CHECK(!ack_link.pending && metrics.present.count == 1u);
     frame_ack_send(&ack_link, &metrics);
     SELF_TEST_CHECK(metrics.present.count == 1u);
-    SELF_TEST_CHECK(!frame_mailbox_wait_ready_until(
-        &mailbox, monotonic_seconds() + 0.005));
-    uint32_t ready_bytes = 0u;
-    SELF_TEST_CHECK(!frame_mailbox_next_ready_bytes(&mailbox, &ready_bytes));
-
-    const struct ids_cursor_record cursor = {.x = 320u, .y = 240u, .visible = 1u};
-    ids_cursor_record_encode(raw, &cursor);
-    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
-
-    ids_stop_record_encode(raw, IDS_STOP_STOPPED);
-    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
-    receiver_thread_main(&mailbox);
-    SELF_TEST_CHECK(mailbox.closed && !mailbox.failed && mailbox.ready_count == 0);
-    SELF_TEST_CHECK(mailbox.cursor_visible && mailbox.cursor_x == 320u && mailbox.cursor_y == 240u);
-    SELF_TEST_CHECK(mailbox.stop_message && strcmp(mailbox.stop_message, "Streaming stopped") == 0);
-    frame_mailbox_destroy(&mailbox);
-    close(sockets[0]);
-    close(sockets[1]);
-
-    /* A 10-bit delta is accepted; a 4:2:2 delta after it ends the session,
-     * since it cannot build on 10-bit frames. */
-    SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
-    struct ids_frame_header header = {
-        .width = IDISPLAY_WIDTH,
-        .height = IDISPLAY_HEIGHT,
-        .fourcc = FRAME_FOURCC_L10R,
-        .plane_count = 1u,
-        .stride_y = FRAME_RGB10_STRIDE,
-        .size_y = 3u * 2u * 4u,
-        .rect_count = 1u,
-    };
-    const struct ids_rect rect = {.x = 1u, .y = 1u, .width = 3u, .height = 2u};
-    uint8_t rect_bytes[FRAME_RECT_DESCRIPTOR_SIZE];
-    uint8_t pixels[3u * 2u * 4u] = {0};
-    ids_rect_encode(rect_bytes, &rect);
-    ids_frame_header_encode(raw, &header);
-    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
-    SELF_TEST_CHECK(write(sockets[1], rect_bytes, sizeof(rect_bytes)) ==
-                    (ssize_t)sizeof(rect_bytes));
-    SELF_TEST_CHECK(write(sockets[1], pixels, sizeof(pixels)) ==
-                    (ssize_t)sizeof(pixels));
-    header.frame_id = 1u;
-    header.fourcc = FRAME_FOURCC_YUVF;
-    header.stride_y = FRAME_YUV422_STRIDE;
-    header.size_y = 4u * 2u * 2u;
-    ids_frame_header_encode(raw, &header);
-    SELF_TEST_CHECK(write(sockets[1], raw, sizeof(raw)) == (ssize_t)sizeof(raw));
-    puts("self-test: the next rejection is expected");
-    receiver_thread_main(&mailbox);
-    SELF_TEST_CHECK(mailbox.closed && mailbox.failed);
-    SELF_TEST_CHECK(mailbox.ready_count == 1u);
-    SELF_TEST_CHECK(mailbox.session_fourcc == FRAME_FOURCC_L10R);
-    frame_mailbox_destroy(&mailbox);
     close(sockets[0]);
     close(sockets[1]);
 
@@ -2109,17 +1499,6 @@ static int self_test(void)
                     panel.brightness_unit == 40u);
     close(night_pipe[0]);
     close(night_pipe[1]);
-
-    /* With nothing to show, the display loop gets control back after one
-     * wait, so it can apply that change to a still picture. */
-    SELF_TEST_CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    SELF_TEST_CHECK(frame_mailbox_init(&mailbox, sockets[0]) == 0);
-    bool idle = false;
-    SELF_TEST_CHECK(frame_mailbox_acquire_next(&mailbox, &idle) == NULL);
-    SELF_TEST_CHECK(idle);
-    frame_mailbox_destroy(&mailbox);
-    close(sockets[0]);
-    close(sockets[1]);
 
     puts("imac5k-stream self-test passed");
     return 0;
@@ -2227,12 +1606,13 @@ int main(int argc, char **argv)
     int drm_fd = -1;
     int listener_fd = -1;
     int client_fd = -1;
-    struct frame_mailbox frame_mailbox = {0};
-    bool frame_mailbox_initialized = false;
+    struct frame_mailbox *frame_mailbox = NULL;
+    struct frame_mailbox_stats received = {0};
     pthread_t receiver_thread;
     bool receiver_started = false;
     struct renderer renderer = {0};
     struct idisplay_overlay cursor = {0};
+    struct panel_cursor panel_cursor = {.overlay = &cursor};
     struct idisplay_overlay startup = {0};
     struct idisplay_scanout_target target = {0};
     struct stream_metrics metrics = {0};
@@ -2349,13 +1729,16 @@ int main(int argc, char **argv)
     puts("transport connected; starting dedicated receiver thread");
     fflush(stdout);
 
-    if (frame_mailbox_init(&frame_mailbox, client_fd) != 0) {
+    panel_cursor.crtc_id = target.crtc_id;
+    const struct frame_cursor_sink cursor_sink = {
+        .context = &panel_cursor, .move = panel_cursor_move,
+    };
+    frame_mailbox =
+        frame_mailbox_create(client_fd, &stop_requested, &cursor_sink);
+    if (frame_mailbox == NULL) {
         fprintf(stderr, "failed to allocate/init ordered frame mailbox\n");
         goto cleanup;
     }
-    frame_mailbox_initialized = true;
-    frame_mailbox.cursor = &cursor;
-    frame_mailbox.crtc_id = target.crtc_id;
     ack_link.fd = client_fd;
     /* The cursor byte, then the layouts this worker shows besides 4:2:2.
      * One write, so a sender that waits briefly for the second part gets
@@ -2371,8 +1754,8 @@ int main(int argc, char **argv)
 
 
     const int thread_result =
-        pthread_create(&receiver_thread, NULL, receiver_thread_main,
-                       &frame_mailbox);
+        pthread_create(&receiver_thread, NULL, frame_mailbox_receive,
+                       frame_mailbox);
     if (thread_result != 0) {
         fprintf(stderr, "pthread_create(receiver) failed: %s\n",
                 strerror(thread_result));
@@ -2385,7 +1768,7 @@ int main(int argc, char **argv)
          * the panel, not whenever the next frame happens to arrive. */
         if (renderer.flip_pending &&
             !frame_mailbox_wait_ready_until(
-                &frame_mailbox,
+                frame_mailbox,
                 monotonic_seconds() +
                     (refresh_period > 0.0 ? refresh_period : 0.017) +
                     0.003)) {
@@ -2405,7 +1788,7 @@ int main(int argc, char **argv)
 
         bool idle = false;
         struct frame_slot *slot =
-            frame_mailbox_acquire_next(&frame_mailbox, &idle);
+            frame_mailbox_acquire_next(frame_mailbox, &idle);
         if (slot == NULL && idle) {
             /* Nothing new to show: apply a brightness or Night Shift change
              * to the picture already on the panel. */
@@ -2430,15 +1813,12 @@ int main(int argc, char **argv)
             continue;
         }
         if (slot == NULL) {
-            pthread_mutex_lock(&frame_mailbox.mutex);
-            const bool closed = frame_mailbox.closed;
-            const bool failed = frame_mailbox.failed;
-            pthread_mutex_unlock(&frame_mailbox.mutex);
+            frame_mailbox_stats(frame_mailbox, &received);
 
             if (stop_requested) {
                 result = 0;
-            } else if (closed) {
-                if (failed) {
+            } else if (received.closed) {
+                if (received.failed) {
                     fprintf(stderr, "receiver thread terminated with an error\n");
                 } else {
                     puts("transport closed by sender");
@@ -2501,7 +1881,7 @@ int main(int argc, char **argv)
         const bool drop_late_frame =
             !(renderer.rgb10_frames && !renderer.modeset_active) &&
             audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS &&
-            frame_mailbox_has_ready(&frame_mailbox);
+            frame_mailbox_has_ready(frame_mailbox);
 
         /* Whether this frame is flipped or only applied: latch_decide in
          * imac5k-core.h. The frame that sets the mode is always shown. A
@@ -2516,7 +1896,7 @@ int main(int argc, char **argv)
             const double now = monotonic_seconds();
             uint32_t newer_bytes = slot->header.size_y;
             const bool newer_ready =
-                frame_mailbox_next_ready_bytes(&frame_mailbox, &newer_bytes);
+                frame_mailbox_next_ready_bytes(frame_mailbox, &newer_bytes);
             const bool every_refresh =
                 slot->arrival_gap > refresh_period * 0.5 &&
                 slot->arrival_gap < refresh_period * 1.5;
@@ -2539,7 +1919,7 @@ int main(int argc, char **argv)
             }
             waited = true;
             (void)frame_mailbox_wait_ready_until(
-                &frame_mailbox, decision.wait_until);
+                frame_mailbox, decision.wait_until);
         }
         if (waited) {
             metrics.latch_waits += 1u;
@@ -2575,7 +1955,7 @@ int main(int argc, char **argv)
             } else {
                 metrics.latch_skips += 1u;
             }
-            frame_mailbox_release_display(&frame_mailbox, slot);
+            frame_mailbox_release_display(frame_mailbox, slot);
             continue;
         }
 
@@ -2612,19 +1992,12 @@ int main(int argc, char **argv)
 
         if (metrics.frames == 1u) {
             idisplay_overlay_destroy(&startup);
-            pthread_mutex_lock(&frame_mailbox.mutex);
-            frame_mailbox.cursor_ready = true;
-            present_cursor(&frame_mailbox);
-            pthread_mutex_unlock(&frame_mailbox.mutex);
+            frame_mailbox_cursor_ready(frame_mailbox);
             printf("first frame visible: id=%llu pts=%llu\n",
                    (unsigned long long)slot->header.frame_id,
                    (unsigned long long)slot->header.pts_nanos);
         } else if ((metrics.frames % 60u) == 0u) {
-            pthread_mutex_lock(&frame_mailbox.mutex);
-            const uint64_t received_frames = frame_mailbox.received_frames;
-            const size_t queued_updates = frame_mailbox.ready_count;
-            const struct timing_stat receive_stat = frame_mailbox.receive;
-            pthread_mutex_unlock(&frame_mailbox.mutex);
+            frame_mailbox_stats(frame_mailbox, &received);
 
             printf("visible frames=%llu received=%llu queued=%zu "
                    "recv=%.2fms sync_wait=%.2fms render=%.2fms "
@@ -2632,9 +2005,9 @@ int main(int argc, char **argv)
                    "latch_skips=%llu "
                    "av_delta=%+.2fms audio_buffer_error=%+.2fms\n",
                    (unsigned long long)metrics.frames,
-                   (unsigned long long)received_frames,
-                   queued_updates,
-                   timing_mean(&receive_stat),
+                   (unsigned long long)received.received_frames,
+                   received.ready_count,
+                   timing_mean(&received.receive),
                    timing_mean(&metrics.audio_sync_wait),
                    timing_mean(&metrics.render),
                    timing_mean(&metrics.flip),
@@ -2645,17 +2018,19 @@ int main(int argc, char **argv)
                    idisplay_audio_sink_buffer_error_ms(audio_sink));
         }
         fflush(stdout);
-        frame_mailbox_release_display(&frame_mailbox, slot);
+        frame_mailbox_release_display(frame_mailbox, slot);
     }
 
 cleanup:
     if (receiver_started) {
         shutdown(client_fd, SHUT_RDWR);
-        if (frame_mailbox_initialized) {
-            frame_mailbox_close(&frame_mailbox, false);
-        }
+        frame_mailbox_close(frame_mailbox, false);
         (void)pthread_join(receiver_thread, NULL);
         receiver_started = false;
+    }
+    /* The receiver thread is gone: these are the session's final numbers. */
+    if (frame_mailbox != NULL) {
+        frame_mailbox_stats(frame_mailbox, &received);
     }
 
     if (renderer.flip_pending) {
@@ -2671,8 +2046,8 @@ cleanup:
     idisplay_overlay_destroy(&startup);
     idisplay_cursor_hide(&cursor, target.crtc_id);
     idisplay_overlay_destroy(&cursor);
-    if (!stop_requested && frame_mailbox_initialized) {
-        const char *message = frame_mailbox.stop_message ? frame_mailbox.stop_message : stop_message(0);
+    if (!stop_requested && frame_mailbox != NULL) {
+        const char *message = stop_message(received.stop_reason);
         printf("receiver session ended: %s\n", message);
         idisplay_show_stop_message(drm_fd, &target, message, &stop_requested);
     }
@@ -2687,8 +2062,8 @@ cleanup:
         }
     }
 
-    if (metrics.frames > 0u && frame_mailbox_initialized) {
-        print_metrics(&metrics, &frame_mailbox, &renderer);
+    if (metrics.frames > 0u && frame_mailbox != NULL) {
+        print_metrics(&metrics, &received, &renderer);
     }
 
     if (client_fd >= 0) {
@@ -2697,9 +2072,7 @@ cleanup:
     if (listener_fd >= 0) {
         close(listener_fd);
     }
-    if (frame_mailbox_initialized) {
-        frame_mailbox_destroy(&frame_mailbox);
-    }
+    frame_mailbox_destroy(frame_mailbox);
     idisplay_audio_sink_destroy(audio_sink);
     renderer_destroy(&renderer);
     if (drm_fd >= 0) {
