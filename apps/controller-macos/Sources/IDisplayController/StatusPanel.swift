@@ -43,7 +43,11 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
                 openWindow()
             },
             onHeightChange: { [weak self] height in
-                self?.resize(toHeight: height)
+                // SwiftUI reports the height from inside the hosting view's
+                // layout pass. Resizing the window there makes AppKit apply
+                // the height change to the hosting view a second time, so
+                // the content drifts out of the panel; wait for the pass to end.
+                DispatchQueue.main.async { self?.resize(toHeight: height) }
             }
         ))
         hosting.autoresizingMask = [.width, .height]
@@ -220,7 +224,10 @@ struct StatusPanelView: View {
             }
         )
         .onPreferenceChange(PanelHeightKey.self, perform: onHeightChange)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // minHeight 0 keeps the content pinned to the top while it is taller
+        // than the panel, until the panel catches up. Without it SwiftUI
+        // centers the overflow and the tab switch slides down and back.
+        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
     }
