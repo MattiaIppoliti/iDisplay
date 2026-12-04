@@ -2,11 +2,27 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST="$ROOT/apps/device-installer-macos/dist"
-PKG="$DIST/iDisplay.pkg"
+# One package per kind of Mac; apps/device-installer-macos/Makefile owns the
+# paths. ARCH defaults to this Mac's own.
+ARCH="${ARCH:-$(uname -m)}"
+case "$ARCH" in
+    arm64)
+        DIST="$ROOT/apps/device-installer-macos/dist"
+        PKG="$DIST/iDisplay.pkg"
+        ;;
+    x86_64)
+        DIST="$ROOT/apps/device-installer-macos/dist/intel"
+        PKG="$DIST/iDisplay-Intel.pkg"
+        ;;
+    *)
+        printf 'iDisplay release: ARCH must be arm64 or x86_64, not %s\n' "$ARCH" >&2
+        exit 2
+        ;;
+esac
 PKG_ROOT="$DIST/pkgroot"
 APP="$PKG_ROOT/Applications/iDisplay.app"
 HELPER="$APP/Contents/Helpers/idisplay-helper"
+RECEIVER="$APP/Contents/MacOS/idisplay-receiver"
 UNINSTALLER="$PKG_ROOT/Applications/Utilities/iDisplay/Remove iDisplay.app"
 AUDIO_DRIVER="$PKG_ROOT/Library/Audio/Plug-Ins/HAL/iDisplayAudio.driver"
 NOTARY_PROFILE="${NOTARY_PROFILE:-iDisplay-notary}"
@@ -24,9 +40,13 @@ usage() {
     cat >&2 <<'USAGE'
 usage: ./scripts/release-macos
 
-Builds, Developer ID signs, notarizes, staples, and verifies iDisplay.pkg.
+Builds, Developer ID signs, notarizes, staples, and verifies one installer:
+iDisplay.pkg for Apple silicon or iDisplay-Intel.pkg for Intel Macs. Each
+holds an iDisplay.app with the sender and the receiver. Run it once per
+architecture for a full release.
 
 Optional environment overrides:
+  ARCH               arm64 or x86_64 (default: this Mac's)
   APP_IDENTITY       Developer ID Application identity
   INSTALLER_IDENTITY Developer ID Installer identity
   TEAM_ID            Apple Developer Team ID
@@ -135,7 +155,7 @@ VERSION="$("$ROOT/scripts/version")" \
 
 [[ "$(uname -s)" == "Darwin" ]] || die "release-macos must run on macOS"
 
-for tool in git make swift security codesign pkgbuild pkgutil xcrun spctl plutil; do
+for tool in git make swift security codesign pkgbuild pkgutil xcrun spctl plutil pkgconf; do
     command -v "$tool" >/dev/null 2>&1 \
         || die "required tool '$tool' is not available"
 done
@@ -161,6 +181,7 @@ INSTALLER_TEAM_ID="$(identity_team_id "$INSTALLER_IDENTITY")"
     || die "Application and Installer identities belong to different Team IDs"
 
 say "version: $VERSION"
+say "architecture: $ARCH"
 say "application identity: $APP_IDENTITY"
 say "installer identity: $INSTALLER_IDENTITY"
 say "team: $TEAM_ID"
@@ -172,14 +193,16 @@ if ! xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>
 fi
 
 say "building signed package"
-make -C "$ROOT/apps/device-installer-macos" clean
-make -C "$ROOT/apps/device-installer-macos" verify \
+make -C "$ROOT/apps/device-installer-macos" clean ARCH="$ARCH"
+make -C "$ROOT/apps/device-installer-macos" verify-app verify \
+    ARCH="$ARCH" \
     CODESIGN_IDENTITY="$APP_IDENTITY" \
     INSTALLER_IDENTITY="$INSTALLER_IDENTITY"
 
 [[ -f "$PKG" ]] || die "package was not created: $PKG"
 [[ -d "$APP" ]] || die "packaged iDisplay.app is missing"
 [[ -x "$HELPER" ]] || die "packaged idisplay-helper is missing"
+[[ -x "$RECEIVER" ]] || die "packaged idisplay-receiver is missing"
 [[ -d "$UNINSTALLER" ]] || die "packaged Remove iDisplay.app is missing"
 [[ -d "$AUDIO_DRIVER" ]] || die "packaged iDisplayAudio.driver is missing"
 
@@ -187,6 +210,7 @@ say "verifying Developer ID signatures"
 codesign --verify --deep --strict --verbose=2 "$APP"
 verify_component "$APP" "iDisplay.app"
 verify_component "$HELPER" "idisplay-helper"
+verify_component "$RECEIVER" "idisplay-receiver"
 verify_component "$UNINSTALLER" "Remove iDisplay.app"
 verify_component "$AUDIO_DRIVER" "iDisplayAudio.driver"
 

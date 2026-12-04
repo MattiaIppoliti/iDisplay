@@ -1,0 +1,65 @@
+#!/bin/bash
+# Builds SDL2 as a static archive for one architecture, with only the parts
+# the receiver calls: a Cocoa window, the OpenGL and Metal renderers and a
+# CoreAudio device. Linked into the receiver and dead-stripped it adds about
+# half a megabyte, where Homebrew's libSDL2 dylib is 2 MB per architecture.
+#
+#   Packaging/build-sdl arm64|x86_64 [prefix]
+#
+# The default prefix is apps/receiver-macos/.deps/<arch>. A prefix built from
+# this same recipe is kept as it is.
+set -euo pipefail
+
+receiver="$(cd "$(dirname "$0")/.." && pwd)"
+arch="${1:-}"
+case "$arch" in
+    arm64|x86_64) ;;
+    *) echo "usage: $0 arm64|x86_64 [prefix]" >&2; exit 2 ;;
+esac
+prefix="${2:-$receiver/.deps/$arch}"
+
+tag=release-2.32.10
+commit=5d249570393f7a37e037abf22cd6012a4cc56a71
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
+# Everything that decides what the archive contains.
+recipe="$(shasum -a 256 "$0" | cut -d' ' -f1) $arch $MACOSX_DEPLOYMENT_TARGET"
+if [[ -f "$prefix/.recipe" && "$(cat "$prefix/.recipe")" == "$recipe" ]]; then
+    echo "SDL2 for $arch is up to date: $prefix"
+    exit 0
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+rm -rf "$prefix"
+mkdir -p "$prefix/licenses"
+
+triple() { [[ "$1" == arm64 ]] && echo aarch64-apple-darwin || echo x86_64-apple-darwin; }
+target=(--host="$(triple "$arch")")
+[[ "$(uname -m)" == "$arch" ]] || target+=(--build="$(triple "$(uname -m)")")
+
+git clone --quiet --depth 1 --branch "$tag" https://github.com/libsdl-org/SDL.git "$work/sdl" 2>/dev/null
+git -C "$work/sdl" rev-parse --verify HEAD | grep -Fxq "$commit"
+install -m644 "$work/sdl/LICENSE.txt" "$prefix/licenses/SDL2-LICENSE.txt"
+(
+    cd "$work/sdl"
+    # SDL_DYNAMIC_API routes every call through a table that names all of
+    # SDL, which keeps the linker from dropping the parts nobody calls. It
+    # exists so that a user can swap in a newer SDL dylib; this receiver
+    # ships the SDL it was tested with. SDL only lets the header turn it off.
+    sed -i '' 's|^#ifdef SDL_DYNAMIC_API /\* Tried to force it.*$|#if 0|' src/dynapi/SDL_dynapi.h
+    ! grep -q 'Tried to force it' src/dynapi/SDL_dynapi.h
+    # The dummy video and audio drivers stay: the loopback test runs on them.
+    # The prefix map keeps this temporary directory out of SDL's assert
+    # messages, so two builds of the same recipe give the same bytes.
+    CC="clang -arch $arch" CFLAGS="-Os -DSDL_DYNAMIC_API=0 -ffile-prefix-map=$work/sdl=SDL2" \
+        ./configure "${target[@]}" --prefix="$prefix" --enable-static --disable-shared \
+        --disable-joystick --disable-haptic --disable-hidapi --disable-sensor \
+        --disable-power --disable-filesystem --disable-locale --disable-misc \
+        --disable-video-vulkan --disable-video-opengles --disable-video-opengles2 \
+        --disable-video-offscreen --disable-video-x11 --disable-diskaudio
+    make -j"$(sysctl -n hw.logicalcpu)" install
+) > "$work/sdl.log" 2>&1 || { tail -40 "$work/sdl.log" >&2; exit 1; }
+
+printf '%s\n' "$recipe" > "$prefix/.recipe"
+echo "built SDL2 for $arch: $prefix"

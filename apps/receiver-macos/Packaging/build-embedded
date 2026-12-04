@@ -1,0 +1,68 @@
+#!/bin/bash
+# Builds the receiver that ships inside iDisplay.app: one binary that needs
+# nothing next to it. It decodes with VideoToolbox, so there is no FFmpeg in
+# it, and SDL2 is linked in statically (Packaging/build-sdl).
+#
+#   Packaging/build-embedded <output directory> [arm64] [x86_64]
+#
+# One architecture gives a thin binary, which is what each iDisplay.app
+# carries; naming both gives a universal one. With none named, this Mac's.
+# Writes <output>/idisplay-receiver and <output>/Licenses. Needs pkgconf.
+set -euo pipefail
+
+receiver="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$receiver/../.." && pwd)"
+[[ $# -ge 1 ]] || { echo "usage: $0 <output directory> [arm64] [x86_64]" >&2; exit 2; }
+out="$1"
+shift
+archs=("$@")
+[[ ${#archs[@]} -gt 0 ]] || archs=("$(uname -m)")
+command -v pkgconf >/dev/null || { echo "pkgconf is required: brew install pkgconf" >&2; exit 2; }
+version="$("$root/scripts/version")"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+slices=()
+for arch in "${archs[@]}"; do
+    /bin/bash "$receiver/Packaging/build-sdl" "$arch"
+
+    # The receiver's Makefile builds in place. Each architecture gets its own
+    # copy of the sources, laid out as in the repository because proto.h
+    # reaches into helper-macos and shared-c by relative path.
+    stage="$work/$arch"
+    mkdir -p "$stage/apps/receiver-macos" "$stage/apps/helper-macos/Sources"
+    cp -R "$receiver/TBReceiverC" "$receiver/Languages" "$stage/apps/receiver-macos/"
+    cp -R "$root/apps/shared-c" "$stage/apps/"
+    cp -R "$root/apps/helper-macos/Sources/IDisplayWire" "$stage/apps/helper-macos/Sources/"
+    build="$stage/apps/receiver-macos/TBReceiverC"
+    find "$build" \( -name '*.o' -o -name '*.d' -o -name .build-config -o -name tbreceiver \) -delete
+
+    PKG_CONFIG_LIBDIR="$receiver/.deps/$arch/lib/pkgconfig" PKG_CONFIG_PATH='' \
+    LDFLAGS='-Wl,-dead_strip' \
+        make -C "$build" -j"$(sysctl -n hw.logicalcpu)" \
+            PKG='pkgconf --static' CC="clang -arch $arch" TB_DECODER=videotoolbox \
+            APP_VERSION="$version" TB_LANGUAGE_SOURCE_DIR= > "$work/$arch.log" 2>&1 ||
+        { tail -40 "$work/$arch.log" >&2; exit 1; }
+    slices+=("$build/tbreceiver")
+done
+
+mkdir -p "$out/Licenses"
+binary="$out/idisplay-receiver"
+if [[ ${#slices[@]} -eq 1 ]]; then
+    install -m755 "${slices[0]}" "$binary"
+else
+    /usr/bin/lipo -create "${slices[@]}" -output "$binary"
+fi
+/usr/bin/strip -rSTx "$binary" 2>/dev/null
+install -m644 "$receiver/LICENSE.targetbridge.txt" "$out/Licenses/TargetBridge-LICENSE.txt"
+install -m644 "$receiver/.deps/${archs[0]}/licenses/SDL2-LICENSE.txt" "$out/Licenses/SDL2-LICENSE.txt"
+
+# The point of this build: system libraries only.
+while IFS= read -r dependency; do
+    case "$dependency" in
+        /usr/lib/*|/System/Library/*) ;;
+        *) echo "the embedded receiver links $dependency" >&2; exit 1 ;;
+    esac
+done < <(/usr/bin/otool -L "$binary" | sed -n 's/^[[:space:]]\{1,\}\(.*\) (compatibility version.*/\1/p')
+echo "built $binary ($(/usr/bin/lipo -archs "$binary"), $(stat -f %z "$binary") bytes)"

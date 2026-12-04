@@ -135,6 +135,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     private var model: ControllerModel?
     private var statusMenu: ControllerStatusMenu?
     private var mainWindow: MainWindowController?
+    private var receiverRole: ReceiverRoleController?
     private var launchedAsLoginItem = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -190,6 +191,13 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         statusMenu = ControllerStatusMenu(model: model) { [weak mainWindow] in
             mainWindow?.show()
         }
+        receiverRole = ReceiverRoleController(
+            model: model,
+            logDirectory: paths.logDirectory,
+            log: { [weak self] message in self?.log(message) },
+            runningChanged: { [weak self] running in self?.statusMenu?.setVisible(!running) },
+            showMainWindow: { [weak mainWindow] in mainWindow?.show() }
+        )
 
         do {
             try performManagementAction(.register)
@@ -206,6 +214,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         terminating = true
         restartWorkItem?.cancel()
         restartWorkItem = nil
+        receiverRole?.shutDown()
 
         if let process = helperProcess, process.isRunning {
             log("terminating helper pid=\(process.processIdentifier)")

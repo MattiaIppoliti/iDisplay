@@ -25,7 +25,7 @@ app="$payload/Applications/iDisplay.app"
 extension="$app/Contents/Library/SystemExtensions/$id.systemextension"
 helper="$app/Contents/Helpers/idisplay-helper"
 
-make -C "$root/apps/device-installer-macos" assemble CODESIGN_IDENTITY="$CODESIGN_IDENTITY"
+make -C "$root/apps/device-installer-macos" assemble ARCH=arm64 CODESIGN_IDENTITY="$CODESIGN_IDENTITY"
 rm -rf "$payload"
 ditto "$dist/pkgroot" "$payload"
 mkdir -p "$extension/Contents/MacOS"
@@ -51,7 +51,11 @@ entitlements() {
     } > "$output"
 }
 entitlements "$work/helper.plist"
-entitlements "$work/app.plist" '<key>com.apple.developer.system-extension.install</key><true/>'
+# The camera and microphone keys are the ones Packaging/iDisplay.entitlements
+# gives the app for its built-in receiver; this signature replaces that one.
+entitlements "$work/app.plist" '<key>com.apple.developer.system-extension.install</key><true/>' \
+    '<key>com.apple.security.device.camera</key><true/>' \
+    '<key>com.apple.security.device.audio-input</key><true/>'
 entitlements "$work/camera.plist" '<key>com.apple.security.app-sandbox</key><true/>' \
     '<key>com.apple.security.network.server</key><true/>'
 

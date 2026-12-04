@@ -5,3 +5,6 @@
 
 TBReceiverC/src/*.d
 TBReceiverC/.build-config
+
+# Static SDL2 built by Packaging/build-sdl
+/.deps/

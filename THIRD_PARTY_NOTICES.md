@@ -72,8 +72,16 @@ app identifier, menu-bar controls and iDisplay translations. TEARDOWN
 packets may carry a reason for the idle screen (`src/stop_reason.h`). The
 app bundle is assembled by `apps/receiver-macos/Makefile`.
 
-The receiver links FFmpeg (libavcodec, libavutil, libswscale) and SDL2. They
-are not vendored. `make -C apps/receiver-macos app` copies the Homebrew builds
+The receiver built into `iDisplay.app` (`Packaging/build-embedded`) decodes
+with the system's VideoToolbox and contains no FFmpeg. It links SDL 2.32.10
+statically, built by `Packaging/build-sdl` from the pinned upstream commit
+with one change: `SDL_DYNAMIC_API` is turned off in `src/dynapi/SDL_dynapi.h`
+so the linker can drop the parts of SDL the receiver never calls. SDL2 is
+under the zlib license; its text ships in the app at
+`Contents/Resources/Licenses/SDL2-LICENSE.txt`, next to TargetBridge's.
+
+The standalone iDisplay Receiver for older Macs links FFmpeg (libavcodec,
+libavutil, libswscale) and SDL2. They are not vendored. `make -C apps/receiver-macos app` copies the Homebrew builds
 of those libraries, and everything they link, into the app bundle. Homebrew's
 FFmpeg is configured with `--enable-gpl` and pulls in x264 and x265, so a
 bundle built that way is a GPL-covered binary distribution. Anyone who

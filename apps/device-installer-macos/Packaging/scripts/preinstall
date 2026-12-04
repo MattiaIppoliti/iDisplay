@@ -33,6 +33,7 @@ remove_expected_bundle() {
 if [ "$target_volume" = "/" ]; then
     /usr/bin/pkill -TERM -x idisplay-controller 2>/dev/null || true
     /usr/bin/pkill -TERM -x idisplay-helper 2>/dev/null || true
+    /usr/bin/pkill -TERM -x idisplay-receiver 2>/dev/null || true
     /bin/sleep 1
 fi
 

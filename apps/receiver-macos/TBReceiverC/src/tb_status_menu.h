@@ -10,6 +10,9 @@ enum tb_status_action {
 };
 
 void tb_status_menu_start(void);
+/* 1 when iDisplay.app runs this receiver as its display role (it sets
+ * IDISPLAY_EMBEDDED=1), 0 for the standalone iDisplay Receiver. */
+int  tb_status_menu_is_embedded(void);
 void tb_status_menu_stop(void);
 enum tb_status_action tb_status_menu_action(void);
 void tb_status_menu_set_action(enum tb_status_action action);

@@ -49,6 +49,9 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
     public var keepAwake: Bool
     /// 8 or 10 bits for the 5K iMac. A change reconnects the session.
     public var applianceColour: IDisplayApplianceColour
+    /// Use this Mac as a display: the controller runs the receiver built
+    /// into iDisplay.app whenever this Mac is not sending its own picture.
+    public var receiverEnabled: Bool
 
     public init(
         streamingEnabled: Bool = true,
@@ -56,7 +59,8 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         codec: IDisplayCodecPreference = .automatic,
         keepAwake: Bool = true,
         macReceiverKeyboardEnabled: Bool = false,
-        applianceColour: IDisplayApplianceColour = .eightBit
+        applianceColour: IDisplayApplianceColour = .eightBit,
+        receiverEnabled: Bool = false
     ) {
         self.streamingEnabled = streamingEnabled
         self.allowWiFi = allowWiFi
@@ -64,6 +68,7 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         self.keepAwake = keepAwake
         self.macReceiverKeyboardEnabled = macReceiverKeyboardEnabled
         self.applianceColour = applianceColour
+        self.receiverEnabled = receiverEnabled
     }
 
     // Decode field by field so a settings file written by an older or newer
@@ -85,6 +90,8 @@ public struct IDisplaySettings: Codable, Equatable, Sendable {
         applianceColour = (try? container.decode(
             IDisplayApplianceColour.self, forKey: .applianceColour
         )) ?? defaults.applianceColour
+        receiverEnabled = (try? container.decode(Bool.self, forKey: .receiverEnabled))
+            ?? defaults.receiverEnabled
     }
 }
 

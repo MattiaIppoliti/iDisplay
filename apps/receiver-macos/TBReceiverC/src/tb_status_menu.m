@@ -30,6 +30,16 @@ static NSString *const ShareCameraPreference = @"ShareCamera";
     self.pendingAction = (enum tb_status_action)sender.tag;
 }
 
+- (void)openIDisplay:(id)sender {
+    (void)sender;
+    /* The controller owns the main window; it listens for this name. */
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:@"com.mattiaippoliti.idisplay.showMainWindow"
+                      object:nil
+                    userInfo:nil
+          deliverImmediately:YES];
+}
+
 - (void)showAbout:(id)sender {
     (void)sender;
     if (@available(macOS 14.0, *)) [NSApp activate];
@@ -52,6 +62,11 @@ static NSString *const ShareCameraPreference = @"ShareCamera";
 
 static TBStatusMenu *statusMenu;
 
+int tb_status_menu_is_embedded(void) {
+    const char *embedded = getenv("IDISPLAY_EMBEDDED");
+    return embedded && strcmp(embedded, "1") == 0;
+}
+
 void tb_status_menu_start(void) {
     NSString *iconFile = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
     NSURL *appIconURL = iconFile ? [[NSBundle mainBundle] URLForResource:iconFile withExtension:nil] : nil;
@@ -68,6 +83,15 @@ void tb_status_menu_start(void) {
     statusMenu.item.button.image = icon;
     statusMenu.item.button.toolTip = @"iDisplay Receiver";
     statusMenu.item.menu = [NSMenu new];
+    const BOOL embedded = tb_status_menu_is_embedded();
+    if (embedded) {
+        NSMenuItem *open = [[NSMenuItem alloc] initWithTitle:@"Open iDisplay…"
+                                                     action:@selector(openIDisplay:)
+                                              keyEquivalent:@""];
+        open.target = statusMenu;
+        [statusMenu.item.menu addItem:open];
+        [statusMenu.item.menu addItem:[NSMenuItem separatorItem]];
+    }
     [statusMenu addItemWithTitle:@"Show Receiver" action:TB_STATUS_SHOW];
     [statusMenu addItemWithTitle:@"Hide Receiver" action:TB_STATUS_HIDE];
     NSMenuItem *keyboard = [[NSMenuItem alloc] initWithTitle:@"Share External Keyboard"
@@ -93,7 +117,10 @@ void tb_status_menu_start(void) {
                                            keyEquivalent:@""];
     about.target = statusMenu;
     [statusMenu.item.menu addItem:about];
-    [statusMenu addItemWithTitle:@"Quit iDisplay Receiver" action:TB_STATUS_QUIT];
+    /* Inside iDisplay.app a clean exit tells the controller that the user
+     * turned the display role off. */
+    [statusMenu addItemWithTitle:embedded ? @"Stop Using This Mac as a Display" : @"Quit iDisplay Receiver"
+                          action:TB_STATUS_QUIT];
 }
 
 void tb_status_menu_stop(void) {

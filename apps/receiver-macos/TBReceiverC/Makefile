@@ -22,23 +22,40 @@ APP_BUILD   ?= dev
 MACOSX_DEPLOYMENT_TARGET ?= 10.15
 export MACOSX_DEPLOYMENT_TARGET
 
+# TB_DECODER=videotoolbox decodes with the system's VideoToolbox alone
+# (src/decoder_vt.c) and links no FFmpeg. The default keeps FFmpeg, which
+# the Linux target and the macOS 10.15 bundle use.
+TB_DECODER ?= ffmpeg
+ifeq ($(TB_DECODER),videotoolbox)
+PKG_MODULES := sdl2
+DECODER_SRC := src/decoder_vt.c
+else ifeq ($(TB_DECODER),ffmpeg)
+PKG_MODULES := libavcodec libavutil libswscale sdl2
+DECODER_SRC := src/decoder.c
+else
+$(error TB_DECODER must be ffmpeg or videotoolbox, not "$(TB_DECODER)")
+endif
+
 CFLAGS   += -O2 -g -Wall -Wextra -Wno-unused-parameter -std=c11
-CFLAGS   += $(shell $(PKG) --cflags libavcodec libavutil libswscale sdl2)
+CFLAGS   += $(shell $(PKG) --cflags $(PKG_MODULES))
 CFLAGS   += -DTB_RECEIVER_VERSION=\"$(APP_VERSION)\" -DTB_RECEIVER_BUILD=\"$(APP_BUILD)\"
-CFLAGS   += -DTB_LANGUAGE_SOURCE_DIR='"$(shell cd ../Languages && pwd)"'
+# Where a receiver run from the build tree finds its languages. A packaged
+# build passes TB_LANGUAGE_SOURCE_DIR= so no build path ends up in the binary.
+TB_LANGUAGE_SOURCE_DIR ?= $(shell cd ../Languages && pwd)
+CFLAGS   += -DTB_LANGUAGE_SOURCE_DIR='"$(TB_LANGUAGE_SOURCE_DIR)"'
 # iDisplay branding; the wire protocol and Bonjour service type are unchanged.
 TB_PRODUCT_NAME ?= iDisplay Receiver
 TB_BONJOUR_PREFIX ?= iDisplay
 CFLAGS   += -DTB_PRODUCT_NAME='"$(TB_PRODUCT_NAME)"' -DTB_BONJOUR_PREFIX='"$(TB_BONJOUR_PREFIX)"'
 
-LDFLAGS  += $(shell $(PKG) --libs libavcodec libavutil libswscale sdl2)
+LDFLAGS  += $(shell $(PKG) --libs $(PKG_MODULES))
 
 UNAME_S  := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 LDFLAGS  += -framework ApplicationServices -framework AppKit -framework AVFoundation -framework CoreImage -framework ImageIO -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework CoreServices -framework CoreAudio -framework SystemConfiguration
 endif
 
-C_SRC = src/main.c src/sender_messages.c src/link_reader.c src/return_link.c src/video_pipeline.c src/net.c src/decoder.c src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/tb_i18n.c
+C_SRC = src/main.c src/sender_messages.c src/link_reader.c src/return_link.c src/video_pipeline.c src/net.c $(DECODER_SRC) src/display.c src/input_queue.c src/idle_watchdog.c src/receiver_profile.c src/tb_i18n.c
 OBJC_SRC = src/tb_gesture_bridge.m src/tb_display_tweaks.m src/tb_status_menu.m src/tb_receiver_window.m src/tb_camera.m
 OBJ = $(C_SRC:.c=.o) $(OBJC_SRC:.m=.o)
 BIN = tbreceiver
@@ -65,7 +82,7 @@ $(BIN): $(OBJ) $(CONFIG)
 	$(CC) $(CFLAGS) -MMD -MP -fobjc-arc -c -o $@ $<
 
 clean:
-	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker test_video_backpressure
+	rm -f $(OBJ) $(DEPS) $(CONFIG) $(BIN) $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_monitor_shield test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker test_video_backpressure test_decoder_vt
 
 # Unit tests for the packet parser. net.c is pure POSIX, so this needs no
 # ffmpeg/SDL/pkgconf — it runs anywhere, including CI, with no hardware.
@@ -119,6 +136,15 @@ test: test-video-backpressure
 .PHONY: test-video-backpressure
 test-video-backpressure: test_video_backpressure
 	./test_video_backpressure
+
+# Encodes H.264 and HEVC with this Mac's encoder and decodes them again.
+test_decoder_vt: tests/test_decoder_vt.c src/decoder_vt.c src/decoder.h
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_decoder_vt.c src/decoder_vt.c -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o $@
+
+test: test-decoder-vt
+.PHONY: test-decoder-vt
+test-decoder-vt: test_decoder_vt
+	./test_decoder_vt
 endif
 
 test: $(TEST_BIN) $(TEST_INPUT_QUEUE_BIN) $(TEST_IDLE_WATCHDOG_BIN) $(TEST_RECEIVER_PROFILE_BIN) test_parser_yield test_stop_reason test_realtime test_return_link test_sender_messages test_speaker

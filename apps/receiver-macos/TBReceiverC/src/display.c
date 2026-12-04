@@ -46,6 +46,9 @@ struct tb_display {
     SDL_Cursor   *blank_cursor;
 
     int           window_hidden;
+    /* Running inside iDisplay.app: wait for a sender without a window or a
+     * Dock icon, and show the stream when one connects. */
+    int           quiet_idle;
     int           native_window;
     uint32_t      cursor_retry_at;
 };
@@ -198,7 +201,12 @@ static void tb_disp_update_windows(struct tb_display *d, int activate) {
         tb_receiver_set_monitor_shield(0);
         SDL_SetWindowFullscreen(d->win, 0);
         SDL_HideWindow(d->win);
-        if (!d->window_hidden && d->native_window) tb_receiver_window_show();
+        if (d->quiet_idle) {
+            tb_receiver_window_hide();
+            tb_status_menu_set_visible(0);
+        } else if (!d->window_hidden && d->native_window) {
+            tb_receiver_window_show();
+        }
     } else if (!d->window_hidden) {
         tb_receiver_window_hide();
         SDL_ShowWindow(d->win);
@@ -207,7 +215,7 @@ static void tb_disp_update_windows(struct tb_display *d, int activate) {
         }
         tb_receiver_set_monitor_shield(d->preferred_fullscreen);
     }
-    if (activate && !d->window_hidden) {
+    if (activate && !d->window_hidden && (d->is_connected || !d->quiet_idle)) {
         tb_status_menu_activate();
         if (d->is_connected) SDL_RaiseWindow(d->win);
     }
@@ -316,6 +324,7 @@ struct tb_display *tb_disp_create(int fullscreen) {
     d->cursor_dirty = 0;
 
     tb_status_menu_start();
+    d->quiet_idle = tb_status_menu_is_embedded();
     tb_disp_update_windows(d, 1);
     return d;
 }
@@ -955,6 +964,7 @@ unsigned int tb_disp_poll_actions(struct tb_display *d) {
     switch (tb_status_menu_action()) {
         case TB_STATUS_SHOW:
             d->window_hidden = 0;
+            d->quiet_idle = 0;
             tb_disp_update_windows(d, 1);
             d->cursor_dirty = 1;
             break;

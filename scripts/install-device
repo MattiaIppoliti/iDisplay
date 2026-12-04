@@ -2,7 +2,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PKG="$ROOT/apps/device-installer-macos/dist/iDisplay.pkg"
+# The Makefile builds the app for this Mac's own architecture.
+if [[ "$(uname -m)" == arm64 ]]; then
+    PKG="$ROOT/apps/device-installer-macos/dist/iDisplay.pkg"
+else
+    PKG="$ROOT/apps/device-installer-macos/dist/intel/iDisplay-Intel.pkg"
+fi
 
 if [[ "$(uname -s)" != Darwin ]]; then
     echo "install-device must be run on the Mac that will use the iDisplay iMac." >&2
@@ -15,6 +20,11 @@ for tool in swift make codesign pkgbuild pkgutil; do
         exit 1
     }
 done
+# The receiver inside iDisplay.app links an SDL2 it builds from source.
+command -v pkgconf >/dev/null 2>&1 || {
+    echo "install-device requires 'pkgconf' to build the receiver in iDisplay.app (brew install pkgconf)." >&2
+    exit 1
+}
 
 make -C "$ROOT/apps/device-installer-macos" verify
 

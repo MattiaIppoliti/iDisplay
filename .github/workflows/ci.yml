@@ -95,20 +95,29 @@ jobs:
       - name: Build and verify audio driver
         run: make -C apps/audio-driver-macos verify
 
+      # The Apple silicon iDisplay.app, with the sender and the receiver in
+      # it. verify-app also holds the bundle to its size budget.
       - name: Build and verify macOS package
-        run: make -C apps/device-installer-macos verify
+        run: make -C apps/device-installer-macos verify-app verify ARCH=arm64
 
-      - name: Package standalone sender
+      - name: Package the app alone
         run: |
           scripts/package-macos-app apps/device-installer-macos/dist/iDisplay.app /tmp/iDisplay-Apple-Silicon.pkg
           pkgutil --payload-files /tmp/iDisplay-Apple-Silicon.pkg | grep -Fx './iDisplay.app/Contents/MacOS/idisplay-controller'
+          pkgutil --payload-files /tmp/iDisplay-Apple-Silicon.pkg | grep -Fx './iDisplay.app/Contents/MacOS/idisplay-receiver'
 
-  receiver-intel:
+  intel:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: brew install pkgconf dylibbundler
       - run: make -C apps/receiver-macos test
+      # The Intel iDisplay.app, built and self-checked on an Intel Mac.
+      - name: Build and verify the Intel app
+        run: |
+          make -C apps/device-installer-macos verify-app verify ARCH=x86_64
+          python3 apps/receiver-macos/TBReceiverC/tests/test_stream_session.py \
+            apps/device-installer-macos/dist/intel/iDisplay.app/Contents/MacOS/idisplay-receiver
       - run: bash apps/receiver-macos/Packaging/build-catalina
       - name: Package Intel receiver
         run: |

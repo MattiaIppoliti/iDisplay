@@ -30,7 +30,11 @@
         <string>_idisplay-rx._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>iDisplay finds your iMac or iDisplay Receiver over Thunderbolt, USB or the local network and streams your display to it.</string>
+    <string>iDisplay finds your other Mac over Thunderbolt, USB or the local network to stream your display to it, and lets that Mac find this one when you use this Mac as a display.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>When this Mac is used as a display, iDisplay sends its microphone to the Mac you extend, after you turn on speakers and microphone there.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>When this Mac is used as a display, iDisplay shares its camera with the connected Mac after you turn on Share Camera.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSScreenCaptureUsageDescription</key>

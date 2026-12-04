@@ -323,7 +323,8 @@ Download the latest release:
 
 **[Download iDisplay →](https://github.com/MattiaIppoliti/iDisplay/releases/latest)**
 
-Open **iDisplay.pkg** and follow the standard macOS Installer steps.
+Open **iDisplay.pkg** on an Apple silicon Mac, or **iDisplay-Intel.pkg** on an
+Intel Mac, and follow the standard macOS Installer steps.
 
 macOS Installer will ask for administrator authorization while installing the
 application and the **iDisplay Audio** CoreAudio driver.
@@ -361,23 +362,58 @@ Download the native apps from [iDisplay Releases](https://github.com/MattiaIppol
 From v0.3.0, iDisplay has its own app identifiers, settings, network services
 and audio device. Quit the old apps before replacing them and approve screen
 recording again on the sending Mac.
-The Receiver uses dynamically linked FFmpeg libraries under LGPL 2.1 or later.
-The corresponding dependency sources are available with the release.
+### One app on both Macs
 
-1. On the Apple silicon Mac that sends its desktop, open
-   **iDisplay-Apple-Silicon.pkg** and follow the macOS Installer steps. Then
-   open **iDisplay** from Applications and grant Screen Recording.
-2. On the Intel iMac that acts as the display, open
-   **iDisplay-Receiver-Intel.pkg** and follow the macOS Installer steps. Then
-   open **iDisplay Receiver** from Applications. Its menu-bar icon can show
-   or hide the receiver window or quit the receiver.
-3. Connect the Macs by Thunderbolt or Ethernet and click **Start** on the
-   sending Mac. The iMac joins as an extended display. You can switch to
-   mirroring in iDisplay or in Displays settings.
+On macOS 13 or newer both Macs run the same **iDisplay** app. It holds the
+sender and the receiver in one bundle of about 2.6 MB, and comes in two
+builds:
 
-Each installer places its app in Applications. The ZIP downloads are also
-available for manual installation. The full `iDisplay.pkg` also installs the
-optional **iDisplay Audio** Core Audio driver on the sender.
+| Mac | Installer |
+| --- | --- |
+| Apple silicon | **iDisplay.pkg** |
+| Intel | **iDisplay-Intel.pkg** |
+
+The two builds talk to each other: an Apple silicon MacBook can send to an
+Intel iMac and the other way round.
+
+1. Install the build for each Mac and open **iDisplay** on both.
+2. On the Mac that will be the display, open **Connection** and turn on
+   **Use this Mac as a display**. iDisplay then waits for a sender with no
+   window on screen. While it waits or shows a picture, its menu bar icon
+   carries the receiver's controls: show or hide the picture, share the
+   external keyboard, share the camera, stop being a display.
+3. On the other Mac, grant Screen Recording, connect the two by Thunderbolt or
+   Ethernet and click **Start**. The first Mac joins as an extended display.
+   You can switch to mirroring in iDisplay or in Displays settings.
+
+The Mac where you click Start is the sender. A Mac set up as a display that
+clicks Start itself stops being a display until it clicks Stop, so the two
+never stream at each other. The switch is off until you turn it on: a Mac
+that was never asked does not listen on the network.
+
+The receiver inside the app decodes H.264 and HEVC with VideoToolbox and
+contains no FFmpeg. SDL2 is linked into it statically; the license texts are
+in the app under `Contents/Resources/Licenses`.
+
+Both installers also place the optional **iDisplay Audio** Core Audio driver.
+**iDisplay-Apple-Silicon.pkg** is the Apple silicon app alone.
+
+### Macs on macOS 10.15 to 12
+
+A Mac too old for macOS 13 can still be the display, with the separate
+**iDisplay Receiver** app.
+
+1. On the iMac that acts as the display, open **iDisplay-Receiver-Intel.pkg**
+   and follow the macOS Installer steps. Then open **iDisplay Receiver** from
+   Applications. Its menu-bar icon can show or hide the receiver window or
+   quit the receiver.
+2. Connect the Macs by Thunderbolt or Ethernet and click **Start** in iDisplay
+   on the sending Mac.
+
+This Receiver uses dynamically linked FFmpeg libraries under LGPL 2.1 or
+later. The corresponding dependency sources are available with the release.
+
+### Sound and microphone
 
 Choose **iDisplay Audio** as the output to play sound on the Mac running
 Receiver, and as the input to let apps on the sender hear its microphone.
@@ -424,9 +460,10 @@ Command-C then act on the sender too; without Accessibility on the iMac,
 ordinary keys still work but the iMac keeps its own system shortcuts. Click
 another app on the iMac to take the keyboard back.
 
-To build the standalone sender from a checkout for the build Mac’s
-architecture, use `make -C apps/device-installer-macos verify-app`. The app
-is written to `apps/device-installer-macos/dist/iDisplay.app`.
+To build the app from a checkout for the build Mac’s architecture, use
+`make -C apps/device-installer-macos verify-app`. On Apple silicon the app is
+written to `apps/device-installer-macos/dist/iDisplay.app`, on Intel to
+`apps/device-installer-macos/dist/intel/iDisplay.app`.
 The default local build is ad hoc signed, so macOS can require a new Screen
 Recording grant after each rebuild, even if an older iDisplay entry is enabled.
 Use the same signing identity via `CODESIGN_IDENTITY` across local builds to
@@ -434,9 +471,11 @@ retain the grant.
 
 The Linux appliance is the uncompressed, lowest-latency path, and it only runs
 on the 27-inch Retina 5K iMacs. For every other Mac, including iMacs and
-MacBooks from 2012 on, iDisplay ships a second receiver: **iDisplay
-Receiver**, a macOS app that shows the stream full screen on the receiving
-Mac's own display.
+MacBooks from 2012 on, iDisplay has a second receiver that shows the stream
+full screen on the receiving Mac's own display. On macOS 13 or newer it is
+part of iDisplay.app (**Use this Mac as a display**); older Macs run it as
+the separate **iDisplay Receiver** app. The table calls both "iDisplay
+Receiver".
 
 The receiver is based on [TargetBridge](https://github.com/swellweb/targetBridge)
 and vendored in [`apps/receiver-macos`](apps/receiver-macos). iDisplay discovers
@@ -445,7 +484,7 @@ appliance advertises `_idisplay-5k._tcp`. Update both sides to use these service
 
 | | iMac 5K Linux appliance | iDisplay Receiver |
 | --- | --- | --- |
-| Receiving Mac | iMac18,3, iMac19,1 (experimental) | Intel Mac on macOS 10.15 or newer with the Catalina build, or Apple silicon with a native build |
+| Receiving Mac | iMac18,3, iMac19,1 (experimental) | any Mac on macOS 13 or newer with iDisplay.app (Apple silicon or Intel build), or an Intel Mac on macOS 10.15 to 12 with the Catalina build |
 | Software on the receiver | Omarchy, booted into iDisplay Appliance | an app on its normal macOS |
 | Video | uncompressed 4:2:2 8-bit, or RGB 10-bit, 5120×2880 | HEVC or H.264, at the receiver's native resolution (H.264 caps at 4096 pixels wide) |
 | Links | Thunderbolt | Thunderbolt, USB, Ethernet, Wi-Fi (opt-in) |
@@ -459,8 +498,26 @@ The Mac sending the display picks the receiver on its own: the 5K appliance
 when one is connected, otherwise the iDisplay Receiver on the fastest link
 (Thunderbolt, then USB, then Ethernet, then Wi-Fi when allowed).
 
-For a native build with Homebrew’s FFmpeg and SDL2, check the minimum macOS
-version printed by the build before launching on the receiving Mac:
+To build the app, with the sender and the receiver in it:
+
+```sh
+brew install pkgconf
+make -C apps/device-installer-macos verify-app ARCH=arm64    # dist/iDisplay.app
+make -C apps/device-installer-macos verify-app ARCH=x86_64   # dist/intel/iDisplay.app
+```
+
+Without `ARCH` the build is for the Mac it runs on, and either Mac can build
+both. `verify-app` checks the architecture of every binary and fails if the
+bundle is larger than 4 MB. It also runs the helper's and the receiver's
+self-checks when the build Mac can execute that architecture, which an Apple
+silicon Mac without Rosetta cannot do for the Intel app. The receiver inside
+is built by
+`apps/receiver-macos/Packaging/build-embedded` with `TB_DECODER=videotoolbox`,
+against the SDL2 that `Packaging/build-sdl` compiles from a pinned commit.
+
+The standalone Receiver can also be built against Homebrew’s FFmpeg and SDL2.
+Check the minimum macOS version printed by the build before launching on the
+receiving Mac:
 
 ```sh
 brew install ffmpeg sdl2 pkgconf dylibbundler

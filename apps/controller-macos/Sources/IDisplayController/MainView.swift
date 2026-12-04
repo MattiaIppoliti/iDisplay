@@ -946,6 +946,18 @@ private struct ConnectionPage: View {
                     .labelsHidden()
                     .tint(theme.orbBottom)
                 }
+                if model.canBeDisplay {
+                    CardDivider()
+                    CardRow(title: "Use this Mac as a display") {
+                        Toggle("", isOn: Binding(
+                            get: { model.settings.receiverEnabled },
+                            set: { model.setReceiverEnabled($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .tint(theme.orbBottom)
+                    }
+                }
             }
         }
     }
@@ -1461,6 +1473,13 @@ private func displayHeadline(_ model: ControllerModel) -> (title: String, subtit
     case .failed(let error):
         return ("Connection error", error, action)
     case .ready:
+        if model.actsAsDisplay {
+            return (
+                "Ready as a display",
+                "Press Start in iDisplay on the other Mac. Start here instead to use that Mac as this one's display.",
+                action
+            )
+        }
         return ("Ready to connect", "Start to use the other device as an extended display.", action)
     case .starting:
         return ("Starting iDisplay…", "The streaming helper is launching.", action)

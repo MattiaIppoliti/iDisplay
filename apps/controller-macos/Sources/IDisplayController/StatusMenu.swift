@@ -41,6 +41,13 @@ final class ControllerStatusMenu: NSObject, NSMenuDelegate {
         }
     }
 
+    /// While this Mac is a display the receiver's own menu bar item stands
+    /// in for this one.
+    func setVisible(_ visible: Bool) {
+        if !visible { panel.close() }
+        statusItem.isVisible = visible
+    }
+
     private func refreshIcon(_ status: IDisplaySessionStatus?) {
         statusItem.button?.appearsDisabled = status?.state != .streaming
         statusItem.button?.toolTip = status.map { "iDisplay: \($0.message)" } ?? "iDisplay"

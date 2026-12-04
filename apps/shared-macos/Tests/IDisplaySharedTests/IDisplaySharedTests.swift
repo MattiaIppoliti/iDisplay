@@ -30,10 +30,27 @@ struct IDisplaySharedTests {
             codec: .h264,
             keepAwake: false,
             macReceiverKeyboardEnabled: true,
-            applianceColour: .tenBit
+            applianceColour: .tenBit,
+            receiverEnabled: true
         )
         try store.saveSettings(settings)
         #expect(store.loadSettings() == settings)
+    }
+
+    /// Being a display is something the user turns on. A settings file from
+    /// before the switch existed leaves it off.
+    @Test func thisMacIsNotADisplayUntilAsked() throws {
+        let store = temporaryStore()
+        defer { discard(store) }
+        #expect(!IDisplaySettings().receiverEnabled)
+        try FileManager.default.createDirectory(
+            at: store.supportDirectory,
+            withIntermediateDirectories: true
+        )
+        try Data(#"{"allowWiFi":true}"#.utf8).write(to: store.settingsURL)
+        #expect(!store.loadSettings().receiverEnabled)
+        try Data(#"{"receiverEnabled":true}"#.utf8).write(to: store.settingsURL)
+        #expect(store.loadSettings().receiverEnabled)
     }
 
     @Test func applianceColourDefaultsToEightBit() throws {
