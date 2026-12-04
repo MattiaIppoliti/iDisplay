@@ -117,16 +117,29 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(red: 0.08, green: 0.03, blue: 0.22, alpha: 1)
+        // The section gradient in MainView is partly see-through; the
+        // blurred desktop shows under it.
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.contentMinSize = NSSize(width: 900, height: 680)
         // Full screen would push the hanging orb off the screen; the green
         // button zooms instead.
         window.collectionBehavior.insert(.fullScreenNone)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = NSHostingView(
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .hudWindow
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        let hosting = NSHostingView(
             rootView: MainView(model: model, state: state, pointer: pointer)
         )
+        // contentMinSize owns the window's size; the hosting view only fills it.
+        hosting.sizingOptions = []
+        hosting.frame = backdrop.bounds
+        hosting.autoresizingMask = [.width, .height]
+        backdrop.addSubview(hosting)
+        window.contentView = backdrop
         if !window.setFrameUsingName("iDisplayMainWindow") {
             window.center()
         }

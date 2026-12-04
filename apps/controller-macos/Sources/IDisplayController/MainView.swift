@@ -136,6 +136,11 @@ struct MainView: View {
     /// Height of the orb's center above the window's bottom edge. The orb
     /// panel hangs the rest of the button below the window.
     static let orbLift: CGFloat = 14
+    /// How much of the section gradient covers the blurred desktop behind
+    /// the window. Reduce Transparency paints it solid.
+    static let backdropOpacity: Double = 0.65
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var section: MainSection { state.section }
 
@@ -161,7 +166,7 @@ struct MainView: View {
                     startPoint: .topTrailing,
                     endPoint: .bottomLeading
                 )
-                .opacity(candidate == section ? 1 : 0)
+                .opacity(candidate == section ? (reduceTransparency ? 1 : Self.backdropOpacity) : 0)
             }
 
             HStack(spacing: 0) {
@@ -616,8 +621,8 @@ private struct PointerTilt: ViewModifier {
     func body(content: Content) -> some View {
         let offset = reduceMotion ? .zero : pointer.offset
         content
-            .rotation3DEffect(.degrees(offset.width * 18), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
-            .rotation3DEffect(.degrees(-offset.height * 12), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
+            .rotation3DEffect(.degrees(offset.width * 14), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
+            .rotation3DEffect(.degrees(-offset.height * 9), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
             .animation(.interactiveSpring(response: 0.5, dampingFraction: 0.82), value: offset)
     }
 }
