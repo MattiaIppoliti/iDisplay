@@ -113,8 +113,13 @@ jobs:
       - run: brew install pkgconf dylibbundler
       - run: make -C apps/receiver-macos test
       # The Intel iDisplay.app, built and self-checked on an Intel Mac.
+      # The helper uses macOS 26 APIs and this image defaults to Xcode 16,
+      # so the step picks the newest Xcode 26 the image has. The runner has
+      # no ffmpeg: the session test reads its stored H.264 sample.
       - name: Build and verify the Intel app
         run: |
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          echo "building with $DEVELOPER_DIR"
           make -C apps/device-installer-macos verify-app verify ARCH=x86_64
           python3 apps/receiver-macos/TBReceiverC/tests/test_stream_session.py \
             apps/device-installer-macos/dist/intel/iDisplay.app/Contents/MacOS/idisplay-receiver

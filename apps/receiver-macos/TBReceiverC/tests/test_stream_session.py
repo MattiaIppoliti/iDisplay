@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import select
+import shutil
 import socket
 import struct
 import sys
@@ -12,6 +14,31 @@ import time
 from mock_sender import WIRE, packet, split_annexb
 
 BIN = Path(__file__).resolve().parents[1] / "tbreceiver"
+SAMPLE = Path(__file__).with_name("testsrc2-128x96.h264")
+
+
+def sample_stream():
+    """One H.264 keyframe with its parameter sets, as Annex B.
+
+    ffmpeg encodes it where it is installed. The receiver inside iDisplay.app
+    needs no ffmpeg, so the job that tests it may have none: it reads the
+    copy of the same picture kept next to this file.
+    """
+    if not shutil.which("ffmpeg"):
+        return SAMPLE.read_bytes()
+    return subprocess.check_output([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96",
+        "-frames:v", "1", "-threads", "1", "-c:v", "libx264", "-tune", "zerolatency",
+        "-f", "h264", "pipe:1",
+    ])
+
+
+def wait_for_startup(sock):
+    """The listening socket takes the connection before the receiver's main
+    loop first runs. On a busy CI Mac the window and Bonjour setup in
+    between has taken more than the 4 s every later packet gets."""
+    if not select.select([sock], [], [], 30)[0]:
+        raise TimeoutError("receiver accepted no client within 30 s of listening")
 
 
 def connect():
@@ -100,21 +127,18 @@ def exercise(sock, units, modern):
 
 
 def main():
-    encoder = subprocess.check_output([
-        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96",
-        "-frames:v", "1", "-threads", "1", "-c:v", "libx264", "-tune", "zerolatency",
-        "-f", "h264", "pipe:1",
-    ])
-    units = split_annexb(encoder)
+    units = split_annexb(sample_stream())
     with tempfile.TemporaryFile(mode="w+") as log:
         proc = subprocess.Popen([sys.argv[1] if len(sys.argv) > 1 else str(BIN), "--windowed"], stdout=log, stderr=log, env={
             **os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
             "TB_RECEIVER_RENDER_DRIVER": "software",
         })
         try:
-            for modern in (True, False, True):
+            for session, modern in enumerate((True, False, True)):
                 with connect() as sock:
                     assert proc.poll() is None
+                    if session == 0:
+                        wait_for_startup(sock)
                     exercise(sock, units, modern)
         except Exception:
             log.seek(0)
