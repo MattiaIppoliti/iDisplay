@@ -68,6 +68,10 @@ int tb_status_menu_is_embedded(void) {
 }
 
 void tb_status_menu_start(void) {
+    /* SDL's Cocoa driver creates NSApp. Under any other video driver (the
+     * session test runs "dummy") nobody has, and on macOS 15 a status item
+     * made without one dies in CGSConnectionByID. */
+    [NSApplication sharedApplication];
     NSString *iconFile = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIconFile"];
     NSURL *appIconURL = iconFile ? [[NSBundle mainBundle] URLForResource:iconFile withExtension:nil] : nil;
     NSImage *appIcon = appIconURL ? [[NSImage alloc] initWithContentsOfURL:appIconURL] : nil;
