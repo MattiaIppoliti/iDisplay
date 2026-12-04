@@ -338,7 +338,7 @@ audio_rival_present() {
         grep -qi 'BUILT_MODULE_NAME.*cs8409' "$conf" || continue
         name="$(sed -n 's/^PACKAGE_NAME="\?\([^"[:space:]]*\)"\?.*/\1/p' "$conf" | head -1)"
         version="$(sed -n 's/^PACKAGE_VERSION="\?\([^"[:space:]]*\)"\?.*/\1/p' "$conf" | head -1)"
-        [[ "$name" == snd_hda_macbookpro && "$version" == 0.2 ]] && continue
+        [[ "$name" == "$AUDIO_DKMS" && "$version" == "$AUDIO_DKMS_VER" ]] && continue
         return 0
     done
     return 1
@@ -347,13 +347,13 @@ audio_rival_present() {
 audio_dkms_registered() {
     local dkms_out
     dkms_out="$(dkms status 2>/dev/null || true)"
-    [[ "$dkms_out" == *snd_hda_macbookpro*"$target_krel"*installed* ]]
+    [[ "$dkms_out" == *"$AUDIO_DKMS"*"$target_krel"*installed* ]]
 }
 
 audio_module_ready() {
     local ko dkms_out module_info
     dkms_out="$(dkms status 2>/dev/null || true)"
-    [[ "$dkms_out" == *snd_hda_macbookpro*"$target_krel"*installed* ]] || return 1
+    [[ "$dkms_out" == *"$AUDIO_DKMS"*"$target_krel"*installed* ]] || return 1
     ko="$(find "/usr/lib/modules/$target_krel/updates" -name 'snd-hda-codec-cs8409.ko*' -print -quit 2>/dev/null || true)"
     [[ -n "$ko" ]] || return 1
     module_info="$(modinfo "$ko" 2>/dev/null || true)"
@@ -565,27 +565,22 @@ if (( ! limine_entry_existed )) &&
     limine_entry_added=1
 fi
 
+# Opens one iDisplay TCP port on the Thunderbolt link, unless ufw already has
+# the rule. $1 port, $2 what the port carries, $3 the comment ufw stores.
+allow_port() {
+    local port=$1 carries=$2 comment=$3
+    if sudo ufw status 2>/dev/null | grep -E "${port}.*thunderbolt0|thunderbolt0.*${port}" >/dev/null; then
+        say "iDisplay $carries firewall rule already present"
+        return
+    fi
+    say "allowing iDisplay $carries on TCP/$port over thunderbolt0"
+    sudo ufw allow in on thunderbolt0 to any port "$port" proto tcp comment "$comment"
+}
+
 if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
-    if ! sudo ufw status 2>/dev/null | grep -E '59202.*thunderbolt0|thunderbolt0.*59202' >/dev/null; then
-        say "allowing iDisplay video on TCP/59202 over thunderbolt0"
-        sudo ufw allow in on thunderbolt0 to any port 59202 proto tcp comment 'iDisplay video'
-    else
-        say "iDisplay video firewall rule already present"
-    fi
-
-    if ! sudo ufw status 2>/dev/null | grep -E '59203.*thunderbolt0|thunderbolt0.*59203' >/dev/null; then
-        say "allowing iDisplay controls on TCP/59203 over thunderbolt0"
-        sudo ufw allow in on thunderbolt0 to any port 59203 proto tcp comment 'iDisplay control'
-    else
-        say "iDisplay control firewall rule already present"
-    fi
-
-    if ! sudo ufw status 2>/dev/null | grep -E '59204.*thunderbolt0|thunderbolt0.*59204' >/dev/null; then
-        say "allowing iDisplay speaker audio on TCP/59204 over thunderbolt0"
-        sudo ufw allow in on thunderbolt0 to any port 59204 proto tcp comment 'iDisplay speakers'
-    else
-        say "iDisplay speaker audio firewall rule already present"
-    fi
+    allow_port 59202 video 'iDisplay video'
+    allow_port 59203 controls 'iDisplay control'
+    allow_port 59204 'speaker audio' 'iDisplay speakers'
 fi
 
 # Disk encryption is deliberately outside iDisplay's scope. For unattended
