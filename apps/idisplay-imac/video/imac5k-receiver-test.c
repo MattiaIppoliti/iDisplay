@@ -341,9 +341,15 @@ static int test_an_idle_mailbox_hands_control_back(void)
     RECEIVER_CHECK(!frame_mailbox_wait_ready_until(
         session.mailbox, monotonic_seconds() + 0.005));
 
+    /* The wait lasts its tenth of a second: a deadline read from another
+     * clock than the one the condition variable counts on would come back
+     * at once, or never. */
     bool idle = false;
+    const double wait_start = monotonic_seconds();
     RECEIVER_CHECK(frame_mailbox_acquire_next(session.mailbox, &idle) == NULL);
+    const double waited = monotonic_seconds() - wait_start;
     RECEIVER_CHECK(idle);
+    RECEIVER_CHECK(waited >= 0.09 && waited < 2.0);
     RECEIVER_CHECK(!stats_of(&session).closed);
 
     /* A frame clears the flag again. */

@@ -48,10 +48,36 @@ double monotonic_seconds(void)
     return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 }
 
-/* pthread_cond_timedwait counts on CLOCK_REALTIME. */
+/* The clock the timed waits count on. On Linux the condition variables
+ * follow the monotonic clock, so a step of the wall clock (NTP at boot)
+ * cannot stretch a 100 ms wait. macOS has no pthread_condattr_setclock, so
+ * the host test stays on the wall clock. */
+#if defined(__linux__)
+#define WAIT_CLOCK CLOCK_MONOTONIC
+#else
+#define WAIT_CLOCK CLOCK_REALTIME
+#endif
+
+static int wait_condition_init(pthread_cond_t *condition)
+{
+    pthread_condattr_t attributes;
+    int result = pthread_condattr_init(&attributes);
+    if (result != 0) {
+        return result;
+    }
+#if defined(__linux__)
+    result = pthread_condattr_setclock(&attributes, WAIT_CLOCK);
+#endif
+    if (result == 0) {
+        result = pthread_cond_init(condition, &attributes);
+    }
+    pthread_condattr_destroy(&attributes);
+    return result;
+}
+
 static bool deadline_after(struct timespec *deadline, long long nanos)
 {
-    if (clock_gettime(CLOCK_REALTIME, deadline) != 0) {
+    if (clock_gettime(WAIT_CLOCK, deadline) != 0) {
         return false;
     }
     deadline->tv_sec += (time_t)(nanos / 1000000000LL);
@@ -118,12 +144,12 @@ struct frame_mailbox *frame_mailbox_create(
         free(mailbox);
         return NULL;
     }
-    if (pthread_cond_init(&mailbox->ready, NULL) != 0) {
+    if (wait_condition_init(&mailbox->ready) != 0) {
         pthread_mutex_destroy(&mailbox->mutex);
         free(mailbox);
         return NULL;
     }
-    if (pthread_cond_init(&mailbox->free_slot, NULL) != 0) {
+    if (wait_condition_init(&mailbox->free_slot) != 0) {
         pthread_cond_destroy(&mailbox->ready);
         pthread_mutex_destroy(&mailbox->mutex);
         free(mailbox);
