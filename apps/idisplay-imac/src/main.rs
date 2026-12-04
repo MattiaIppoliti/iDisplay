@@ -10,7 +10,7 @@ mod lifecycle;
 mod link;
 mod process;
 
-use lifecycle::{Lifecycle, WorkerAction};
+use lifecycle::{Lifecycle, Step, RETRY_DELAY};
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
@@ -23,7 +23,6 @@ const DEFAULT_INTERFACE: &str = "thunderbolt0";
 const DEFAULT_BIND: &str = concat!("[::]:", env!("IDS_VIDEO_PORT"));
 const DRM_SYSFS_ROOT: &str = "/sys/class/drm";
 const DEFAULT_VIDEO_WORKER: &str = "/usr/lib/idisplay/imac5k-stream";
-const RETRY_DELAY: Duration = Duration::from_secs(1);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -300,8 +299,6 @@ fn supervise(
     brightness: &control::Brightness,
 ) -> io::Result<()> {
     let mut state = Lifecycle::default();
-    let mut next_link_attempt = Instant::now();
-    let mut next_worker_attempt = Instant::now();
     let initial_deadline = Instant::now() + Duration::from_secs(5);
     let mut device_diagnostic = String::new();
     let mut worker_starts = 0_u64;
@@ -329,7 +326,6 @@ fn supervise(
                     ),
                     None => println!("idisplayd: interface {} absent/deleted; waiting for source (healthy idle state)", options.interface),
                 }
-                next_link_attempt = Instant::now();
             }
         }
         let now = Instant::now();
@@ -350,9 +346,7 @@ fn supervise(
 
         if worker_exited {
             *worker = None;
-            state.worker_reaped();
-            next_worker_attempt = now + RETRY_DELAY;
-            if state.worker_action() == Some(WorkerAction::Start) {
+            if state.worker_exited(now) {
                 println!(
                     "idisplayd: scheduling worker restart in {}s",
                     RETRY_DELAY.as_secs()
@@ -360,10 +354,9 @@ fn supervise(
             }
         }
 
-        if state.worker_action() == Some(WorkerAction::Stop) {
+        if state.must_stop_worker() {
             stop_worker(worker)?;
-            state.worker_reaped();
-            next_worker_attempt = Instant::now();
+            state.worker_stopped();
             // Drain signals and link events queued during graceful cleanup
             // before deciding whether a replacement may start.
             continue;
@@ -371,100 +364,94 @@ fn supervise(
         if state.finished() {
             return Ok(());
         }
-        if !links.initialized && now >= initial_deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "initial rtnetlink query timed out",
-            ));
+        if !links.initialized {
+            if now >= initial_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "initial rtnetlink query timed out",
+                ));
+            }
+            process::wait(links.fd(), signals.fd(), Some(initial_deadline))?;
+            continue;
         }
 
-        if links.initialized && state.needs_configuration() && now >= next_link_attempt {
-            println!(
-                "idisplayd: bringing {} up for automatic IPv6 link-local",
-                options.interface
-            );
-            match configure_link(options) {
-                Ok(()) => {
-                    state.configured();
+        // A step that fails is offered again after RETRY_DELAY; only success
+        // is reported back.
+        while let Some(step) = state.next(now) {
+            match step {
+                Step::ConfigureLink => {
                     println!(
-                        "idisplayd: {} ready for automatic IPv6 link-local",
+                        "idisplayd: bringing {} up for automatic IPv6 link-local",
                         options.interface
                     );
+                    match configure_link(options) {
+                        Ok(()) => {
+                            state.configured();
+                            println!(
+                                "idisplayd: {} ready for automatic IPv6 link-local",
+                                options.interface
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("idisplayd: link configuration failed: {error}; retrying");
+                        }
+                    }
                 }
-                Err(error) => {
-                    eprintln!("idisplayd: link configuration failed: {error}; retrying");
-                    next_link_attempt = now + RETRY_DELAY;
+                Step::StartWorker => {
+                    let selection =
+                        drm::select_device(&options.drm_sysfs_root, options.device.as_deref());
+                    let diagnostic = match &selection {
+                        Ok(Some(device)) => format!("selected DRM device {}: {}", device.path.display(), device.reason),
+                        Ok(None) => format!("waiting for DRM device: no AMD card with a connected 5120x2880 connector in {}; retrying every {}s", options.drm_sysfs_root.display(), RETRY_DELAY.as_secs()),
+                        Err(error) => format!("DRM discovery failed: {error}; video worker not started; retrying every {}s", RETRY_DELAY.as_secs()),
+                    };
+                    if diagnostic != device_diagnostic {
+                        if selection.is_err() {
+                            eprintln!("idisplayd: {diagnostic}");
+                        } else {
+                            println!("idisplayd: {diagnostic}");
+                        }
+                        device_diagnostic = diagnostic;
+                    }
+                    let Ok(Some(device)) = selection else {
+                        continue;
+                    };
+                    if let Err(error) = brightness.reseed_worker() {
+                        eprintln!("idisplayd: failed to seed video-worker brightness: {error}");
+                        continue;
+                    }
+
+                    match spawn_video_worker(options, &device.path, brightness.worker_fd()) {
+                        Ok(child) => {
+                            worker_starts = worker_starts.saturating_add(1);
+                            println!(
+                                "idisplayd: video worker started pid={} device={} restarts={}",
+                                child.id(),
+                                device.path.display(),
+                                worker_starts - 1
+                            );
+                            *worker = Some(child);
+                            state.worker_started();
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "idisplayd: failed to start video worker {}: {error}; retrying",
+                                options.video_worker.display()
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        if links.initialized
-            && state.worker_action() == Some(WorkerAction::Start)
-            && now >= next_worker_attempt
-        {
-            next_worker_attempt = now + RETRY_DELAY;
-            let selection = drm::select_device(&options.drm_sysfs_root, options.device.as_deref());
-            let diagnostic = match &selection {
-                Ok(Some(device)) => format!("selected DRM device {}: {}", device.path.display(), device.reason),
-                Ok(None) => format!("waiting for DRM device: no AMD card with a connected 5120x2880 connector in {}; retrying every {}s", options.drm_sysfs_root.display(), RETRY_DELAY.as_secs()),
-                Err(error) => format!("DRM discovery failed: {error}; video worker not started; retrying every {}s", RETRY_DELAY.as_secs()),
-            };
-            if diagnostic != device_diagnostic {
-                if selection.is_err() {
-                    eprintln!("idisplayd: {diagnostic}");
-                } else {
-                    println!("idisplayd: {diagnostic}");
-                }
-                device_diagnostic = diagnostic;
-            }
-            if let Ok(Some(device)) = selection {
-                if let Err(error) = brightness.reseed_worker() {
-                    eprintln!("idisplayd: failed to seed video-worker brightness: {error}");
-                    next_worker_attempt = now + RETRY_DELAY;
-                    continue;
-                }
-
-                match spawn_video_worker(options, &device.path, brightness.worker_fd()) {
-                    Ok(child) => {
-                        worker_starts = worker_starts.saturating_add(1);
-                        println!(
-                            "idisplayd: video worker started pid={} device={} restarts={}",
-                            child.id(),
-                            device.path.display(),
-                            worker_starts - 1
-                        );
-                        *worker = Some(child);
-                        state.worker_started();
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "idisplayd: failed to start video worker {}: {error}; retrying",
-                            options.video_worker.display()
-                        );
-                        next_worker_attempt = now + RETRY_DELAY;
-                    }
-                }
-            }
-        }
-
-        let deadline = if !links.initialized {
-            Some(initial_deadline)
-        } else {
-            [
-                state.needs_configuration().then_some(next_link_attempt),
-                (state.worker_action() == Some(WorkerAction::Start)).then_some(next_worker_attempt),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-        };
         // Stable streaming sleeps indefinitely until a link event, child exit,
         // or TERM/INT. Timers only retry failed startup/configuration work.
-        process::wait(links.fd(), signals.fd(), deadline)?;
+        process::wait(links.fd(), signals.fd(), state.deadline(now))?;
     }
 }
 
 fn self_test() -> Result<(), String> {
+    let now = Instant::now();
     let mut state = Lifecycle::default();
     let up = Some(lifecycle::Link { index: 7, up: true });
     state.observe_link(up);
@@ -472,11 +459,11 @@ fn self_test() -> Result<(), String> {
     state.worker_started();
     state.observe_link(None);
     state.observe_link(up);
-    if state.worker_action() != Some(WorkerAction::Stop) {
+    if !state.must_stop_worker() {
         return Err("replug must retire the stale worker before starting another".to_string());
     }
-    state.worker_reaped();
-    if state.worker_action() != Some(WorkerAction::Start) || !state.needs_configuration() {
+    state.worker_stopped();
+    if state.next(now) != Some(Step::ConfigureLink) || state.next(now) != Some(Step::StartWorker) {
         return Err("replug must restore configuration and start a clean worker".to_string());
     }
     state.shutdown();
