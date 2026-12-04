@@ -6,7 +6,7 @@ struct ApplianceAudioRecordTests {
     /// (apps/idisplay-imac/video/imac5k-core-test.c), which feeds them to the
     /// parser. A layout change on either side fails one of the two.
     @Test func audioHeaderMatchesTheBytesTheWorkerParses() {
-        let header = IDisplayAudioRelay.networkHeader(
+        let header = ApplianceAudioDestination.blockHeader(
             sequence: 7,
             ptsNanos: 123_456_789,
             frameCount: 128

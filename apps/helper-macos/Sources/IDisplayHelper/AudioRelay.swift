@@ -3,17 +3,13 @@ import Darwin
 import Foundation
 import IDisplayCapture
 
-private let iDisplayAudioMagic = Array(IDS_AUDIO_MAGIC.utf8)
 private let iDisplayAudioLocalMagic = Array(IDS_LOCAL_AUDIO_MAGIC.utf8)
 private let iDisplayAudioLocalVolumeMagic = Array(IDS_VOLUME_MAGIC.utf8)
 private let iDisplayAudioLocalMuteMagic = Array(IDS_MUTE_MAGIC.utf8)
 private let iDisplayAudioSocketPath = "/tmp/idisplay-audio.sock"
 private let iDisplayAudioLocalHeaderSize = 24
 private let iDisplayAudioLocalControlSize = 12
-private let iDisplayAudioNetworkHeaderSize = Int(IDS_AUDIO_HEADER_SIZE)
-private let iDisplayAudioSampleRate: UInt32 = 48_000
-private let iDisplayAudioChannels: UInt16 = 2
-private let iDisplayAudioFormatS16LE: UInt16 = 1
+let iDisplayAudioChannels: UInt16 = 2
 
 // Keep source PCM at unity. Speaker volume is owned by PipeWire/WirePlumber
 // on the iMac and is controlled out-of-band through the iDisplay control
@@ -33,58 +29,55 @@ private enum IDisplayAudioLocalMessage {
 }
 
 
-/// Where the relay sends speaker audio when the receiver is not the Linux
-/// appliance. The PCM is interleaved S16LE stereo at 48 kHz.
+/// Where the relay sends what the audio driver plays. The PCM is interleaved
+/// S16LE stereo at 48 kHz. Two adapters: a Mac receiver's session connection
+/// and the Linux appliance (ApplianceAudioDestination).
 protocol IDisplayAudioDestination: AnyObject, Sendable {
     func sendAudio(pcm: [UInt8], frameCount: Int, ptsNanos: UInt64)
     func setVolume(_ scalar: Float)
     func setMute(_ muted: Bool)
+    /// The relay will send nothing more. A destination that exists only for
+    /// the relay closes here; a session's connection has nothing to do.
+    func audioRelayStopped()
 }
 
+extension IDisplayAudioDestination {
+    func audioRelayStopped() {}
+}
+
+/// Reads the audio driver's datagrams from a local socket and passes each one,
+/// decoded, to its destination.
 final class IDisplayAudioRelay: @unchecked Sendable {
-    // Linux appliance route: PCM over TCP 59204, volume over the control port.
-    private let endpoint: IDisplayTransportEndpoint?
-    private let controlSender: IDisplayControlSender?
-    // Mac receiver route: the session's TargetBridge connection.
-    private let destination: IDisplayAudioDestination?
+    private let destination: IDisplayAudioDestination
     private let queue = DispatchQueue(
         label: "com.mattiaippoliti.idisplay.helper.audio",
         qos: .userInteractive
     )
     private let stateLock = NSLock()
     private var localSocketFD: Int32 = -1
-    private var networkSocketFD: Int32 = -1
-    private var nextSequence: UInt64 = 0
     private var stopped = false
 
-    init(videoTarget: String) throws {
-        endpoint = try IDisplayTransportEndpoint(target: videoTarget, portOverride: WirePorts.audio)
-        controlSender = try IDisplayControlSender(videoTarget: videoTarget)
-        destination = nil
-        localSocketFD = try Self.makeLocalSocket()
-        let localFD = localSocketFD
-        queue.async { [weak self] in
-            self?.receiveLoop(fd: localFD)
-        }
-        print(
-            "iDisplay Helper: iDisplay Audio relay ready on " +
-            iDisplayAudioSocketPath
+    /// The Linux appliance route.
+    convenience init(videoTarget: String) throws {
+        try self.init(
+            destination: ApplianceAudioDestination(videoTarget: videoTarget),
+            name: "iDisplay Audio relay"
         )
     }
 
-    init(destination: IDisplayAudioDestination) throws {
-        endpoint = nil
-        controlSender = nil
+    /// The Mac receiver route: the session's TargetBridge connection.
+    convenience init(destination: IDisplayAudioDestination) throws {
+        try self.init(destination: destination, name: "speaker relay to Mac receiver")
+    }
+
+    private init(destination: IDisplayAudioDestination, name: String) throws {
         self.destination = destination
         localSocketFD = try Self.makeLocalSocket()
         let localFD = localSocketFD
         queue.async { [weak self] in
             self?.receiveLoop(fd: localFD)
         }
-        print(
-            "iDisplay Helper: speaker relay to Mac receiver ready on " +
-            iDisplayAudioSocketPath
-        )
+        print("iDisplay Helper: \(name) ready on " + iDisplayAudioSocketPath)
     }
 
     deinit {
@@ -99,17 +92,13 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         }
         stopped = true
         let localFD = localSocketFD
-        let networkFD = networkSocketFD
         localSocketFD = -1
-        networkSocketFD = -1
         stateLock.unlock()
 
         if localFD >= 0 {
             Darwin.close(localFD)
         }
-        if networkFD >= 0 {
-            Darwin.close(networkFD)
-        }
+        destination.audioRelayStopped()
         iDisplayAudioSocketPath.withCString {
             _ = Darwin.unlink($0)
         }
@@ -147,31 +136,16 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             let packet = Array(buffer[..<received])
             do {
                 switch try Self.decodeLocalMessage(packet) {
-                case .audio(let block) where destination != nil:
-                    destination?.sendAudio(
+                case .audio(let block):
+                    destination.sendAudio(
                         pcm: block.pcm,
                         frameCount: block.frameCount,
                         ptsNanos: block.ptsNanos
                     )
-                case .volume(let scalar) where destination != nil:
-                    destination?.setVolume(scalar)
-                case .mute(let muted) where destination != nil:
-                    destination?.setMute(muted)
-                case .audio(let block):
-                    do {
-                        try sendBlock(block)
-                    } catch {
-                        resetNetworkSocket()
-                        fputs(
-                            "iDisplay Helper: speaker audio relay dropped block: " +
-                            "\(error)\n",
-                            stderr
-                        )
-                    }
                 case .volume(let scalar):
-                    controlSender?.setVolume(scalar)
+                    destination.setVolume(scalar)
                 case .mute(let muted):
-                    controlSender?.setMute(muted)
+                    destination.setMute(muted)
                 }
             } catch {
                 fputs(
@@ -187,94 +161,6 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return stopped
-    }
-
-    private func sendBlock(_ block: IDisplayAudioBlock) throws {
-        let fd = try connectedSocket()
-
-        stateLock.lock()
-        let sequence = nextSequence
-        stateLock.unlock()
-
-        let header = Self.networkHeader(
-            sequence: sequence,
-            ptsNanos: block.ptsNanos,
-            frameCount: block.frameCount
-        )
-
-        do {
-            try Self.sendAll(
-                fd: fd,
-                bytes: header,
-                label: "speaker block header"
-            )
-            try Self.sendAll(
-                fd: fd,
-                bytes: block.pcm,
-                label: "speaker PCM"
-            )
-
-            stateLock.lock()
-            if nextSequence == sequence {
-                nextSequence &+= 1
-            }
-            stateLock.unlock()
-        } catch {
-            resetNetworkSocket(expectedFD: fd)
-            throw error
-        }
-    }
-
-    private func connectedSocket() throws -> Int32 {
-        stateLock.lock()
-        let existing = networkSocketFD
-        let shouldStop = stopped
-        stateLock.unlock()
-
-        if shouldStop {
-            throw IDisplayCaptureError("speaker audio relay stopped")
-        }
-        if existing >= 0 {
-            return existing
-        }
-
-        guard let peer = endpoint else { throw IDisplayCaptureError("missing speaker endpoint") }
-        let fd = try LinkSocket.open(peer, profile: .audio)
-
-        stateLock.lock()
-        if stopped {
-            stateLock.unlock()
-            Darwin.close(fd)
-            throw IDisplayCaptureError("speaker audio relay stopped")
-        }
-        if networkSocketFD < 0 {
-            networkSocketFD = fd
-            stateLock.unlock()
-            print(
-                "iDisplay Helper: iDisplay Audio connected to " +
-                "\(endpoint?.host ?? "?"):\(endpoint?.port ?? "?")"
-            )
-            return fd
-        }
-        let selected = networkSocketFD
-        stateLock.unlock()
-        Darwin.close(fd)
-        return selected
-    }
-
-    private func resetNetworkSocket(expectedFD: Int32? = nil) {
-        stateLock.lock()
-        let current = networkSocketFD
-        if let expectedFD, current != expectedFD {
-            stateLock.unlock()
-            return
-        }
-        networkSocketFD = -1
-        stateLock.unlock()
-
-        if current >= 0 {
-            Darwin.close(current)
-        }
     }
 
     private static func makeLocalSocket() throws -> Int32 {
@@ -514,63 +400,6 @@ final class IDisplayAudioRelay: @unchecked Sendable {
         }
     }
 
-    static func networkHeader(
-        sequence: UInt64,
-        ptsNanos: UInt64,
-        frameCount: Int
-    ) -> [UInt8] {
-        precondition(frameCount > 0 && frameCount <= Int(UInt32.max))
-
-        // IDisplayWire.h owns the layout; the worker decodes with its twin.
-        var record = ids_audio_header(
-            sequence: sequence,
-            pts_nanos: ptsNanos,
-            frame_count: UInt32(frameCount),
-            sample_rate: iDisplayAudioSampleRate,
-            channels: iDisplayAudioChannels,
-            format: iDisplayAudioFormatS16LE
-        )
-        var header = [UInt8](repeating: 0, count: iDisplayAudioNetworkHeaderSize)
-        ids_audio_header_encode(&header, &record)
-        return header
-    }
-
-    private static func sendAll(
-        fd: Int32,
-        bytes: [UInt8],
-        label: String
-    ) throws {
-        try bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else {
-                return
-            }
-            var offset = 0
-            while offset < raw.count {
-                let sent = Darwin.send(
-                    fd,
-                    base.advanced(by: offset),
-                    raw.count - offset,
-                    0
-                )
-                if sent < 0 {
-                    if errno == EINTR {
-                        continue
-                    }
-                    throw IDisplayCaptureError(
-                        "\(label) send() failed: " +
-                        String(cString: strerror(errno))
-                    )
-                }
-                if sent == 0 {
-                    throw IDisplayCaptureError(
-                        "\(label) send() returned zero"
-                    )
-                }
-                offset += sent
-            }
-        }
-    }
-
     static func selfTest() -> Bool {
         do {
             let ipv6 = try IDisplayTransportEndpoint(
@@ -591,7 +420,7 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             guard case .audio(let block) = try decodeLocalMessage(packet) else {
                 return false
             }
-            let header = networkHeader(
+            let header = ApplianceAudioDestination.blockHeader(
                 sequence: 7,
                 ptsNanos: block.ptsNanos,
                 frameCount: block.frameCount
@@ -599,8 +428,8 @@ final class IDisplayAudioRelay: @unchecked Sendable {
             guard block.ptsNanos == 123_456_789,
                   block.frameCount == 1,
                   block.pcm == [0xff, 0x7f, 0x01, 0x80],
-                  header.count == iDisplayAudioNetworkHeaderSize,
-                  Array(header[..<8]) == iDisplayAudioMagic else {
+                  header.count == Int(IDS_AUDIO_HEADER_SIZE),
+                  header.starts(with: IDS_AUDIO_MAGIC.utf8) else {
                 return false
             }
 
