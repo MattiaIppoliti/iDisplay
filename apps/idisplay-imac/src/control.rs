@@ -16,12 +16,24 @@ pub const BACKLIGHT_CLASS_ROOT: &str = "/sys/class/backlight";
 const MESSAGE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_STEP_MAGIC"));
 const MESSAGE_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_SET_MAGIC"));
 const MESSAGE_QUERY_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_QUERY_MAGIC"));
-const MESSAGE_SIZE: usize = 9;
+const MESSAGE_SIZE: usize = wire_size(env!("IDS_CONTROL_MESSAGE_SIZE"));
 const RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_BRIGHTNESS_VALUE_MAGIC"));
 const VOLUME_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_SET_MAGIC"));
 const VOLUME_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_VOLUME_VALUE_MAGIC"));
 const MUTE_SET_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_SET_MAGIC"));
 const MUTE_RESPONSE_MAGIC: &[u8; 8] = wire_magic(env!("IDS_MUTE_VALUE_MAGIC"));
+
+const fn wire_size(text: &str) -> usize {
+    let digits = text.as_bytes();
+    let mut size = 0;
+    let mut index = 0;
+    while index < digits.len() {
+        assert!(digits[index].is_ascii_digit(), "a wire size is a number");
+        size = size * 10 + (digits[index] - b'0') as usize;
+        index += 1;
+    }
+    size
+}
 
 const fn wire_magic(text: &'static str) -> &'static [u8; 8] {
     match text.as_bytes().first_chunk::<8>() {
@@ -29,7 +41,7 @@ const fn wire_magic(text: &'static str) -> &'static [u8; 8] {
         _ => panic!("a wire magic is eight bytes"),
     }
 }
-const RESPONSE_SIZE: usize = 9;
+const RESPONSE_SIZE: usize = MESSAGE_SIZE;
 const COMMAND_BRIGHTNESS_DOWN: u8 = 1;
 const COMMAND_BRIGHTNESS_UP: u8 = 2;
 const COMMAND_BRIGHTNESS_FINE_DOWN: u8 = 3;
@@ -866,6 +878,8 @@ mod tests {
         assert_eq!(VOLUME_RESPONSE_MAGIC, b"IDSVLR01");
         assert_eq!(MUTE_SET_MAGIC, b"IDSMTS01");
         assert_eq!(MUTE_RESPONSE_MAGIC, b"IDSMTR01");
+        assert_eq!(MESSAGE_SIZE, 9);
+        assert_eq!(RESPONSE_SIZE, 9);
     }
 
     #[test]

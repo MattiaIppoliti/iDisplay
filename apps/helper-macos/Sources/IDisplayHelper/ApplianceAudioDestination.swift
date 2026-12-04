@@ -16,6 +16,9 @@ private let applianceAudioFormatS16LE: UInt16 = 1
 final class ApplianceAudioDestination: IDisplayAudioDestination, @unchecked Sendable {
     private let control: IDisplayControlSender
     private let open: () throws -> Int32
+    /// "host:port" for the log; nil in tests.
+    private let peer: String?
+    /// Held for a whole block, so a stop never closes the socket under a send.
     private let lock = NSLock()
     private var socketFD: Int32 = -1
     private var nextSequence: UInt64 = 0
@@ -23,16 +26,18 @@ final class ApplianceAudioDestination: IDisplayAudioDestination, @unchecked Send
 
     convenience init(videoTarget: String) throws {
         let endpoint = try IDisplayTransportEndpoint(target: videoTarget, portOverride: WirePorts.audio)
-        self.init(control: try IDisplayControlSender(videoTarget: videoTarget)) {
-            let fd = try LinkSocket.open(endpoint, profile: .audio)
-            print("iDisplay Helper: iDisplay Audio connected to \(endpoint.host):\(endpoint.port)")
-            return fd
+        self.init(
+            control: try IDisplayControlSender(videoTarget: videoTarget),
+            peer: "\(endpoint.host):\(endpoint.port)"
+        ) {
+            try LinkSocket.open(endpoint, profile: .audio)
         }
     }
 
     /// `open` returns a connected stream socket that this object then owns.
-    init(control: IDisplayControlSender, open: @escaping () throws -> Int32) {
+    init(control: IDisplayControlSender, peer: String? = nil, open: @escaping () throws -> Int32) {
         self.control = control
+        self.peer = peer
         self.open = open
     }
 
@@ -44,20 +49,22 @@ final class ApplianceAudioDestination: IDisplayAudioDestination, @unchecked Send
         do {
             let fd = try connectedSocket()
             lock.lock()
-            let sequence = nextSequence
-            lock.unlock()
+            defer { lock.unlock() }
+            // A stop that came after the connect has closed this socket.
+            guard socketFD == fd else {
+                throw IDisplayCaptureError("speaker audio relay stopped")
+            }
             do {
                 try Self.sendAll(
                     fd: fd,
-                    bytes: Self.blockHeader(sequence: sequence, ptsNanos: ptsNanos, frameCount: frameCount),
+                    bytes: Self.blockHeader(sequence: nextSequence, ptsNanos: ptsNanos, frameCount: frameCount),
                     label: "speaker block header"
                 )
                 try Self.sendAll(fd: fd, bytes: pcm, label: "speaker PCM")
-                lock.lock()
-                nextSequence = sequence &+ 1
-                lock.unlock()
+                nextSequence &+= 1
             } catch {
-                disconnect(fd)
+                socketFD = -1
+                Darwin.close(fd)
                 throw error
             }
         } catch {
@@ -113,20 +120,10 @@ final class ApplianceAudioDestination: IDisplayAudioDestination, @unchecked Send
         }
         socketFD = fd
         lock.unlock()
+        if let peer {
+            print("iDisplay Helper: iDisplay Audio connected to \(peer)")
+        }
         return fd
-    }
-
-    /// Closes `fd` unless a stop already did.
-    private func disconnect(_ fd: Int32) {
-        lock.lock()
-        let isCurrent = socketFD == fd
-        if isCurrent {
-            socketFD = -1
-        }
-        lock.unlock()
-        if isCurrent {
-            Darwin.close(fd)
-        }
     }
 
     static func blockHeader(sequence: UInt64, ptsNanos: UInt64, frameCount: Int) -> [UInt8] {

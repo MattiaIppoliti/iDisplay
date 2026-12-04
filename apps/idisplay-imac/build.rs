@@ -10,6 +10,11 @@ fn main() {
             .expect("wire port is a u16");
         println!("cargo:rustc-env={name}={value}");
     }
+    let size = definition(&header, "IDS_CONTROL_MESSAGE_SIZE")
+        .trim_end_matches('u')
+        .parse::<usize>()
+        .expect("control message size is a number");
+    println!("cargo:rustc-env=IDS_CONTROL_MESSAGE_SIZE={size}");
     for name in [
         "IDS_BRIGHTNESS_STEP_MAGIC",
         "IDS_BRIGHTNESS_SET_MAGIC",
