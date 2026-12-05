@@ -33,7 +33,7 @@ int tb_receiver_profile_from_dimensions(uint32_t logical_w,
 /* What one session offers beyond video and the cursor. */
 struct tb_receiver_caps {
     bool audio;          /* speaker PCM, volume, clipboard */
-    bool microphone;
+    bool microphone;     /* Thunderbolt link only */
     bool display_tweaks; /* Night Shift and True Tone, where the Mac has them */
     bool permissions;    /* reports Input Monitoring and Accessibility trust */
     bool keyboard;       /* Thunderbolt link only */
@@ -41,7 +41,10 @@ struct tb_receiver_caps {
 };
 
 /* --monitor-only offers nothing. Otherwise everything, except that the
- * keyboard and the camera need the sender on the Thunderbolt link. */
+ * keyboard, the camera and the microphone need the sender on the Thunderbolt
+ * link. The receiver listens on every interface and does not authenticate
+ * the sender, so anything that reads from this Mac's surroundings stays on
+ * the cable. */
 struct tb_receiver_caps tb_receiver_caps(bool monitor_only, bool on_thunderbolt);
 
 /* Facts about this Mac that the profile reports. */

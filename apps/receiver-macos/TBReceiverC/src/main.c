@@ -851,8 +851,12 @@ static void tb_mic_open(struct app *a) {
     fprintf(stderr, "[mic] microphone open for the sender\n");
 }
 
+/* Like the camera, the microphone opens only for a Thunderbolt sender whose
+ * video is already on screen, so a bare connection that asks for it gets
+ * nothing. */
 static void tb_mic_update(struct app *a) {
-    const int active = a->session.mic_requested && a->client_fd >= 0 && a->session.caps.microphone;
+    const int active = a->session.mic_requested && a->client_fd >= 0 && a->session.caps.microphone &&
+                       a->session.have_video_frame;
     if (active) tb_mic_open(a);
     else tb_mic_close(a);
 }
@@ -1030,6 +1034,10 @@ static void on_packet(uint8_t type, const uint8_t *payload, size_t len, void *ud
         {
             int enabled;
             if (!tb_mic_control_parse(payload, len, &enabled)) break;
+            if (enabled && !a->session.caps.microphone) {
+                fprintf(stderr, "[mic] microphone refused: the sender is not on the Thunderbolt link\n");
+                enabled = 0;
+            }
             if (enabled != a->session.mic_requested) {
                 a->session.mic_requested = enabled;
                 fprintf(stderr, "[mic] sender %s the microphone\n", enabled ? "requested" : "released");

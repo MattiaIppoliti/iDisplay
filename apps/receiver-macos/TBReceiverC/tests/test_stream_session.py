@@ -81,6 +81,7 @@ def exercise(sock, units, modern):
     assert all(profile[k] for k in ("supportsVideoSlices", "supportsProbes", "supportsSequencedAudio"))
     assert not profile["supportsKeyboard"]  # loopback must never grant keyboard access
     assert not profile["supportsCamera"]  # camera sharing requires a direct Thunderbolt link
+    assert not profile["supportsMicrophone"]  # so does the microphone: nothing authenticates a LAN peer
     send(sock, "HELLO_RECEIVER", {"senderName": "Loopback", "supportsProbes": modern})
     sps, pps = [next(n for n in units if n[0] & 31 == k) for k in (7, 8)]
     send(sock, "PARAM_SETS", bytes([1, 2]) + b"".join(struct.pack(">I", len(n)) + n for n in (sps, pps)))
@@ -104,19 +105,21 @@ def exercise(sock, units, modern):
             send(sock, "SEQUENCED_AUDIO", struct.pack(">I", seq) + bytes(480 * 4))
         for i in range(9, len(framed), 8192):
             send(sock, "VIDEO_SLICE", framed[i:i+8192])
+        # A client off the Thunderbolt link that asks for the microphone,
+        # with video already on screen, must still get no microphone audio.
         send(sock, "MIC_CONTROL", {"enabled": True})
-        mic = False
         deadline = time.monotonic() + 5
-        while stamps or not mic:
+        quiet_until = time.monotonic() + 1.5
+        while stamps or time.monotonic() < quiet_until:
             if time.monotonic() > deadline:
-                raise RuntimeError(f"missing acknowledgments {stamps}, microphone={mic}")
+                raise RuntimeError(f"missing acknowledgments {stamps}")
+            if not select.select([sock], [], [], 0.25)[0]:
+                continue
             kind, payload = receive(sock)
+            assert kind != WIRE["TB_PKT_MIC_FRAME"], "microphone audio sent to a loopback client"
             if kind == WIRE["TB_PKT_PROBE_ACK"]:
                 target, stamp = struct.unpack(">BI", payload)
                 assert stamps.pop(target) == stamp
-            if kind == WIRE["TB_PKT_MIC_FRAME"]:
-                assert payload and len(payload) % 4 == 0
-                mic = True
     else:
         send(sock, "FRAME", frame_payload)
         send(sock, "AUDIO_FRAME", bytes(480 * 4))
@@ -147,7 +150,7 @@ def main():
         finally:
             proc.terminate()
             proc.wait(timeout=5)
-    print("loopback: video, cursor and audio effect acknowledgments, microphone and legacy reconnect passed")
+    print("loopback: video, cursor and audio effect acknowledgments, no microphone off Thunderbolt, legacy reconnect passed")
 
 
 if __name__ == "__main__":

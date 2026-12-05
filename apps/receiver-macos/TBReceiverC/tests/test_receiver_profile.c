@@ -56,9 +56,10 @@ static void test_caps(void) {
           "a Thunderbolt session offers everything");
 
     c = tb_receiver_caps(false, false);
-    CHECK(c.audio && c.microphone && c.display_tweaks && c.permissions,
-          "a network session keeps audio, microphone, tweaks and permissions");
-    CHECK(!c.keyboard && !c.camera, "keyboard and camera need the Thunderbolt link");
+    CHECK(c.audio && c.display_tweaks && c.permissions,
+          "a network session keeps audio, tweaks and permissions");
+    CHECK(!c.keyboard && !c.camera && !c.microphone,
+          "keyboard, camera and microphone need the Thunderbolt link");
 
     c = tb_receiver_caps(true, true);
     CHECK(!c.audio && !c.microphone && !c.display_tweaks && !c.permissions && !c.keyboard && !c.camera,
@@ -124,8 +125,8 @@ static void test_profile_json_name_and_bounds(void) {
     CHECK(len > 0 && strstr(json, "{\"receiverName\":\"Tia's \\\"big\\\" \\\\ iMac\",") == json,
           "quotes and backslashes are escaped, control characters dropped");
     CHECK(strstr(json, "\"supportsKeyboard\":false,") && strstr(json, "\"supportsCamera\":false}") &&
-          strstr(json, "\"supportsMicrophone\":true,"),
-          "a network session reports no keyboard and no camera");
+          strstr(json, "\"supportsMicrophone\":false,"),
+          "a network session reports no keyboard, no camera and no microphone");
 
     host.name = NULL;
     len = tb_receiver_profile_json(&PANEL_5K, &host, tb_receiver_caps(false, false), json, sizeof(json));

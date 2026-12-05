@@ -108,12 +108,12 @@ struct MacReceiverStreamPlan: Equatable {
             softwareHEVC: profile.supportsHEVCSoftwareDecode ?? advertised.supportsHEVCSoftwareDecode,
             encoderSupportsHEVC: encoderSupportsHEVC
         )
-        // The input protocol and the camera are for a physically connected
-        // receiver.
+        // The input protocol, the camera and the microphone are for a
+        // physically connected receiver.
         let wired = link == .thunderbolt
         features = Features(
             audio: profile.supportsAudio != false,
-            microphone: profile.supportsMicrophone == true,
+            microphone: profile.supportsMicrophone == true && wired,
             camera: profile.supportsCamera == true && wired,
             cursorImage: profile.supportsCursorImage == true,
             keyboard: profile.supportsKeyboard == true && wired,

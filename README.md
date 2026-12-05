@@ -51,8 +51,8 @@ iDisplay provides:
 - automatic discovery and reconnect through **Bonjour**;
 - native-style **macOS brightness controls**, including fine adjustment;
 - an **iDisplay Audio** macOS device with volume and mute controls, which
-  plays through the iMac and, with iDisplay Receiver, records from its
-  microphone;
+  plays through the iMac and, with iDisplay Receiver over Thunderbolt, records
+  from its microphone;
 - a dedicated appliance boot mode while preserving regular Omarchy for
   recovery and development.
 
@@ -443,6 +443,10 @@ inside a conferencing app. The Receiver asks for microphone access the first
 time audio is requested. Older microphone-enabled drivers require iDisplay Audio
 to be selected as the macOS default input.
 
+The Receiver shares its microphone only with a sender on the Thunderbolt link,
+the same as the keyboard and the camera. Over USB, Ethernet or Wi-Fi the
+sender gets speakers but no microphone.
+
 On the sending Mac, select **iDisplay Audio** as the microphone or speakers
 in the device settings of Google Meet, Microsoft Teams, Zoom, or any app that
 uses the macOS audio devices.
@@ -512,7 +516,7 @@ appliance advertises `_idisplay-5k._tcp`. Update both sides to use these service
 | Brightness slider in the app | yes | yes |
 | Night Shift switch in the app | yes (a warm tint) | yes, when the receiving Mac has Night Shift |
 | Speakers and volume keys | yes | yes |
-| Microphone | no | yes |
+| Microphone | no | yes, over Thunderbolt |
 
 The Mac sending the display picks the receiver on its own: the 5K appliance
 when one is connected, otherwise the iDisplay Receiver on the fastest link

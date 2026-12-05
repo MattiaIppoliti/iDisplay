@@ -238,13 +238,13 @@ struct MacReceiverStreamPlanFeatureTests {
         ))
     }
 
-    /// Keyboard and camera are for a physically connected receiver; every
-    /// other link loses both and keeps the rest.
-    @Test func keyboardAndCameraNeedThunderbolt() {
+    /// Keyboard, camera and microphone are for a physically connected
+    /// receiver; every other link loses all three and keeps the rest.
+    @Test func keyboardCameraAndMicrophoneNeedThunderbolt() {
         for link in [IDisplayLinkKind.usb, .ethernet, .wifi, .network, .unknown] {
             #expect(features(current, link: link) == MacReceiverStreamPlan.Features(
                 audio: true,
-                microphone: true,
+                microphone: false,
                 camera: false,
                 cursorImage: true,
                 keyboard: false,

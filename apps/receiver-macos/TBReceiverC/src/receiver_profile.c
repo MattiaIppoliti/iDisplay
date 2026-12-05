@@ -28,7 +28,7 @@ struct tb_receiver_caps tb_receiver_caps(bool monitor_only, bool on_thunderbolt)
     const bool full = !monitor_only;
     return (struct tb_receiver_caps){
         .audio = full,
-        .microphone = full,
+        .microphone = full && on_thunderbolt,
         .display_tweaks = full,
         .permissions = full,
         .keyboard = full && on_thunderbolt,
