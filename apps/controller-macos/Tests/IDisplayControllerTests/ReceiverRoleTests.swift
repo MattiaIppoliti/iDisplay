@@ -28,6 +28,12 @@ struct ReceiverRoleTests {
         #expect(ReceiverExit(stoppedByController: false, status: 0, reason: .uncaughtSignal) == .failed)
     }
 
+    /// The picker offers both ends, sender first, each with its own label.
+    @Test func thePickerOffersBothEnds() {
+        #expect(DeviceRole.allCases == [.sender, .display])
+        #expect(Set(DeviceRole.allCases.map(\.title)).count == 2)
+    }
+
     @Test func aControllerOutsideTheAppHasNoReceiver() {
         // The test runner is not iDisplay.app.
         #expect(!ReceiverRole.isAvailable)

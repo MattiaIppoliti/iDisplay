@@ -397,18 +397,21 @@ The two builds talk to each other: an Apple silicon MacBook can send to an
 Intel iMac and the other way round.
 
 1. Install the build for each Mac and open **iDisplay** on both.
-2. On the Mac that will be the display, open **Connection** and turn on
-   **Use this Mac as a display**. iDisplay then waits for a sender with no
-   window on screen. While it waits or shows a picture, its menu bar icon
+2. On the Mac that will be the display, choose **Be the display** on the
+   iDisplay page (or turn on **Use this Mac as a display** in
+   **Connection**; both are the same setting). iDisplay then waits for a
+   sender with no window on screen, and asks for no Screen Recording
+   permission, which only the sending Mac needs. While it waits or shows a picture, its menu bar icon
    carries the receiver's controls: show or hide the picture, share the
    external keyboard, share the camera, stop being a display.
 3. On the other Mac, grant Screen Recording, connect the two by Thunderbolt or
    Ethernet and click **Start**. The first Mac joins as an extended display.
    You can switch to mirroring in iDisplay or in Displays settings.
 
-The Mac where you click Start is the sender. A Mac set up as a display that
-clicks Start itself stops being a display until it clicks Stop, so the two
-never stream at each other. The switch is off until you turn it on: a Mac
+The Mac where you click Start is the sender: **Send this screen** on the
+iDisplay page. A Mac set up as a display shows no Start button there; choosing
+Send this screen turns it back into a sender, so the two never stream at
+each other. The switch is off until you turn it on: a Mac
 that was never asked does not listen on the network.
 
 The receiver inside the app decodes H.264 and HEVC with VideoToolbox and

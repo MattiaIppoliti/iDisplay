@@ -113,6 +113,21 @@ final class PointerState: ObservableObject {
     @Published var offset: CGSize = .zero
 }
 
+/// The window's typefaces, bundled under Contents/Resources/Fonts and loaded
+/// through ATSApplicationFontsPath. A controller run outside the app gets
+/// the system font instead.
+extension Font {
+    /// Newsreader, a serif, for page titles.
+    static func pageTitle(size: CGFloat) -> Font {
+        .custom("Newsreader", size: size)
+    }
+
+    /// DM Sans for the lines that describe a page or a setting.
+    static func pageText(size: CGFloat) -> Font {
+        .custom("DM Sans", size: size)
+    }
+}
+
 extension Color {
     init(hex: UInt32) {
         self.init(
@@ -309,8 +324,10 @@ private struct Sidebar: View {
         .padding(.bottom, 24)
     }
 
+    /// A display shows another Mac's screen and records none of its own, so
+    /// missing Screen Recording is nothing to fix there.
     private var needsAttention: Bool {
-        !model.canCaptureScreen || model.keyboardNeedsAccess ||
+        (!model.canCaptureScreen && !model.actsAsDisplay) || model.keyboardNeedsAccess ||
             (model.connectionRequested && !model.helperIsRunning) ||
             updater.update != nil
     }
@@ -391,6 +408,7 @@ private struct StatusPill: View {
     }
 
     private var label: String {
+        if model.actsAsDisplay { return "Display mode" }
         switch model.phase {
         case .permissionNeeded: return "Permission needed"
         case .failed: return "Connection error"
@@ -424,7 +442,8 @@ struct OrbAction {
 }
 
 /// Hero, title, subtitle, optional details and the round action button at
-/// the bottom, centered in the content area.
+/// the bottom. The hero hangs a fixed distance from the top, so every page's
+/// icon sits at the same height however long its details are.
 private struct SectionPage<Hero: View, Details: View>: View {
     let theme: SectionTheme
     let title: String
@@ -433,15 +452,22 @@ private struct SectionPage<Hero: View, Details: View>: View {
     var titleSize: CGFloat = 36
     /// Leaves room for the orb panel and paints its glow inside the window.
     var showsOrb = false
+    /// False keeps the orb's room but not its glow, for a page whose orb
+    /// comes and goes: the content then stays where it is.
+    var orbVisible = true
+    /// Keeps two lines for the subtitle, so a shorter one moves nothing.
+    var reservesSubtitleLines = false
     @ViewBuilder let hero: () -> Hero
     @ViewBuilder let details: () -> Details
 
+    static var heroTop: CGFloat { 56 }
+
     var body: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 36)
+            Spacer().frame(height: Self.heroTop)
             hero()
                 .modifier(PointerTilt())
-                .frame(height: heroHeight)
+                .frame(height: heroHeight, alignment: .top)
                 .background(
                     RadialGradient(
                         colors: [theme.glow.opacity(0.55), theme.glow.opacity(0)],
@@ -453,8 +479,8 @@ private struct SectionPage<Hero: View, Details: View>: View {
                     .allowsHitTesting(false)
                 )
             Text(title)
-                .font(.system(size: titleSize, weight: .regular))
-                .tracking(-0.4)
+                .font(.pageTitle(size: titleSize))
+                .tracking(-0.2)
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .lineLimit(1)
@@ -462,10 +488,10 @@ private struct SectionPage<Hero: View, Details: View>: View {
                 .padding(.top, 26)
             if let subtitle {
                 Text(subtitle)
-                    .font(.system(size: 16))
+                    .font(.pageText(size: 16))
                     .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                    .lineLimit(2, reservesSpace: reservesSubtitleLines)
                     .frame(maxWidth: 560)
                     .padding(.top, 10)
             }
@@ -477,7 +503,7 @@ private struct SectionPage<Hero: View, Details: View>: View {
         .padding(.horizontal, 40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottom) {
-            if showsOrb {
+            if showsOrb && orbVisible {
                 Circle()
                     .fill(
                         RadialGradient(
@@ -633,9 +659,12 @@ private struct PointerSheen: View {
     @EnvironmentObject private var pointer: PointerState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var strength: Double = 0.5
+    /// Tones every page's light down from the strengths callers pass.
+    private static let intensity = 0.7
 
     var body: some View {
         let offset = reduceMotion ? .zero : pointer.offset
+        let strength = strength * Self.intensity
         let reach = min(1, (offset.width * offset.width + offset.height * offset.height).squareRoot())
         GeometryReader { geometry in
             let size = geometry.size
@@ -652,13 +681,13 @@ private struct PointerSheen: View {
                     )
                     .frame(width: side, height: side)
                     .position(
-                        x: size.width * (0.5 + offset.width * 0.55),
-                        y: size.height * (0.25 + offset.height * 0.55)
+                        x: size.width * (0.5 + offset.width * 0.45),
+                        y: size.height * (0.25 + offset.height * 0.45)
                     )
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [.black.opacity(0.3 * reach), .black.opacity(0)],
+                            colors: [.black.opacity(0.2 * reach), .black.opacity(0)],
                             center: .center,
                             startRadius: 0,
                             endRadius: side / 2
@@ -676,19 +705,27 @@ private struct PointerSheen: View {
     }
 }
 
-/// A glossy iMac drawn in the section's colors. Its screen lights up with a
-/// small desktop while a session streams.
+/// A white iMac on the section's glossy tile, like the symbols on the other
+/// pages. Its screen lights up with a small desktop while a session streams.
 private struct IMacHero: View {
     let theme: SectionTheme
     let lit: Bool
 
     var body: some View {
+        GlossyTile(theme: theme, side: 270) {
+            iMac
+                .scaleEffect(0.56)
+                .frame(width: 270, height: 270)
+        }
+    }
+
+    private var iMac: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 screen
                     .padding([.top, .horizontal], 13)
                 Circle()
-                    .fill(.white.opacity(0.55))
+                    .fill(theme.heroDeep.opacity(0.55))
                     .frame(width: 9, height: 9)
                     .frame(maxHeight: .infinity)
                     .frame(height: 40)
@@ -699,20 +736,12 @@ private struct IMacHero: View {
                     RoundedRectangle(cornerRadius: 30, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [theme.heroLight, theme.heroDeep],
+                                colors: [.white, .white.opacity(0.78)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
-                    RoundedRectangle(cornerRadius: 30, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [.white.opacity(0.45), .white.opacity(0)],
-                                startPoint: .top,
-                                endPoint: .center
-                            )
-                        )
-                    PointerSheen(strength: 0.45)
+                    PointerSheen(strength: 0.3)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
             }
@@ -727,7 +756,7 @@ private struct IMacHero: View {
                         lineWidth: 1.5
                     )
             )
-            .shadow(color: theme.heroDeep.opacity(0.6), radius: 26, y: 16)
+            .shadow(color: theme.heroDeep.opacity(0.7), radius: 10, y: 7)
 
             StandNeck()
                 .fill(
@@ -756,7 +785,6 @@ private struct IMacHero: View {
                         .offset(y: 10)
                 )
         }
-        .modifier(Floating())
     }
 
     private var screen: some View {
@@ -826,26 +854,7 @@ private struct GlossyBadge: View {
     let theme: SectionTheme
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 38, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [theme.heroLight, theme.heroDeep],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-            RoundedRectangle(cornerRadius: 36, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [.white.opacity(0.5), .white.opacity(0)],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                )
-                .padding(3)
-            PointerSheen(strength: 0.5)
-                .clipShape(RoundedRectangle(cornerRadius: 38, style: .continuous))
+        GlossyTile(theme: theme) {
             Image(systemName: symbol)
                 .font(.system(size: 64, weight: .medium))
                 .foregroundStyle(
@@ -857,9 +866,44 @@ private struct GlossyBadge: View {
                 )
                 .shadow(color: theme.heroDeep.opacity(0.7), radius: 6, y: 4)
         }
-        .frame(width: 150, height: 150)
+    }
+}
+
+/// The glossy tile behind every page's hero. `side` scales the corners with
+/// it, so a larger tile keeps the same shape.
+private struct GlossyTile<Content: View>: View {
+    let theme: SectionTheme
+    var side: CGFloat = 150
+    @ViewBuilder let content: () -> Content
+
+    private var radius: CGFloat { side * 38 / 150 }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [theme.heroLight, theme.heroDeep],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            RoundedRectangle(cornerRadius: radius - 2, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [.white.opacity(0.5), .white.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                )
+                .padding(3)
+            PointerSheen(strength: 0.5)
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            content()
+        }
+        .frame(width: side, height: side)
         .overlay(
-            RoundedRectangle(cornerRadius: 38, style: .continuous)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
                         colors: [.white.opacity(0.75), .white.opacity(0.08)],
@@ -912,7 +956,7 @@ private struct CardRow<Trailing: View>: View {
                     .foregroundStyle(.white)
                 if let caption {
                     Text(caption)
-                        .font(.system(size: 11.5))
+                        .font(.pageText(size: 11.5))
                         .foregroundStyle(.white.opacity(0.55))
                 }
             }
@@ -974,16 +1018,59 @@ private struct DisplayPage: View {
             subtitle: headline.subtitle,
             heroHeight: 300,
             titleSize: 46,
-            showsOrb: true
+            showsOrb: true,
+            orbVisible: headline.orb != nil,
+            reservesSubtitleLines: true
         ) {
             IMacHero(theme: theme, lit: model.isStreaming)
         } details: {
-            ReceiverPanelCard(model: model, tint: theme.orbBottom)
+            VStack(spacing: 16) {
+                if model.canBeDisplay {
+                    RolePicker(model: model, tint: theme.orbBottom)
+                }
+                ReceiverPanelCard(model: model, tint: theme.orbBottom)
+            }
         }
     }
 
-    private var headline: (title: String, subtitle: String, orb: OrbAction) {
+    private var headline: (title: String, subtitle: String, orb: OrbAction?) {
         displayHeadline(model)
+    }
+}
+
+/// Sender or display: the same app runs on both Macs, and this picks the
+/// end this one plays.
+private struct RolePicker: View {
+    @ObservedObject var model: ControllerModel
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(DeviceRole.allCases, id: \.self) { role in
+                segment(role)
+            }
+        }
+        .padding(4)
+        .background(Capsule().fill(.white.opacity(0.08)))
+        .overlay(Capsule().strokeBorder(.white.opacity(0.14)))
+        .animation(.easeOut(duration: 0.2), value: model.role)
+    }
+
+    private func segment(_ role: DeviceRole) -> some View {
+        let selected = model.role == role
+        return Button {
+            model.setRole(role)
+        } label: {
+            Label(role.title, systemImage: role.symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(selected ? 1 : 0.7))
+                .padding(.horizontal, 16)
+                .frame(height: 32)
+                .background(Capsule().fill(selected ? tint : .clear))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -1598,8 +1685,18 @@ private struct StateLabel: View {
 
 /// Title, subtitle and orb action for the Display page, from the live state.
 @MainActor
-private func displayHeadline(_ model: ControllerModel) -> (title: String, subtitle: String, orb: OrbAction) {
+private func displayHeadline(_ model: ControllerModel) -> (title: String, subtitle: String, orb: OrbAction?) {
     let action = OrbAction(title: model.streamingActionTitle) { model.performStreamingAction() }
+
+    // A display needs no Screen Recording, and no Start here: Start would
+    // turn this Mac back into a sender. The role picker does that on purpose.
+    if model.actsAsDisplay {
+        return (
+            "Ready as a display",
+            "Connect the other Mac and press Start in iDisplay there.",
+            nil
+        )
+    }
 
     switch model.phase {
     case .permissionNeeded:
@@ -1611,13 +1708,6 @@ private func displayHeadline(_ model: ControllerModel) -> (title: String, subtit
     case .failed(let error):
         return ("Connection error", error, action)
     case .ready:
-        if model.actsAsDisplay {
-            return (
-                "Ready as a display",
-                "Press Start in iDisplay on the other Mac. Start here instead to use that Mac as this one's display.",
-                action
-            )
-        }
         return ("Ready to connect", "Start to use the other device as an extended display.", action)
     case .starting:
         return ("Starting iDisplay…", "The streaming helper is launching.", action)
@@ -1626,11 +1716,11 @@ private func displayHeadline(_ model: ControllerModel) -> (title: String, subtit
             ?? (status.receiverKind == .macReceiver ? "your Mac" : "your iMac")
         return ("Streaming to \(receiver)", status.detailLine ?? status.message, action)
     case .searching(let status):
-        return ("Looking for your iMac", status.message, action)
+        return ("Looking for a display", status.message, action)
     case .connecting(let status):
         return ("Connecting…", status.message, action)
     case .waiting(let status):
-        return ("Waiting for your iMac", status.message, action)
+        return ("Waiting for the display", status.message, action)
     case .stopped:
         return ("Connecting…", "Waiting for the streaming helper.", action)
     }

@@ -139,6 +139,35 @@ The driver source is not vendored into iDisplay. It is downloaded and built by
 the external hardware-support tooling, and remains under its upstream GPL
 terms.
 
+## Newsreader and DM Sans fonts
+
+Location:
+
+```text
+assets/fonts/
+```
+
+The iDisplay window sets its page titles in Newsreader and their descriptions
+in DM Sans. Both are unmodified variable fonts from
+[google/fonts](https://github.com/google/fonts), bundled in the app under
+`Contents/Resources/Fonts`.
+
+Upstream copyright:
+
+```text
+Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader)
+Copyright 2014 The DM Sans Project Authors (https://github.com/googlefonts/dm-fonts)
+```
+
+License: SIL Open Font License 1.1.
+
+The complete license texts are preserved in:
+
+```text
+assets/fonts/LICENSE.Newsreader.txt
+assets/fonts/LICENSE.DMSans.txt
+```
+
 ## Rust dependencies
 
 The iDisplay Rust workspace currently has two direct third-party crate

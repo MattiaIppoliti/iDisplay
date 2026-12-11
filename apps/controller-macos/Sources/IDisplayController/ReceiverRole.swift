@@ -70,6 +70,42 @@ extension ControllerModel {
     func setReceiverEnabled(_ enabled: Bool) {
         update { $0.receiverEnabled = enabled }
     }
+
+    /// The part this Mac plays, as the Display page's role picker shows it.
+    /// It is the same setting as "Use this Mac as a display".
+    var role: DeviceRole {
+        canBeDisplay && settings.receiverEnabled ? .display : .sender
+    }
+
+    /// Choosing the display role also ends a session this Mac was sending,
+    /// so the receiver starts at once instead of after the next Stop.
+    func setRole(_ role: DeviceRole) {
+        if role == .display, connectionRequested {
+            performStreamingAction()
+        }
+        setReceiverEnabled(role == .display)
+    }
+}
+
+/// Which end of a session this Mac is: the one sending its screen, or the
+/// one showing another Mac's screen.
+enum DeviceRole: CaseIterable, Equatable {
+    case sender
+    case display
+
+    var title: String {
+        switch self {
+        case .sender: return "Send this screen"
+        case .display: return "Be the display"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .sender: return "laptopcomputer.and.arrow.down"
+        case .display: return "display"
+        }
+    }
 }
 
 /// Runs the receiver while this Mac should be a display.

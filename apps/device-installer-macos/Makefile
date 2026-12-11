@@ -94,6 +94,9 @@ app: build-app
 	printf '%s\n' "$(GIT_HEAD)" > "$(HOST_APP)/Contents/Resources/git-head.txt"
 	/usr/bin/ditto "$(RECEIVER_DIR)/Languages" "$(HOST_APP)/Contents/Resources/Languages"
 	/usr/bin/ditto "$(STAGE)/Licenses" "$(HOST_APP)/Contents/Resources/Licenses"
+	mkdir -p "$(HOST_APP)/Contents/Resources/Fonts"
+	install -m644 "$(ROOT)/assets/fonts/Newsreader.ttf" "$(ROOT)/assets/fonts/DMSans.ttf" "$(HOST_APP)/Contents/Resources/Fonts/"
+	install -m644 "$(ROOT)/assets/fonts/LICENSE.Newsreader.txt" "$(ROOT)/assets/fonts/LICENSE.DMSans.txt" "$(HOST_APP)/Contents/Resources/Licenses/"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --sign "$(CODESIGN_IDENTITY)" "$(HOST_APP)/Contents/Helpers/idisplay-helper"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --entitlements "$(ENTITLEMENTS)" --sign "$(CODESIGN_IDENTITY)" "$(HOST_APP)/Contents/MacOS/idisplay-receiver"
 	/usr/bin/codesign --force $(CODESIGN_FLAGS) --entitlements "$(ENTITLEMENTS)" --sign "$(CODESIGN_IDENTITY)" "$(HOST_APP)"
@@ -109,6 +112,8 @@ verify-app: app
 			{ echo "$$binary is not a $(ARCH) binary" >&2; exit 1; }; \
 	done
 	@test -s "$(HOST_APP)/Contents/Resources/Languages/en.json"
+	@test -s "$(HOST_APP)/Contents/Resources/Fonts/Newsreader.ttf"
+	@test -s "$(HOST_APP)/Contents/Resources/Fonts/DMSans.ttf"
 	@if /usr/bin/arch -$(ARCH) /usr/bin/true 2>/dev/null; then \
 		set -ex; \
 		"$(HOST_APP)/Contents/Helpers/idisplay-helper" --self-test; \

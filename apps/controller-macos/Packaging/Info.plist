@@ -12,6 +12,8 @@
     <string>com.mattiaippoliti.idisplay.controller</string>
     <key>CFBundleIconFile</key>
     <string>iDisplay.icns</string>
+    <key>ATSApplicationFontsPath</key>
+    <string>Fonts</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
