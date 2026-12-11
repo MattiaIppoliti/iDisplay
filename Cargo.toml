@@ -6,7 +6,7 @@ resolver = "2"
 
 [workspace.package]
 # Canonical iDisplay release version. macOS packaging reads this via scripts/version.
-version = "0.4.8"
+version = "0.4.9"
 
 [profile.release]
 lto = "thin"
