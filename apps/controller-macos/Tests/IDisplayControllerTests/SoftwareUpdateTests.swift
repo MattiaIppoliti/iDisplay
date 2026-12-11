@@ -101,6 +101,16 @@ struct SoftwareUpdateTests {
         #expect(SoftwareUpdate.isDue(lastCheck: now.addingTimeInterval(3600), now: now))
     }
 
+    /// A release published an hour after the last check shows up the next
+    /// time iDisplay opens, not a day later.
+    @Test func everyLaunchChecks() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let anHourAgo = now.addingTimeInterval(-3600)
+        #expect(SoftwareUpdate.shouldCheck(atLaunch: true, lastCheck: anHourAgo, now: now))
+        #expect(!SoftwareUpdate.shouldCheck(atLaunch: false, lastCheck: anHourAgo, now: now))
+        #expect(SoftwareUpdate.shouldCheck(atLaunch: false, lastCheck: now.addingTimeInterval(-25 * 3600), now: now))
+    }
+
     @Test func onlyASHA256DigestIsUsed() {
         let hex = String(repeating: "ab", count: 32)
         #expect(SoftwareUpdate.sha256Hex(fromDigest: "sha256:\(hex.uppercased())") == hex)

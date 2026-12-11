@@ -127,6 +127,13 @@ enum SoftwareUpdate {
         ))
     }
 
+    /// An automatic check runs at every launch, so a release published since
+    /// the last check shows up when iDisplay opens; while it keeps running,
+    /// one check a day.
+    static func shouldCheck(atLaunch: Bool, lastCheck: Date?, now: Date) -> Bool {
+        atLaunch || isDue(lastCheck: lastCheck, now: now)
+    }
+
     static func isDue(lastCheck: Date?, now: Date) -> Bool {
         guard let lastCheck else { return true }
         // A clock set backwards would otherwise postpone the check for as

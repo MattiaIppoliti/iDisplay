@@ -59,13 +59,13 @@ final class SoftwareUpdater: ObservableObject {
         timer?.invalidate()
     }
 
-    /// Checks shortly after launch if a check is due, then looks again every
-    /// hour whether one has become due.
+    /// Checks shortly after launch, then looks again every hour whether a
+    /// daily check has become due.
     func start() {
         guard installedVersion != nil, timer == nil else { return }
         // At login the network may not be up yet.
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-            self?.checkIfDue()
+            self?.checkIfDue(atLaunch: true)
         }
         timer = Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkIfDue() }
@@ -110,8 +110,9 @@ final class SoftwareUpdater: ObservableObject {
 
     // MARK: Checking
 
-    private func checkIfDue() {
-        guard checksAutomatically, SoftwareUpdate.isDue(lastCheck: lastCheck, now: Date()) else { return }
+    private func checkIfDue(atLaunch: Bool = false) {
+        guard checksAutomatically,
+              SoftwareUpdate.shouldCheck(atLaunch: atLaunch, lastCheck: lastCheck, now: Date()) else { return }
         Task { await check(userInitiated: false) }
     }
 
