@@ -696,7 +696,7 @@ For exact provenance, pinned upstream revisions and license boundaries, see
 Except where otherwise noted, iDisplay source code is licensed under the
 [MIT License](LICENSE).
 
-Copyright © 2026 **Eriskhan Geshaev**.
+Copyright © 2026 **Mattia Ippoliti**.
 
 Third-party and adapted components retain their original copyright and license
 terms. Hardware-support and kernel components downloaded by the iMac installer
