@@ -78,6 +78,13 @@ final class ControllerModel: ObservableObject {
         if helperIsRunning != running { helperIsRunning = running }
         if status != next { status = next }
         if settings != loaded { settings = loaded }
+        // The helper turns streaming off when the user chooses Stop Sharing
+        // in macOS's screen-sharing menu: that is a Stop, here as well.
+        if connectionRequested, !loaded.streamingEnabled {
+            connectionRequested = false
+            connectionStartedAt = nil
+            status = nil
+        }
         if canCaptureScreen != capture { canCaptureScreen = capture }
         if canPostEvents != postEvents { canPostEvents = postEvents }
         let nextDisplay = IDisplayNativeDisplay.displayID.map(DisplayState.init)

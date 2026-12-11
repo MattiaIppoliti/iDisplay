@@ -7,21 +7,26 @@ import IDisplayShared
 enum HelperInterruption: Equatable {
     case quit
     case asleep
+    /// The user chose Stop Sharing in macOS's screen-sharing menu.
+    case stoppedFromSystem
     /// ScreenCaptureKit stopped the stream, with its error.
     case captureStopped(String)
     /// WindowServer removed the virtual display.
     case displayGone
 
     /// The first that applies wins: a quit request, then sleep, then a
-    /// stopped capture, then a display that is no longer online.
+    /// stopped capture (the user's Stop Sharing before any other error),
+    /// then a display that is no longer online.
     static func current(
         quitRequested: Bool,
         isSleeping: Bool,
         streamError: String?,
+        stoppedByUser: Bool = false,
         displayOnline: Bool
     ) -> HelperInterruption? {
         if quitRequested { return .quit }
         if isSleeping { return .asleep }
+        if stoppedByUser { return .stoppedFromSystem }
         if let streamError { return .captureStopped(streamError) }
         if !displayOnline { return .displayGone }
         return nil
@@ -31,6 +36,7 @@ enum HelperInterruption: Equatable {
         switch self {
         case .quit: return "helper is quitting"
         case .asleep: return "Mac is going to sleep"
+        case .stoppedFromSystem: return "stopped with Stop Sharing in macOS"
         case .captureStopped(let error): return "ScreenCaptureKit stopped: \(error)"
         case .displayGone: return "virtual display terminated by WindowServer"
         }
@@ -41,6 +47,7 @@ enum HelperInterruption: Equatable {
         switch self {
         case .quit: return .quit
         case .asleep: return .asleep
+        case .stoppedFromSystem: return .stopped
         case .captureStopped, .displayGone: return .captureFailed
         }
     }
@@ -96,6 +103,7 @@ enum MacReceiverSessionEnd: Equatable {
         switch interruption {
         case .quit: self = .quit
         case .asleep: self = .asleep
+        case .stoppedFromSystem: self = .stoppedByUser
         case .captureStopped(let error): self = .captureStopped(error)
         case .displayGone: self = .displayGone
         }

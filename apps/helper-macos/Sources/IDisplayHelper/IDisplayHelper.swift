@@ -320,6 +320,7 @@ final class HelperStreamDelegate:
 {
     private let lock = NSLock()
     private var stoppedError: String?
+    private var userStopped = false
 
     var error: String? {
         lock.lock()
@@ -327,14 +328,38 @@ final class HelperStreamDelegate:
         return stoppedError
     }
 
+    /// The user ended the capture with Stop Sharing in macOS's
+    /// screen-sharing menu, rather than ScreenCaptureKit failing.
+    var stoppedByUser: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return userStopped
+    }
+
     func stream(
         _ stream: SCStream,
         didStopWithError error: Error
     ) {
+        let nsError = error as NSError
         lock.lock()
         stoppedError = String(describing: error)
+        userStopped = nsError.domain == SCStreamErrorDomain
+            && nsError.code == SCStreamError.Code.userStopped.rawValue
         lock.unlock()
     }
+}
+
+/// Stop Sharing in macOS means the same as Stop in iDisplay: the session
+/// ends and does not reconnect. Without this the main loop saw streaming
+/// still on and started a new capture, which brought the sharing back.
+func turnStreamingOff(_ store: IDisplaySharedStore) {
+    var settings = store.loadSettings()
+    guard settings.streamingEnabled else { return }
+    settings.streamingEnabled = false
+    try? store.saveSettings(settings)
+    DistributedNotificationCenter.default().postNotificationName(
+        IDisplaySharedStore.settingsChangedNotification, object: nil, userInfo: nil, deliverImmediately: true
+    )
 }
 
 func helperDisplayConfiguration() -> IDisplayVirtualDisplayConfiguration {
@@ -609,9 +634,8 @@ private func runSession(
     var lastSettingsCheck = Date()
     var sessionEndReason: String?
     while transport.error == nil {
-        if let interruption = displaySession.interruption(
-            streamError: streamDelegate.error, isSleeping: sleepWatch.isSleeping
-        ) {
+        if let interruption = displaySession.interruption(streamDelegate, isSleeping: sleepWatch.isSleeping) {
+            if interruption == .stoppedFromSystem { turnStreamingOff(store) }
             stopReason = interruption.stopReason
             sessionEndReason = interruption.message
             break

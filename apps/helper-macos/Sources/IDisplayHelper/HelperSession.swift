@@ -133,11 +133,12 @@ final class HelperDisplaySession {
         keepAwake.set(settings.keepAwake)
     }
 
-    func interruption(streamError: String?, isSleeping: Bool) -> HelperInterruption? {
+    func interruption(_ stream: HelperStreamDelegate, isSleeping: Bool) -> HelperInterruption? {
         HelperInterruption.current(
             quitRequested: HelperQuit.shared.isRequested,
             isSleeping: isSleeping,
-            streamError: streamError,
+            streamError: stream.error,
+            stoppedByUser: stream.stoppedByUser,
             displayOnline: CGDisplayIsOnline(displayID) == 1
         )
     }
@@ -499,9 +500,8 @@ func runMacReceiverSession(
         try await Task.sleep(for: .milliseconds(250))
 
         let connectionError = connection.error
-        let interruption = displaySession.interruption(
-            streamError: streamDelegate.error, isSleeping: sleepWatch.isSleeping
-        )
+        let interruption = displaySession.interruption(streamDelegate, isSleeping: sleepWatch.isSleeping)
+        if interruption == .stoppedFromSystem { turnStreamingOff(store) }
         // Settings are re-read once a second, and not on a tick that already
         // ends the session.
         var latest: IDisplaySettings?

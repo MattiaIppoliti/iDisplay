@@ -40,6 +40,19 @@ struct HelperInterruptionTests {
         ) == .captureStopped("x"))
     }
 
+    /// Stop Sharing in macOS's menu is the user stopping, not a failed
+    /// capture, and it wins over the error ScreenCaptureKit reports with it.
+    @Test func stopSharingInMacOSIsAStop() {
+        let stopped = HelperInterruption.current(
+            quitRequested: false, isSleeping: false, streamError: "userStopped",
+            stoppedByUser: true, displayOnline: true
+        )
+        #expect(stopped == .stoppedFromSystem)
+        #expect(stopped?.stopReason == .stopped)
+        #expect(MacReceiverSessionEnd(.stoppedFromSystem) == .stoppedByUser)
+        #expect(MacReceiverSessionEnd.stoppedByUser.teardownReason == "stopped")
+    }
+
     @Test func messages() {
         #expect(HelperInterruption.quit.message == "helper is quitting")
         #expect(HelperInterruption.asleep.message == "Mac is going to sleep")
