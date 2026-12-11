@@ -3,6 +3,11 @@
 #include "tb_status_menu.h"
 
 static NSString *const ShareCameraPreference = @"ShareCamera";
+/* The controller (ReceiverRole.swift) uses the same names. */
+static NSString *const ReceiverStateNotification = @"com.mattiaippoliti.idisplay.receiverState";
+static NSString *const ReceiverStateRequestNotification = @"com.mattiaippoliti.idisplay.receiverStateRequest";
+static NSString *const ShowReceiverNotification = @"com.mattiaippoliti.idisplay.showReceiver";
+static int reportedConnected;
 
 @interface TBStatusMenu : NSObject
 @property(nonatomic, strong) NSStatusItem *item;
@@ -89,6 +94,18 @@ void tb_status_menu_start(void) {
     statusMenu.item.menu = [NSMenu new];
     const BOOL embedded = tb_status_menu_is_embedded();
     if (embedded) {
+        NSDistributedNotificationCenter *center = [NSDistributedNotificationCenter defaultCenter];
+        [center addObserverForName:ShowReceiverNotification object:nil queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *note) {
+            (void)note;
+            statusMenu.pendingAction = TB_STATUS_SHOW;
+        }];
+        [center addObserverForName:ReceiverStateRequestNotification object:nil queue:NSOperationQueue.mainQueue
+                        usingBlock:^(NSNotification *note) {
+            (void)note;
+            tb_status_menu_report_connected(reportedConnected);
+        }];
+        tb_status_menu_report_connected(0);
         NSMenuItem *open = [[NSMenuItem alloc] initWithTitle:@"Open iDisplay…"
                                                      action:@selector(openIDisplay:)
                                               keyEquivalent:@""];
@@ -151,6 +168,16 @@ void tb_status_menu_set_camera_available(int available) {
     statusMenu.cameraItem.toolTip = available
         ? @"Allow the connected Mac to use this camera when a video app requests it."
         : @"Camera sharing requires a direct Thunderbolt connection.";
+}
+
+void tb_status_menu_report_connected(int connected) {
+    reportedConnected = connected != 0;
+    if (!tb_status_menu_is_embedded()) return;
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:ReceiverStateNotification
+                      object:nil
+                    userInfo:@{@"connected": @(reportedConnected)}
+          deliverImmediately:YES];
 }
 
 void tb_status_menu_set_shares_keyboard(int enabled) {

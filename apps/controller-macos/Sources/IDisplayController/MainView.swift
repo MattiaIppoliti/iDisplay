@@ -408,6 +408,7 @@ private struct StatusPill: View {
     }
 
     private var label: String {
+        if model.showsSenderPicture { return "Showing other Mac" }
         if model.actsAsDisplay { return "Display mode" }
         switch model.phase {
         case .permissionNeeded: return "Permission needed"
@@ -425,6 +426,7 @@ private struct StatusPill: View {
     // The dot does not go grey when Screen Recording is missing; see
     // phaseIgnoringPermission.
     private var color: Color {
+        if model.showsSenderPicture { return Color(hex: 0x3FE0A0) }
         switch model.phaseIgnoringPermission {
         case .streaming: return Color(hex: 0x3FE0A0)
         case .failed, .searching, .connecting, .waiting: return Color(hex: 0xFFC24A)
@@ -1690,6 +1692,13 @@ private func displayHeadline(_ model: ControllerModel) -> (title: String, subtit
 
     // A display needs no Screen Recording, and no Start here: Start would
     // turn this Mac back into a sender. The role picker does that on purpose.
+    if model.showsSenderPicture {
+        return (
+            "Showing your other Mac",
+            "This Mac is its display right now. Show brings its screen back to the front.",
+            OrbAction(title: "Show") { model.showReceiverPicture() }
+        )
+    }
     if model.actsAsDisplay {
         return (
             "Ready as a display",

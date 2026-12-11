@@ -22,5 +22,8 @@ int tb_status_menu_shares_keyboard(void);
 void tb_status_menu_set_shares_keyboard(int enabled);
 int tb_status_menu_shares_camera(void);
 void tb_status_menu_set_camera_available(int available);
+/* Inside iDisplay.app: tells the controller whether a sender's picture is
+ * on screen, so its window can offer to bring the picture back. */
+void tb_status_menu_report_connected(int connected);
 
 #endif

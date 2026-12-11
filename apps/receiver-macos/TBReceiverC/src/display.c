@@ -1042,6 +1042,7 @@ int tb_disp_get_info(struct tb_display *d, struct tb_display_info *info) {
 void tb_disp_set_connection_state(struct tb_display *d, int connected) {
     if (!d || d->is_connected == connected) return;
     d->is_connected = connected;
+    tb_status_menu_report_connected(connected);
     if (!connected && d->tex) {
         SDL_DestroyTexture(d->tex);
         d->tex = NULL;

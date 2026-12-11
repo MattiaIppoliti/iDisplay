@@ -20,6 +20,14 @@ enum ReceiverRole {
 
     /// The receiver's menu posts this to open the controller's main window.
     static let showMainWindow = Notification.Name("com.mattiaippoliti.idisplay.showMainWindow")
+    /// The receiver posts this, with "connected" in its userInfo, when a
+    /// sender's picture comes on screen or goes away
+    /// (tb_status_menu_report_connected).
+    static let receiverState = Notification.Name("com.mattiaippoliti.idisplay.receiverState")
+    /// Asks the receiver to post its state again.
+    static let receiverStateRequest = Notification.Name("com.mattiaippoliti.idisplay.receiverStateRequest")
+    /// Brings the receiver's picture back to the front.
+    static let showReceiver = Notification.Name("com.mattiaippoliti.idisplay.showReceiver")
 
     static var executableURL: URL {
         Bundle.main.bundleURL
@@ -69,6 +77,16 @@ extension ControllerModel {
 
     func setReceiverEnabled(_ enabled: Bool) {
         update { $0.receiverEnabled = enabled }
+    }
+
+    /// The other Mac is streaming to this one: its picture can be brought
+    /// back after another app came in front of it.
+    var showsSenderPicture: Bool { actsAsDisplay && receivesPicture }
+
+    func showReceiverPicture() {
+        DistributedNotificationCenter.default().postNotificationName(
+            ReceiverRole.showReceiver, object: nil, userInfo: nil, deliverImmediately: true
+        )
     }
 
     /// The part this Mac plays, as the Display page's role picker shows it.
@@ -127,6 +145,7 @@ final class ReceiverRoleController {
     private var restart: DispatchWorkItem?
     private var subscription: AnyCancellable?
     private var observer: NSObjectProtocol?
+    private var stateObserver: NSObjectProtocol?
     private var reportedMissing = false
 
     init(
@@ -148,6 +167,18 @@ final class ReceiverRoleController {
         ) { _ in
             MainActor.assumeIsolated { showMainWindow() }
         }
+        stateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: ReceiverRole.receiverState,
+            object: nil,
+            queue: .main
+        ) { [weak model] note in
+            let connected = (note.userInfo?["connected"] as? NSNumber)?.boolValue ?? false
+            MainActor.assumeIsolated { model?.receivesPicture = connected }
+        }
+        // A receiver left running by an earlier controller says where it is.
+        DistributedNotificationCenter.default().postNotificationName(
+            ReceiverRole.receiverStateRequest, object: nil, userInfo: nil, deliverImmediately: true
+        )
         subscription = model.$settings.map(\.receiverEnabled)
             .combineLatest(model.$connectionRequested)
             .map { ReceiverRole.shouldRun(enabled: $0, sending: $1) }
@@ -160,10 +191,11 @@ final class ReceiverRoleController {
     /// iDisplay is quitting: the receiver goes with it.
     func shutDown() {
         subscription = nil
-        if let observer {
-            DistributedNotificationCenter.default().removeObserver(observer)
+        for token in [observer, stateObserver].compactMap({ $0 }) {
+            DistributedNotificationCenter.default().removeObserver(token)
         }
         observer = nil
+        stateObserver = nil
         setWanted(false)
     }
 
@@ -250,6 +282,7 @@ final class ReceiverRoleController {
         logHandle?.closeFile()
         logHandle = nil
         log("receiver exited status=\(status) reason=\(reason.rawValue)")
+        model.receivesPicture = false
         runningChanged(false)
 
         switch exit {

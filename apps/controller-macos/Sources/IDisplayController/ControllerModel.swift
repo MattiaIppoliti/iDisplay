@@ -21,6 +21,8 @@ final class ControllerModel: ObservableObject {
     @Published private(set) var exportingDiagnostics = false
     /// The receiver's display as macOS has it; nil without a session.
     @Published private(set) var display: DisplayState?
+    /// The built-in receiver has another Mac's picture on screen.
+    @Published var receivesPicture = false
     @Published private(set) var audio = AudioState()
     /// What the user last chose for the receiver panel, shown until the
     /// helper's status catches up (the receiver reports, then the helper
