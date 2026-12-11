@@ -339,7 +339,10 @@ permission.
 #### Updates
 
 iDisplay asks GitHub for the latest release shortly after it starts and then
-once a day. When a newer one exists, a round download button appears in the
+once a day. It reads the release's `update.json` (written by
+`scripts/update-manifest`), an ordinary download outside the GitHub API's
+limit of 60 requests an hour per network, and asks the API only for a
+release without one. When a newer one exists, a round download button appears in the
 top right corner of the iDisplay window, the menu bar panel shows an
 **Install** row, the right-click menu shows **Install iDisplay x.y.z…**, and
 **Diagnostics** shows the version and an **Install** button. **Check for

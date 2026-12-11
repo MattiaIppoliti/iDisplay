@@ -152,6 +152,38 @@ struct SoftwareUpdateTests {
         #expect(!SoftwareUpdater(installedVersion: "0.4.5", defaults: defaults, log: { _ in }).checksAutomatically)
     }
 
+    /// update.json as scripts/update-manifest writes it decodes as a release,
+    /// so the check needs no API request.
+    @Test func theUpdateManifestReadsAsARelease() throws {
+        let json = """
+        {
+          "tag_name": "v0.4.10",
+          "html_url": "https://github.com/MattiaIppoliti/iDisplay/releases/tag/v0.4.10",
+          "body": "Notes",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "\(SoftwareUpdate.packageName)",
+              "size": 1722643,
+              "digest": "sha256:450db46e0821cd9c589a2d5d6b3053406a960e14c3b41bede2d608fd566b6052",
+              "browser_download_url": "https://github.com/MattiaIppoliti/iDisplay/releases/download/v0.4.10/\(SoftwareUpdate.packageName)"
+            }
+          ]
+        }
+        """
+        let release = try JSONDecoder().decode(GitHubRelease.self, from: Data(json.utf8))
+        guard case .available(let update) = SoftwareUpdate.result(
+            of: release, installed: ReleaseVersion(major: 0, minor: 4, patch: 9)
+        ) else {
+            Issue.record("expected v0.4.10 to be offered")
+            return
+        }
+        #expect(update.version == ReleaseVersion(major: 0, minor: 4, patch: 10))
+        #expect(update.sha256 == "450db46e0821cd9c589a2d5d6b3053406a960e14c3b41bede2d608fd566b6052")
+        #expect(SoftwareUpdate.manifestURL.host == "github.com")
+    }
+
     // MARK: Fixture
 
     private static func latest() throws -> GitHubRelease {

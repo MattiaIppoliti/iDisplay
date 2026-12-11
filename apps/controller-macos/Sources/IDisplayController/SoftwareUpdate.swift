@@ -87,6 +87,12 @@ enum UpdateCheckResult: Equatable {
 }
 
 enum SoftwareUpdate {
+    /// update.json, attached to every release from v0.4.10 by
+    /// scripts/update-manifest, in the shape of GitHub's release answer.
+    /// It is an ordinary download from github.com, outside the API's limit
+    /// of 60 requests an hour, which every Mac on one network shares.
+    static let manifestURL = URL(string: "https://github.com/MattiaIppoliti/iDisplay/releases/latest/download/update.json")!
+    /// The API answer, read only when the latest release has no update.json.
     static let latestReleaseURL = URL(string: "https://api.github.com/repos/MattiaIppoliti/iDisplay/releases/latest")!
 
     /// The installer the release ships for the architecture this binary was

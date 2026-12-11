@@ -148,6 +148,27 @@ final class SoftwareUpdater: ObservableObject {
     }
 
     private func fetchLatest(installed: ReleaseVersion) async throws -> UpdateCheckResult {
+        if let release = try? await fetchManifest(installed: installed) {
+            return SoftwareUpdate.result(of: release, installed: installed)
+        }
+        return try await fetchFromAPI(installed: installed)
+    }
+
+    /// nil when the latest release has no update.json (v0.4.9 and older) or
+    /// the download fails; the API is asked then.
+    private func fetchManifest(installed: ReleaseVersion) async throws -> GitHubRelease? {
+        var request = URLRequest(
+            url: SoftwareUpdate.manifestURL,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 20
+        )
+        request.setValue("iDisplay/\(installed)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try JSONDecoder().decode(GitHubRelease.self, from: data)
+    }
+
+    private func fetchFromAPI(installed: ReleaseVersion) async throws -> UpdateCheckResult {
         var request = URLRequest(
             url: SoftwareUpdate.latestReleaseURL,
             cachePolicy: .reloadIgnoringLocalCacheData,
@@ -338,7 +359,7 @@ enum UpdateError: LocalizedError {
         case .badResponse:
             return "GitHub sent an unexpected response"
         case .http(403), .http(429):
-            return "GitHub is limiting requests; try again in an hour"
+            return "GitHub is limiting update checks from this network; try again in an hour"
         case .http(let code):
             return "GitHub answered with HTTP \(code)"
         case .verification(let reason):
