@@ -73,7 +73,7 @@ final class ControllerModel: ObservableObject {
         let next = attempt.statusToShow(loaded: store.loadStatus(), helperIsRunning: running, now: now)
         let loaded = store.loadSettings()
         let capture = CGPreflightScreenCaptureAccess()
-        let postEvents = CGPreflightPostEventAccess()
+        let postEvents = Self.canPostKeyEvents()
 
         if helperIsRunning != running { helperIsRunning = running }
         if status != next { status = next }
@@ -199,9 +199,18 @@ final class ControllerModel: ObservableObject {
     /// the helper needs to post its key events.
     func setKeyboardEnabled(_ enabled: Bool) {
         update { $0.macReceiverKeyboardEnabled = enabled }
-        if enabled && !CGPreflightPostEventAccess() {
+        if enabled && !Self.canPostKeyEvents() {
             CGRequestPostEventAccess()
         }
+    }
+
+    /// CGPreflightPostEventAccess keeps the answer it gave when the process
+    /// started, so a grant made in System Settings afterwards went unseen
+    /// until iDisplay was reopened. AXIsProcessTrusted follows the
+    /// Accessibility switch as it changes, and that switch is the one that
+    /// lets iDisplay post key events.
+    static func canPostKeyEvents() -> Bool {
+        AXIsProcessTrusted() || CGPreflightPostEventAccess()
     }
 
     /// The keyboard is on but macOS has not allowed it to type yet.

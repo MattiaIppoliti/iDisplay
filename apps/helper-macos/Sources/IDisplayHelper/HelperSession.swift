@@ -364,7 +364,8 @@ func runMacReceiverSession(
         // The permission is checked last and on every refresh: the user can
         // grant or revoke it while the session runs.
         connection.setKeyboardEnabled(
-            features.keyboard && store.loadSettings().macReceiverKeyboardEnabled && CGPreflightPostEventAccess()
+            features.keyboard && store.loadSettings().macReceiverKeyboardEnabled &&
+                (AXIsProcessTrusted() || CGPreflightPostEventAccess())
         )
     }
     keyboardSettings.async(execute: refreshKeyboard)

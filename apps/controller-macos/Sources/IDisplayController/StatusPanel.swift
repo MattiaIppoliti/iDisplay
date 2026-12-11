@@ -51,7 +51,7 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
             }
         ))
         hosting.autoresizingMask = [.width, .height]
-        panel.contentView = makeBackground(containing: hosting)
+        panel.contentView = roundedContainer(makeBackground(containing: hosting))
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -122,6 +122,24 @@ final class StatusPanelController: NSObject, NSWindowDelegate {
         content.frame = effect.bounds
         effect.addSubview(content)
         return effect
+    }
+
+    /// Clips the window's whole content to the rounded shape. Whatever the
+    /// glass or the hosting view leaves outside it would otherwise stay in
+    /// the window's rectangle, and the window server draws the panel's
+    /// shadow and edge around that rectangle: square corners around the
+    /// round panel.
+    private func roundedContainer(_ background: NSView) -> NSView {
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.cornerRadius = Self.cornerRadius
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+        background.frame = container.bounds
+        background.autoresizingMask = [.width, .height]
+        container.addSubview(background)
+        return container
     }
 
     private func roundedMask(radius: CGFloat) -> NSImage {
@@ -597,6 +615,8 @@ private struct PanelRow<Trailing: View>: View {
                 )
             Text(title)
                 .font(.system(size: 15, weight: .medium))
+                .lineLimit(1)
+                .fixedSize()
             Spacer(minLength: 8)
             trailing()
         }
